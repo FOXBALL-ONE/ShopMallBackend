@@ -250,6 +250,9 @@ class OrderEntity(
 
     @Column(name = "alipay_observed_refund_no", length = 64)
     var alipayObservedRefundNo: String? = null,
+
+    @Column(name = "alipay_reconcile_attempts", nullable = false)
+    var alipayReconcileAttempts: Int = 0,
 )
 
 val OrderEntity.effectivePaymentProvider: String

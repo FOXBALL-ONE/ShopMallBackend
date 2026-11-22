@@ -12,7 +12,7 @@ import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
 import java.net.URLDecoder
 
 @RestController
-@ConditionalOnProperty(prefix = "alipay", name = ["enabled"], havingValue = "true")
+@ConditionalOnProperty(prefix = "alipay", name = ["enabled", "webhook-enabled"], havingValue = "true")
 class AlipayWebhookController(private val payments: AlipayOrderPaymentService) {
     @PostMapping(
         AlipayProperties.WEBHOOK_PATH,

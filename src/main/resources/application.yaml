@@ -147,6 +147,8 @@ shopmall:
       subject-prefix: "${ORDER_MAIL_SUBJECT_PREFIX:PELISSA}"
   order:
     payment-timeout-minutes: "${ORDER_PAYMENT_TIMEOUT_MINUTES:30}"
+    # 支付恢复/查单调度批次间隔（毫秒）。支付宝临时改用轮询查单确认收款，设为 5s 使待支付订单约每 5 秒被查单一次。
+    payment-reconciliation-delay-ms: "${PAYMENT_RECONCILIATION_DELAY_MS:5000}"
     idempotency-ttl-seconds: "${ORDER_IDEMPOTENCY_TTL:600}"
     stream-max-len: "${ORDER_STREAM_MAX_LEN:10000}"
     outbox-max-attempts: "${ORDER_OUTBOX_MAX_ATTEMPTS:5}"
@@ -245,6 +247,11 @@ alipay:
   checkout-enabled: "${ALIPAY_CHECKOUT_ENABLED:false}"
   wap-enabled: "${ALIPAY_WAP_ENABLED:false}"
   gateway-expiry-verified: "${ALIPAY_GATEWAY_EXPIRY_VERIFIED:false}"
+  # 临时关闭异步回调：false 时不加载 Webhook 端点、下单不下发 notify_url，仅靠服务端轮询查单确认收款。
+  webhook-enabled: "${ALIPAY_WEBHOOK_ENABLED:false}"
+  # 待支付订单查单轮询间隔（秒）与最多轮询次数：默认每 5 秒查单一次，最多 50 次。
+  reconcile-interval-seconds: "${ALIPAY_RECONCILE_INTERVAL_SECONDS:5}"
+  max-reconcile-attempts: "${ALIPAY_MAX_RECONCILE_ATTEMPTS:50}"
   app-id: "${ALIPAY_APP_ID:}"
   seller-id: "${ALIPAY_SELLER_ID:}"
   app-private-key: "${ALIPAY_APP_PRIVATE_KEY:}"

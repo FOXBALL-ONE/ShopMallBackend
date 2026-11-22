@@ -57,11 +57,12 @@ class AlipayGateway internal constructor(
         val totalAmount = amount.paymentAmount()
         val timeExpire = expiresAt.atOffset(ZoneOffset.UTC).atZoneSameInstant(ALIPAY_ZONE).format(ALIPAY_DATETIME)
         val returnUrl = "${properties.storefrontBaseUrl.toASCIIString().trimEnd('/')}/orders/$orderNo/payment/result"
-        val notifyUrl = requireNotNull(properties.notifyUrl).toASCIIString()
+        // webhook 临时关闭时不下发 notify_url，避免支付宝异步回调打到已下线的端点；收款改由服务端轮询查单确认。
+        val notifyUrl = if (properties.webhookEnabled) requireNotNull(properties.notifyUrl).toASCIIString() else null
         val request = if (mobile) {
             AlipayTradeWapPayRequest().apply {
                 setReturnUrl(returnUrl)
-                setNotifyUrl(notifyUrl)
+                notifyUrl?.let { setNotifyUrl(it) }
                 setBizModel(AlipayTradeWapPayModel().apply {
                     outTradeNo = orderNo
                     this.totalAmount = totalAmount
@@ -74,7 +75,7 @@ class AlipayGateway internal constructor(
         } else {
             AlipayTradePagePayRequest().apply {
                 setReturnUrl(returnUrl)
-                setNotifyUrl(notifyUrl)
+                notifyUrl?.let { setNotifyUrl(it) }
                 setBizModel(AlipayTradePagePayModel().apply {
                     outTradeNo = orderNo
                     this.totalAmount = totalAmount

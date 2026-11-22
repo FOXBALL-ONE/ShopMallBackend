@@ -100,8 +100,16 @@ class AlipaySdkTest {
         enabled.withPropertyValues("alipay.gateway-url=https://openapi.alipay.com.example.com/gateway.do").run { context ->
             assertNotNull(context.startupFailure)
         }
-        enabled.withPropertyValues("alipay.notify-url=$NOTIFY_URL?extra=1").run { context ->
+        enabled.withPropertyValues(
+            "alipay.webhook-enabled=true",
+            "alipay.notify-url=$NOTIFY_URL?extra=1",
+        ).run { context ->
             assertNotNull(context.startupFailure)
+        }
+        // webhook 关闭（默认）时放宽校验：notify-url 可留空，仍能正常启动。
+        enabled.withPropertyValues("alipay.notify-url=").run { context ->
+            assertNull(context.startupFailure)
+            assertNotNull(context.getBeanProvider(AlipayGateway::class.java).ifAvailable)
         }
         val checkout = enabled.withPropertyValues("alipay.checkout-enabled=true")
         for (rate in listOf("", "0", "7.123456789", "1e1", "1000000000000")) {
@@ -147,6 +155,18 @@ class AlipaySdkTest {
                 gateway.createCheckout(ORDER_NO, BigDecimal("20"), deadline, mobile = false)
             }
         }
+    }
+
+    @Test
+    fun `checkout omits notify_url when webhook is disabled`() {
+        val (gateway, _) = gateway(webhookEnabled = false)
+        val url = gateway.createCheckout(ORDER_NO, BigDecimal("20"), LocalDateTime.parse("2026-11-22T12:05:00"), mobile = false)
+        val params = url.rawQuery.split('&').associate { value ->
+            val (name, encoded) = value.split('=', limit = 2)
+            name to URLDecoder.decode(encoded, Charsets.UTF_8)
+        }
+        assertNull(params["notify_url"])
+        assertTrue(AlipaySignature.rsaCheckV2(params.toMutableMap(), merchantPublic, "UTF-8", "RSA2"))
     }
 
     @Test
@@ -249,11 +269,12 @@ class AlipaySdkTest {
         }
     }
 
-    private fun gateway(): Pair<AlipayGateway, TestTransport> {
+    private fun gateway(webhookEnabled: Boolean = true): Pair<AlipayGateway, TestTransport> {
         val properties = AlipayProperties().apply {
             enabled = true
             checkoutEnabled = true
             wapEnabled = true
+            this.webhookEnabled = webhookEnabled
             appId = APP_ID
             sellerId = SELLER_ID
             storefrontBaseUrl = URI.create("https://store.example.com/shop/")

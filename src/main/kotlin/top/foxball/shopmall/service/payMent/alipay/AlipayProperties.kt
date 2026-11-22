@@ -36,6 +36,13 @@ class AlipayProperties {
     var connectTimeoutMs = 3000
     var readTimeoutMs = 5000
 
+    // 临时关闭异步回调：false 时不加载 Webhook 端点、下单不下发 notify_url，仅靠服务端轮询查单确认收款。
+    var webhookEnabled = false
+    // 待支付订单查单轮询间隔（秒），恢复任务按此间隔对单个订单发起支付宝查单。
+    var reconcileIntervalSeconds = 5L
+    // 单个待支付订单最多轮询查单次数，超过后停止查询（仍可由订单超时流程处理关单）。
+    var maxReconcileAttempts = 50
+
     companion object {
         const val WEBHOOK_PATH = "/api/payments/alipay/webhook"
         private val DECIMAL_RATE = Regex("[0-9]+(?:\\.[0-9]{1,8})?")
@@ -57,8 +64,11 @@ class AlipaySdkConfiguration {
                 gateway.rawPath == "/gateway.do",
         ) { "ALIPAY_GATEWAY_URL must be an official Alipay HTTPS gateway ending in /gateway.do" }
         val notify = properties.notifyUrl
-        require(notify != null && notify.isCleanHttps() && notify.rawPath == AlipayProperties.WEBHOOK_PATH) {
+        require(!properties.webhookEnabled || (notify != null && notify.isCleanHttps() && notify.rawPath == AlipayProperties.WEBHOOK_PATH)) {
             "ALIPAY_NOTIFY_URL must be an HTTPS URL ending in ${AlipayProperties.WEBHOOK_PATH} with no query or fragment"
+        }
+        require(properties.reconcileIntervalSeconds > 0 && properties.maxReconcileAttempts > 0) {
+            "ALIPAY_RECONCILE_INTERVAL_SECONDS and ALIPAY_MAX_RECONCILE_ATTEMPTS must be positive"
         }
         val storefront = properties.storefrontBaseUrl
         val localStorefront = storefront.scheme == "http" && storefront.host in setOf("localhost", "127.0.0.1", "[::1]")

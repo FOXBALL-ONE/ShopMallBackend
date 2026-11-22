@@ -179,7 +179,19 @@ class AlipayOrderPaymentService(
             if (current.effectivePaymentProvider != "alipay" || current.alipayStartedAt == null) return@execute null
             val now = now()
             if (current.alipayNextReconcileAt?.isAfter(now) == true) return@execute null
-            current.alipayNextReconcileAt = now.plusSeconds(RECONCILIATION_INTERVAL_SECONDS)
+            current.alipayNextReconcileAt = now.plusSeconds(properties.reconcileIntervalSeconds)
+            // 退款复核与取消待支付走各自分支，不计入查单次数；仅"待支付订单的查单确认"受最多轮询次数限制。
+            val willQueryStatus = current.paymentStatus != OrderPaymentStatus.REFUNDING &&
+                !(current.alipayRefundObservedAt == null && current.alipayCancellationRequestedAt != null &&
+                    current.status == OrderStatus.PENDING_PAYMENT)
+            if (willQueryStatus && current.status == OrderStatus.PENDING_PAYMENT) {
+                if (current.alipayReconcileAttempts >= properties.maxReconcileAttempts) {
+                    // 超过最大轮询次数仍未确认收款：停止查单，保留订单待支付交由超时流程处理关单。
+                    current.paymentReconcileError = POLL_EXHAUSTED
+                    return@execute null
+                }
+                current.alipayReconcileAttempts += 1
+            }
             current
         } ?: return
         if (order.paymentStatus == OrderPaymentStatus.REFUNDING) {
@@ -290,7 +302,7 @@ class AlipayOrderPaymentService(
         }
         val noTradeAfterExpiry = properties.gatewayExpiryVerified && trade == null && candidate.alipayTradeNo == null &&
             candidate.alipayClosedObservedAt == null && candidate.alipayRefundObservedAt == null &&
-            candidate.alipayNotFoundObservedAt?.plusSeconds(RECONCILIATION_INTERVAL_SECONDS)?.isBefore(now()) == true &&
+            candidate.alipayNotFoundObservedAt?.plusSeconds(properties.reconcileIntervalSeconds)?.isBefore(now()) == true &&
             candidate.alipayExpiresAt?.plusMinutes(NOT_FOUND_GRACE_MINUTES)?.isBefore(now()) == true
         val closedUnpaid = trade?.status == TRADE_CLOSED && confirmedUnpaid && trade.paidAt == null &&
             candidate.alipayRefundObservedAt == null
@@ -510,7 +522,7 @@ class AlipayOrderPaymentService(
 
     private companion object {
         const val NOT_FOUND_GRACE_MINUTES = 5L
-        const val RECONCILIATION_INTERVAL_SECONDS = 15L
+        const val POLL_EXHAUSTED = "ALIPAY_POLL_EXHAUSTED"
         const val TIMEOUT = "PAYMENT_TIMEOUT"
         const val WAIT_BUYER_PAY = "WAIT_BUYER_PAY"
         const val TRADE_CLOSED = "TRADE_CLOSED"
