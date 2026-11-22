@@ -327,7 +327,7 @@ class UserController(
         @RequestParam("postal_code", required = false) @Size(max = 20) postalCode: String?,
         @RequestParam("address_line1") @NotBlank @Size(max = 255) addressLine1: String,
         @RequestParam("address_line2", required = false) @Size(max = 255) addressLine2: String?,
-        @RequestParam("is_default") isDefault: Boolean,
+        @RequestParam("is_default", defaultValue = "false") isDefault: Boolean,
         @RequestParam("delivery_instructions", required = false) @Size(max = 500) deliveryInstructions: String?,
     ): ResponseEntity<Response> {
         data class Response(
@@ -563,8 +563,8 @@ class UserController(
     fun updateUser(
         @PathVariable("id") id: Long,
         @AuthenticationPrincipal currentUserId: Long,
-        @RequestParam("first_name", defaultValue = "") @Size(max = 50) firstName: String,
-        @RequestParam("last_name", defaultValue = "") @Size(max = 50) lastName: String,
+        @RequestParam("first_name", required = false) @Size(max = 50) firstName: String?,
+        @RequestParam("last_name", required = false) @Size(max = 50) lastName: String?,
         @RequestParam("phone", required = false) @Pattern(regexp = "^\\+[1-9]\\d{7,14}$") phone: String?,
         @RequestParam("avatar", required = false) @Size(max = 512) avatar: String?,
         @RequestParam("locale", required = false) @Size(max = 16) locale: String?,
@@ -580,7 +580,7 @@ class UserController(
         @RequestParam("weight_unit", required = false) weightUnit: WeightUnit?,
         @RequestParam("height", required = false) @DecimalMin("0.01") @Digits(integer = 4, fraction = 2) height: BigDecimal?,
         @RequestParam("length_unit", required = false) lengthUnit: LengthUnit?,
-        @RequestParam("marketing_consent", defaultValue = "false") marketingConsent: Boolean,
+        @RequestParam("marketing_consent", required = false) marketingConsent: Boolean?,
     ): ResponseEntity<Response> {
         data class Response(
             val id: Long,
@@ -603,24 +603,26 @@ class UserController(
 
         if (id != currentUserId) return builder.forbidden().message("只能更新自己的用户信息").build()
         val user = userService.getUserById(id) ?: return builder.notFound().build()
-        user.firstName = firstName
-        user.lastName = lastName
-        user.phone = phone
-        user.avatar = avatar
-        user.locale = locale
-        user.currency = currency
-        user.birthday = birthday
-        user.bust = bust
-        user.waist = waist
-        user.hip = hip
-        user.torso = torso
-        user.braSize = braSize
-        user.cupSize = cupSize
-        user.weight = weight
-        user.weightUnit = weightUnit
-        user.height = height
-        user.lengthUnit = lengthUnit
-        user.marketingConsent = marketingConsent
+        // 部分更新语义：仅覆盖本次请求显式提交的字段，未提交（null）的保持不变，
+        // 避免「只改一个字段却清空其余资料」的数据丢失（见 QA S2 #1）。
+        firstName?.let { user.firstName = it }
+        lastName?.let { user.lastName = it }
+        phone?.let { user.phone = it }
+        avatar?.let { user.avatar = it }
+        locale?.let { user.locale = it }
+        currency?.let { user.currency = it }
+        birthday?.let { user.birthday = it }
+        bust?.let { user.bust = it }
+        waist?.let { user.waist = it }
+        hip?.let { user.hip = it }
+        torso?.let { user.torso = it }
+        braSize?.let { user.braSize = it }
+        cupSize?.let { user.cupSize = it }
+        weight?.let { user.weight = it }
+        weightUnit?.let { user.weightUnit = it }
+        height?.let { user.height = it }
+        lengthUnit?.let { user.lengthUnit = it }
+        marketingConsent?.let { user.marketingConsent = it }
         val updated = userService.updateUser(user)
         val rs = Response(
             id = requireNotNull(updated.id),
@@ -654,13 +656,13 @@ class UserController(
     fun updateUsers(
         @AuthenticationPrincipal currentUserId: Long,
         @RequestParam("ids") ids: List<Long>,
-        @RequestParam("first_name", defaultValue = "") @Size(max = 50) firstName: String,
-        @RequestParam("last_name", defaultValue = "") @Size(max = 50) lastName: String,
+        @RequestParam("first_name", required = false) @Size(max = 50) firstName: String?,
+        @RequestParam("last_name", required = false) @Size(max = 50) lastName: String?,
         @RequestParam("phone", required = false) @Pattern(regexp = "^\\+[1-9]\\d{7,14}$") phone: String?,
         @RequestParam("avatar", required = false) @Size(max = 512) avatar: String?,
         @RequestParam("locale", required = false) @Size(max = 16) locale: String?,
         @RequestParam("currency", required = false) @Size(max = 3) currency: String?,
-        @RequestParam("marketing_consent", defaultValue = "false") marketingConsent: Boolean,
+        @RequestParam("marketing_consent", required = false) marketingConsent: Boolean?,
     ): ResponseEntity<Response> {
         data class UserData(
             val id: Long,
@@ -684,13 +686,13 @@ class UserController(
             return builder.forbidden().message("批量更新仅支持当前用户的一条记录").build()
         }
         val user = userService.getUserById(currentUserId) ?: return builder.notFound().build()
-        user.firstName = firstName
-        user.lastName = lastName
-        user.phone = phone
-        user.avatar = avatar
-        user.locale = locale
-        user.currency = currency
-        user.marketingConsent = marketingConsent
+        firstName?.let { user.firstName = it }
+        lastName?.let { user.lastName = it }
+        phone?.let { user.phone = it }
+        avatar?.let { user.avatar = it }
+        locale?.let { user.locale = it }
+        currency?.let { user.currency = it }
+        marketingConsent?.let { user.marketingConsent = it }
         val list = userService.updateUsers(listOf(user)).map {
             UserData(
                 requireNotNull(it.id),

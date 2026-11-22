@@ -120,14 +120,15 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
     ): List<Product>
 
     @Query(
-        "select p from Product p join p.variants v where p.status = :productStatus and p.deletedAt is null " +
-            "and p.images is not empty and v.status = :variantStatus " +
+        "select p from Product p where p.status = :productStatus and p.deletedAt is null " +
+            "and p.images is not empty " +
             "and exists (select sv.id from ProductVariant sv where sv.product = p and sv.status = :variantStatus " +
             "and sv.warehouseVolume >= :minimumStock and sv.price > 0) " +
             "and (:categoryId is null or p.category.id = :categoryId) " +
             "and (:productType is null or p.productType.code = :productType) " +
             "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId)) " +
-            "group by p order by sum(v.salesVolume) desc, coalesce(p.score, -1.0) desc, p.createdAt desc, p.id desc",
+            "order by (select coalesce(sum(sv2.salesVolume), 0) from ProductVariant sv2 where sv2.product = p and sv2.status = :variantStatus) desc, " +
+            "coalesce(p.score, -1.0) desc, p.createdAt desc, p.id desc",
     )
     @EntityGraph(attributePaths = ["productType", "category"])
     fun findBestSellerRecommendationCandidates(
@@ -141,14 +142,15 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
     ): List<Product>
 
     @Query(
-        "select p from Product p join p.variants v where p.status = :productStatus and p.deletedAt is null " +
-            "and p.images is not empty and v.status = :variantStatus " +
+        "select p from Product p where p.status = :productStatus and p.deletedAt is null " +
+            "and p.images is not empty " +
             "and exists (select sv.id from ProductVariant sv where sv.product = p and sv.status = :variantStatus " +
             "and sv.warehouseVolume >= :minimumStock and sv.price > 0) " +
             "and (:categoryId is null or p.category.id = :categoryId) " +
             "and (:productType is null or p.productType.code = :productType) " +
             "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId)) " +
-            "group by p order by coalesce(p.score, -1.0) desc, sum(v.salesVolume) desc, " +
+            "order by coalesce(p.score, -1.0) desc, " +
+            "(select coalesce(sum(sv2.salesVolume), 0) from ProductVariant sv2 where sv2.product = p and sv2.status = :variantStatus) desc, " +
             "p.createdAt desc, p.id desc",
     )
     @EntityGraph(attributePaths = ["productType", "category"])

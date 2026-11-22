@@ -35,10 +35,11 @@ class AuthServiceImpl(
             ?: throw UsernameOrPasswordErrorException()
         // 邮箱登录要求邮箱已验证；未验证同样回统一消息，避免泄露"邮箱已注册但未验证"
         if (isEmail && !user.emailVerified) throw UsernameOrPasswordErrorException()
-        if (!user.enabled || user.status != Status.ACTIVE) throw UserDisabledException()
+        // 先校验密码再判账号是否禁用：错误密码一律回统一消息，避免「密码错误仍暴露账号已禁用」的枚举（见 QA S2 #3）
         if (!passwordEncoder.matches(password, user.password)) {
             throw UsernameOrPasswordErrorException()
         }
+        if (!user.enabled || user.status != Status.ACTIVE) throw UserDisabledException()
         // 登录成功：先落库最近登录时间/IP，再签发令牌，避免签发后落库失败产生孤立令牌
         user.lastLoginAt = LocalDateTime.now()
         user.lastLoginIp = clientIp

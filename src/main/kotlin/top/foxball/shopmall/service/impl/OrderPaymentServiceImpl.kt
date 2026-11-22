@@ -34,6 +34,7 @@ import top.foxball.shopmall.service.OrderRefundStatusView
 import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.PaymentInventoryOperation
 import top.foxball.shopmall.service.payMent.PaymentAmount
+import top.foxball.shopmall.service.payMent.PaymentProviderException
 import top.foxball.shopmall.service.payMent.PaymentQueryRequest
 import top.foxball.shopmall.service.payMent.PaymentRefundStatus
 import top.foxball.shopmall.service.payMent.stripe.StripeRefundDetails
@@ -259,9 +260,36 @@ class OrderPaymentServiceImpl(
         val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
         if (order.status == OrderStatus.DELETED) throw OrderNotFoundException()
         if (order.customerId != customerId) throw ForbiddenException("只能查询自己的订单退款")
-        return if (order.effectivePaymentProvider == "alipay") requireNotNull(alipayOrders).queryRefund(order)
-        else queryRefundStatus(snapshot(order))
+        if (order.effectivePaymentProvider == "alipay") return requireNotNull(alipayOrders).queryRefund(order)
+        return try {
+            queryRefundStatus(snapshot(order))
+        } catch (ex: PaymentProviderException) {
+            // 提供商退款记录已不存在（例如 mock 退款订单携带的伪 payment_intent），
+            // 降级为本地订单数据返回，避免把 Stripe 的 404 resource_missing 透传给客户。
+            if (ex.providerErrorCode != "resource_missing") throw ex
+            logger.warn(
+                "Stripe 退款记录缺失，降级为本地订单数据 orderNo={} providerErrorCode={}",
+                order.orderNo, ex.providerErrorCode,
+            )
+            localRefundStatusFallback(order)
+        }
     }
+
+    /** 当 Stripe 已无对应退款记录时，用本地订单累计金额构造最小退款现状，只报告本地已知信息。 */
+    private fun localRefundStatusFallback(order: OrderEntity): OrderRefundStatusView = OrderRefundStatusView(
+        orderNo = order.orderNo,
+        orderStatus = order.status,
+        paymentStatus = order.paymentStatus,
+        stripeRefundId = null,
+        providerRefundStatus = "PROVIDER_RECORD_UNAVAILABLE",
+        refundAmount = null,
+        amountMatchesOrder = null,
+        refundedAmount = order.refundedAmount,
+        remainingRefundableAmount = (order.totalAmount - order.refundedAmount).coerceAtLeast(BigDecimal.ZERO),
+        refunds = emptyList(),
+        providerRefundId = null,
+        paymentProvider = "stripe",
+    )
 
     @Transactional
     override fun requestRefund(order: OrderEntity) {

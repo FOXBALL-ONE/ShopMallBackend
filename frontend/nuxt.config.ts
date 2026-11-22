@@ -20,6 +20,13 @@ export default defineNuxtConfig({
       apiBase: process.env.NUXT_PUBLIC_API_BASE || 'http://localhost:8080/api'
     }
   },
+  // nuxt-site-config (via @nuxtjs/seo): resolves the `%siteName` token used in
+  // the default title template `%s %separator %siteName`. Without this block the
+  // token renders literally in page <title> values.
+  site: {
+    name: process.env.NUXT_PUBLIC_SITE_NAME || 'Pelissa',
+    url: process.env.NUXT_PUBLIC_SITE_URL || process.env.STOREFRONT_BASE_URL || 'https://pelissa.com',
+  },
   devServer: {
     port: 8088,
     host: '0.0.0.0'

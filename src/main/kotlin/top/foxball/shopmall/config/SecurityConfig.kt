@@ -1,6 +1,7 @@
 package top.foxball.shopmall.config
 
 import jakarta.servlet.http.HttpServletResponse
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.http.HttpMethod
@@ -171,10 +172,18 @@ class SecurityConfig(
     }
 
     @Bean
-    fun corsConfigurationSource(): CorsConfigurationSource {
+    fun corsConfigurationSource(
+        @Value(
+            "\${shopmall.cors.allowed-origin-patterns:" +
+                "http://localhost:8088,http://127.0.0.1:8088,http://localhost:3000,http://127.0.0.1:3000}",
+        )
+        allowedOriginPatternList: List<String>,
+    ): CorsConfigurationSource {
         val config = CorsConfiguration().apply {
-            // origin 走回显：allowedOriginPatterns 支持带凭证，浏览器会收到具体 origin（而非字面 *）
-            allowedOriginPatterns = listOf("*")
+            // origin 走回显：allowedOriginPatterns 支持带凭证，浏览器会收到具体 origin（而非字面 *）。
+            // 收敛为可配置白名单，避免 "*" + allowCredentials 的过宽组合（见 QA S5 CORS 发现）；
+            // 生产经 shopmall.cors.allowed-origin-patterns / 环境变量覆盖。
+            allowedOriginPatterns = allowedOriginPatternList
             // 方法 / 请求头必须显式列举：allowCredentials=true 时，浏览器不接受通配 *，
             // 否则 preflight 会以 "field content-type is not allowed by Access-Control-Allow-Headers" 拦截
             allowedMethods = listOf("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
