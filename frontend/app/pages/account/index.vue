@@ -5,6 +5,7 @@ import {
   customerRequestMessage
 } from '~/composables/useCustomerAccountApi'
 import {
+  customerOrderDisplayStatus,
   customerStatusTone,
   parseProductSnapshot
 } from '~/utils/customer-display'
@@ -153,7 +154,7 @@ onMounted(() => {
                 <strong>{{ orderItemPreview(order) }}</strong>
                 <small>{{ order.order_no }} · {{ orderAddress(order) }}</small>
               </span>
-              <span class="status-pill" :class="`tone-${customerStatusTone(order.status)}`">{{ orderStatusLabel(order.status) }}</span>
+              <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderDisplayStatus(order))}`">{{ orderStatusLabel(customerOrderDisplayStatus(order)) }}</span>
               <UIcon name="i-lucide-arrow-up-right" />
             </NuxtLink>
           </div>

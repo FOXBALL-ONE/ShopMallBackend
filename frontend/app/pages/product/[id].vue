@@ -1,46 +1,36 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { CatalogVariant } from '~/data/catalog'
-import { displayProductType, formatPrice, getCollection } from '~/data/catalog'
 import { customerRequestMessage } from '~/composables/useCustomerAccountApi'
+import { catalogImages } from '~/utils/catalog-images'
+import { buildVariantIndex, evaluateVariantSelection, MISSING_OPTION, optionText, SKU_DIMENSION } from '~/utils/catalog-variants'
 
 const route = useRoute()
 const catalogApi = useCatalogApi()
 const session = useCustomerSession()
 const customerCart = useCustomerCart()
 const toast = useToast()
+const { t, formatMoney, catalogProductTypeName } = useStorefrontI18n()
 const productId = computed(() => Number(route.params.id))
 
-const { data: pageData, status, error, refresh } = await useAsyncData(
+const { data: product, status, error, refresh } = await useAsyncData(
   () => `product-${productId.value}`,
-  async () => {
-    const product = await catalogApi.getProduct(productId.value)
-    const [definitions, allProducts] = await Promise.all([
-      catalogApi.getDefinitions(product.product_type),
-      catalogApi.listProducts(),
-    ])
-    return { product, definitions, allProducts }
-  },
-  { watch: [productId] },
+  () => catalogApi.getProduct(productId.value),
+  { lazy: true },
 )
-
-const product = computed(() => pageData.value?.product ?? null)
-const definitions = computed(() => pageData.value?.definitions ?? [])
-const variants = computed(() => {
-  const seen = new Set<string>()
-  return (product.value?.variants ?? [])
-    .filter(variant => {
-      const attributes = [...variant.attributes]
-        .sort((left, right) => left.code.localeCompare(right.code))
-        .map(attribute => `${attribute.code}:${attribute.value}`)
-        .join('|')
-      const key = [variant.id, variant.sku, variant.size ?? '', variant.color, attributes].join('::')
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
-    .sort((left, right) => left.display_order - right.display_order || left.id - right.id)
-})
+// These requests never gate the main product, and neither failure rejects it.
+const { data: definitions, error: definitionsError } = useAsyncData(
+  () => `product-definitions-${product.value?.product_type ?? ''}`,
+  () => product.value ? catalogApi.getDefinitions(product.value.product_type) : Promise.resolve([]),
+  { default: () => [], lazy: true, server: false },
+)
+const { data: relatedPage } = useAsyncData(
+  () => `product-related-${product.value?.id ?? ''}`,
+  () => product.value
+    ? catalogApi.listProducts({ page: 1, size: 8, product_type: product.value.product_type, sort_by: 'CREATED_AT', ascending: false })
+    : Promise.resolve({ list: [], pagination: { page: 1, size: 8, total_items: 0, total_pages: 0 } }),
+  { lazy: true, server: false },
+)
+const relatedProducts = computed(() => (relatedPage.value?.list ?? []).filter(item => item.id !== product.value?.id).slice(0, 4))
 const selectedImage = ref(0)
 const isImagePreviewOpen = ref(false)
 const selection = ref<Record<string, string>>({})
@@ -51,136 +41,61 @@ const isAdded = ref(false)
 const addError = ref('')
 let feedbackTimer: ReturnType<typeof setTimeout> | undefined
 
-type OptionDimension = { code: string; label: string; values: string[] }
-
-function optionValue(variant: CatalogVariant, code: string): string {
-  if (code === 'size') return variant.size ?? ''
-  if (code === 'color') return variant.color
-  return variant.attributes.find(attribute => attribute.code === code)?.value ?? ''
-}
-
-const dimensions = computed<OptionDimension[]>(() => {
-  const result: OptionDimension[] = []
-  const sizeValues = [...new Set(variants.value.map(variant => variant.size).filter((value): value is string => Boolean(value)))]
-  const colorValues = [...new Set(variants.value.map(variant => variant.color).filter(Boolean))]
-  const variantDefinitions = [...definitions.value]
-    .filter(definition => definition.active && definition.scope === 'VARIANT')
-    .sort((left, right) => left.display_order - right.display_order)
-  const hasSeparateTopAndBottomSizes = ['top_size', 'bottom_size'].every(code =>
-    variantDefinitions.some(definition => definition.code === code),
-  )
-  const sizeIsDerivedFromVariantAttributes = hasSeparateTopAndBottomSizes
-    && variants.value.length > 0
-    && variants.value.every(variant => {
-      const topSize = optionValue(variant, 'top_size')
-      const bottomSize = optionValue(variant, 'bottom_size')
-      return Boolean(topSize && bottomSize && variant.size === `${topSize}/${bottomSize}`)
-    })
-
-  // SKU 同时返回了组合尺码（例如 S/S）和上下分开的规格时，组合尺码是冗余信息，避免用户重复选择。
-  if (sizeValues.length && !sizeIsDerivedFromVariantAttributes) {
-    result.push({ code: 'size', label: 'Size', values: sizeValues })
-  }
-  variantDefinitions.forEach(definition => {
-    const values = [...new Set(variants.value.map(variant => optionValue(variant, definition.code)).filter(Boolean))]
-    if (values.length) result.push({ code: definition.code, label: definition.name, values })
-  })
-  if (colorValues.length) result.push({ code: 'color', label: 'Color', values: colorValues })
-  return result
-})
-
-const selectedVariant = computed(() => {
-  if (!dimensions.value.every(dimension => selection.value[dimension.code])) return null
-  return variants.value.find(variant => dimensions.value.every(dimension => optionValue(variant, dimension.code) === selection.value[dimension.code])) ?? null
-})
-
-const hasSelection = computed(() => Object.values(selection.value).some(Boolean))
-
+const variantIndex = computed(() => buildVariantIndex(product.value?.variants ?? [], definitions.value))
+const variants = computed(() => [...variantIndex.value.variants.values()])
+const variantState = computed(() => evaluateVariantSelection(variantIndex.value, selection.value))
+const dimensions = computed(() => variantIndex.value.dimensions.map(dimension => ({
+  ...dimension,
+  label: dimension.code === 'size' ? t('productDetail.size')
+    : dimension.code === 'color' ? t('productDetail.color')
+      : dimension.code === SKU_DIMENSION ? t('productDetail.sku') : dimension.name || displayCode(dimension.code),
+})))
+const selectedVariant = computed(() => variantState.value.selectedVariant)
+const hasSelection = computed(() => Object.keys(selection.value).length > 0)
 const displayedPrice = computed(() => {
-  if (selectedVariant.value) return formatPrice(Number(selectedVariant.value.price))
-  const compatibleVariants = matchingVariants(selection.value)
-  // 部分规格已选中时，只展示仍可匹配的 SKU 价格；没有库存时也保留同规格的价格反馈。
-  const prices = (compatibleVariants.length ? compatibleVariants : variants.value)
-    .map(variant => Number(variant.price))
-    .filter(Number.isFinite)
-  if (!prices.length) return formatPrice(0)
+  if (selectedVariant.value) return formatMoney(selectedVariant.value.price, 'USD')
+  const matches = variantState.value.matches
+  const prices = (matches.length ? matches : variants.value).map(variant => Number(variant.price)).filter(Number.isFinite)
+  if (!prices.length) return formatMoney(0, 'USD')
   const min = Math.min(...prices)
   const max = Math.max(...prices)
-  return min === max ? formatPrice(min) : `${formatPrice(min)} - ${formatPrice(max)}`
+  return min === max ? formatMoney(min, 'USD') : `${formatMoney(min, 'USD')} – ${formatMoney(max, 'USD')}`
 })
 const availableStock = computed(() => selectedVariant.value?.warehouse_volume ?? 0)
 const maximumQuantity = computed(() => Math.min(availableStock.value, 99))
 const canAddToCart = computed(() => Boolean(selectedVariant.value && availableStock.value > 0 && !isAdding.value))
-const productCollection = computed(() => getCollection(product.value?.collections[0] || 'shop'))
-const images = computed(() => product.value?.image_details?.length
-  ? product.value.image_details
-  : [{ url: '/lingerie/hero-corset.jpg', alt_text: product.value?.name ?? '', is_primary: true }])
+const images = computed(() => {
+  const images = product.value ? catalogImages(product.value) : []
+  return images.length ? images : [{ url: '/lingerie/hero-corset.jpg', alt_text: product.value?.name ?? '', is_primary: true }]
+})
 const mainImage = computed(() => images.value[selectedImage.value] ?? images.value[0])
 const definitionNames = computed(() => new Map(definitions.value.map(definition => [definition.code, definition.name])))
 const productAttributes = computed(() => (product.value?.attributes ?? []).map(attribute => ({
   label: definitionNames.value.get(attribute.code) ?? displayCode(attribute.code),
   value: formatAttribute(attribute.value),
 })))
-const relatedProducts = computed(() => {
-  const current = product.value
-  if (!current) return []
-  return (pageData.value?.allProducts ?? [])
-    .filter(item => item.id !== current.id && (
-      item.product_type === current.product_type
-      || item.collections.some(collection => current.collections.includes(collection))
-    ))
-    .slice(0, 4)
-})
 
-watch(dimensions, () => {
+watch(product, () => {
   selection.value = {}
   quantity.value = 1
   selectedImage.value = 0
   isImagePreviewOpen.value = false
+  isAdded.value = false
+  addError.value = ''
+  if (feedbackTimer) clearTimeout(feedbackTimer)
 }, { immediate: true })
-
 watch(selectedVariant, () => { quantity.value = 1 })
 
-function matchingVariants(candidateSelection: Record<string, string>): CatalogVariant[] {
-  return variants.value.filter(variant => Object.entries(candidateSelection).every(([code, value]) => !value || optionValue(variant, code) === value))
-}
-
 function selectionWithout(code: string): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(selection.value).filter(([selectedCode]) => selectedCode !== code),
-  )
+  return Object.fromEntries(Object.entries(selection.value).filter(([selectedCode]) => selectedCode !== code))
 }
 
-type OptionAvailability = { available: boolean; soldOut: boolean; title: string }
-
-function optionAvailability(code: string, value: string): OptionAvailability {
-  // Keep every other selected dimension fixed. An option is selectable only
-  // when that exact partial combination still has an in-stock variant.
-  const candidateSelection = { ...selectionWithout(code), [code]: value }
-  const matching = matchingVariants(candidateSelection)
-  const available = matching.some(variant => variant.warehouse_volume > 0)
-  const soldOut = !available && matching.length > 0
+function getOptionAvailability(code: string, value: string) {
+  const state = variantState.value.availability.get(code)?.get(value) ?? { available: false, soldOut: false }
   return {
-    available,
-    soldOut,
-    title: available ? 'Available' : soldOut ? 'Sold out for the current selection' : 'Unavailable with the current selection',
+    ...state,
+    title: t(state.available ? 'productDetail.available' : state.soldOut ? 'productDetail.soldOutSelection' : 'productDetail.unavailableSelection'),
   }
-}
-
-function optionAvailabilityKey(code: string, value: string): string {
-  return `${code}\u0000${value}`
-}
-
-const optionAvailabilityByKey = computed(() => Object.fromEntries(
-  dimensions.value.flatMap(dimension => dimension.values.map(value => [
-    optionAvailabilityKey(dimension.code, value),
-    optionAvailability(dimension.code, value),
-  ])),
-))
-
-function getOptionAvailability(code: string, value: string): OptionAvailability {
-  return optionAvailabilityByKey.value[optionAvailabilityKey(code, value)]
-    ?? { available: false, soldOut: false, title: 'Unavailable' }
 }
 
 const colorSwatches: Record<string, string> = {
@@ -195,7 +110,7 @@ const colorSwatches: Record<string, string> = {
 }
 
 function colorSwatch(value: string): string {
-  const normalized = value.trim().toLowerCase().replaceAll(' ', '_')
+  const normalized = (optionText(value) ?? '').trim().toLowerCase().replaceAll(' ', '_')
   if (/^#(?:[\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i.test(normalized)) return normalized
   return colorSwatches[normalized] ?? '#d8d0cd'
 }
@@ -239,28 +154,33 @@ async function addToCart() {
     await customerCart.addItem(variant.id, quantity.value)
     isAdded.value = true
     toast.add({
-      title: 'Added to cart',
-      description: `${quantity.value} ${quantity.value === 1 ? 'piece' : 'pieces'} of ${product.value.name} added.`,
+      title: t('productDetail.addedTitle'),
+      description: t('productDetail.addedCopy', { count: quantity.value, name: product.value.name }),
       color: 'success',
     })
     if (feedbackTimer) clearTimeout(feedbackTimer)
     feedbackTimer = setTimeout(() => { isAdded.value = false }, 2400)
   } catch (requestError: unknown) {
-    addError.value = customerRequestMessage(requestError, 'We could not add this piece to your cart.')
-    toast.add({ title: 'Cart not updated', description: addError.value, color: 'error' })
+    addError.value = customerRequestMessage(requestError, t('productDetail.addFailed'))
+    toast.add({ title: t('productDetail.cartNotUpdated'), description: addError.value, color: 'error' })
   } finally {
     isAdding.value = false
   }
 }
 
 function displayCode(code: string): string {
-  return code.toLocaleLowerCase().replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toLocaleUpperCase())
+  return code.replaceAll('_', ' ')
 }
 
 function formatAttribute(value: string): string {
-  if (value === 'true') return 'Yes'
-  if (value === 'false') return 'No'
-  return displayCode(value)
+  if (value === 'true') return t('productDetail.yes')
+  if (value === 'false') return t('productDetail.no')
+  return value
+}
+
+function formatOption(token: string): string {
+  const value = optionText(token)
+  return value === null ? t('productDetail.none') : formatAttribute(value)
 }
 
 function handlePreviewKeydown(event: KeyboardEvent) {
@@ -275,8 +195,8 @@ onBeforeUnmount(() => {
 })
 
 useHead(() => ({
-  title: product.value ? `${product.value.name} | Pelissa` : 'Product | Pelissa',
-  meta: [{ name: 'description', content: product.value?.description || 'Explore the Pelissa collection.' }],
+  title: product.value ? `${product.value.name} | Pelissa` : t('productDetail.seoTitle'),
+  meta: [{ name: 'description', content: product.value?.description || t('productDetail.seoDescription') }],
 }))
 </script>
 
@@ -284,22 +204,22 @@ useHead(() => ({
   <main class="store-page">
     <StoreHeader />
 
-    <section v-if="status === 'pending'" class="product-state" aria-busy="true">
+    <section v-if="status === 'pending' || status === 'idle'" class="product-state" aria-busy="true">
       <UIcon name="i-lucide-loader-circle" class="is-spinning" />
-      <p>Loading product</p>
+      <p>{{ t('productDetail.loading') }}</p>
     </section>
 
     <section v-else-if="error || !product" class="product-state">
       <UIcon name="i-lucide-package-x" />
-      <h1>Product unavailable</h1>
-      <button class="store-button" type="button" @click="refresh()">Try again</button>
+      <h1>{{ t('productDetail.unavailable') }}</h1>
+      <button class="store-button" type="button" @click="refresh()">{{ t('productDetail.retry') }}</button>
     </section>
 
     <template v-else>
-      <nav class="store-container product-breadcrumb" aria-label="Breadcrumb">
-        <NuxtLink to="/">Home</NuxtLink>
+      <nav class="store-container product-breadcrumb" :aria-label="t('productDetail.breadcrumb')">
+        <NuxtLink to="/">{{ t('productDetail.home') }}</NuxtLink>
         <UIcon name="i-lucide-chevron-right" />
-        <NuxtLink :to="`/collections/${productCollection.slug}`">{{ productCollection.englishLabel }}</NuxtLink>
+        <NuxtLink to="/collections/shop">{{ t('productDetail.shopAll') }}</NuxtLink>
         <UIcon name="i-lucide-chevron-right" />
         <span>{{ product.name }}</span>
       </nav>
@@ -312,7 +232,7 @@ useHead(() => ({
               :key="`${image.url}-${index}`"
               type="button"
               :class="{ active: selectedImage === index }"
-              :aria-label="`View image ${index + 1}`"
+              :aria-label="t('productDetail.viewImage', { number: index + 1 })"
               @click="selectedImage = index"
             >
               <img :src="image.url" :alt="image.alt_text || ''">
@@ -322,19 +242,19 @@ useHead(() => ({
             <button
               type="button"
               class="product-image-preview-trigger"
-              aria-label="Open larger product image"
-              title="View larger image"
+              :aria-label="t('productDetail.openImage')"
+              :title="t('productDetail.openImage')"
               @click="isImagePreviewOpen = true"
             >
               <img :src="mainImage?.url" :alt="mainImage?.alt_text || product.name">
               <span class="product-image-zoom" aria-hidden="true"><UIcon name="i-lucide-zoom-in" /></span>
             </button>
-            <span v-if="product.badge" class="product-detail-badge" :class="{ sale: product.is_sale }">{{ product.badge }}</span>
+            <span v-if="product.badge" class="product-detail-badge" :class="{ sale: product.is_sale }">{{ product.is_sale ? t('productCard.sale') : product.is_new ? t('productCard.new') : product.badge }}</span>
             <button
               type="button"
               class="favorite-button"
               :class="{ active: isFavorite }"
-              :aria-label="isFavorite ? 'Remove from favorites' : 'Add to favorites'"
+              :aria-label="t(isFavorite ? 'productDetail.removeFavorite' : 'productDetail.addFavorite')"
               @click="isFavorite = !isFavorite"
             >
               <UIcon name="i-lucide-heart" />
@@ -343,7 +263,7 @@ useHead(() => ({
         </div>
 
         <div class="product-purchase">
-          <p class="store-eyebrow">{{ displayProductType(product.product_type) }}</p>
+          <p class="store-eyebrow">{{ catalogProductTypeName(product.product_type) }}</p>
           <div class="product-title-row">
             <h1>{{ product.name }}</h1>
             <span v-if="product.score > 0"><UIcon name="i-lucide-star" /> {{ product.score.toFixed(1) }}</span>
@@ -351,30 +271,31 @@ useHead(() => ({
           <p class="product-price">{{ displayedPrice }} <small>USD</small></p>
           <p v-if="product.fit_sense" class="product-fit">{{ product.fit_sense }}</p>
 
+          <p v-if="definitionsError" class="stock-line" role="status">{{ t('productDetail.definitionsFallback') }}</p>
           <div class="product-options">
             <div class="product-options-heading">
-              <span>Choose your options</span>
+              <span>{{ t('productDetail.chooseOptions') }}</span>
               <button
                 v-if="hasSelection"
                 type="button"
                 class="clear-all-options"
-                title="Clear all selected options"
+                :title="t('productDetail.clearAllTitle')"
                 @click="clearAllSelections"
               >
-                Clear all
+                {{ t('productDetail.clearAll') }}
               </button>
             </div>
             <fieldset v-for="dimension in dimensions" :key="dimension.code">
               <legend>
                 <span>{{ dimension.label }}</span>
                 <strong>
-                  <span>{{ selection[dimension.code] ? formatAttribute(selection[dimension.code] ?? '') : '—' }}</span>
+                  <span>{{ selection[dimension.code] ? formatOption(selection[dimension.code] ?? MISSING_OPTION) : '—' }}</span>
                   <button
                     v-if="selection[dimension.code]"
                     type="button"
                     class="option-group-clear"
-                    :aria-label="`Clear ${dimension.label} selection`"
-                    :title="`Clear ${dimension.label} selection`"
+                    :aria-label="t('productDetail.clearOption', { name: dimension.label })"
+                    :title="t('productDetail.clearOption', { name: dimension.label })"
                     @click="clearOption(dimension.code)"
                   >
                     <UIcon name="i-lucide-x" />
@@ -388,13 +309,13 @@ useHead(() => ({
                   type="button"
                   :class="{ active: selection[dimension.code] === value, color: dimension.code === 'color' }"
                   :aria-pressed="selection[dimension.code] === value"
-                  :aria-label="`${dimension.label}: ${formatAttribute(value)}. ${getOptionAvailability(dimension.code, value).title}`"
+                  :aria-label="`${dimension.label}: ${formatOption(value)}. ${getOptionAvailability(dimension.code, value).title}`"
                   :title="getOptionAvailability(dimension.code, value).title"
                   :disabled="!getOptionAvailability(dimension.code, value).available"
                   @click="selectOption(dimension.code, value)"
                 >
-                  <span v-if="dimension.code === 'color'" class="option-swatch" :style="{ backgroundColor: colorSwatch(value) }" />
-                  {{ formatAttribute(value) }}
+                  <span v-if="dimension.code === 'color' && value !== MISSING_OPTION" class="option-swatch" :style="{ backgroundColor: colorSwatch(value) }" />
+                  {{ formatOption(value) }}
                 </button>
               </div>
             </fieldset>
@@ -402,18 +323,18 @@ useHead(() => ({
 
           <div class="product-cart-row">
             <div class="product-quantity">
-              <button type="button" aria-label="Decrease quantity" :disabled="quantity <= 1" @click="changeQuantity(-1)"><UIcon name="i-lucide-minus" /></button>
+              <button type="button" :aria-label="t('productDetail.decrease')" :disabled="quantity <= 1" @click="changeQuantity(-1)"><UIcon name="i-lucide-minus" /></button>
               <span>{{ quantity }}</span>
-              <button type="button" aria-label="Increase quantity" :disabled="!selectedVariant || quantity >= maximumQuantity" @click="changeQuantity(1)"><UIcon name="i-lucide-plus" /></button>
+              <button type="button" :aria-label="t('productDetail.increase')" :disabled="!selectedVariant || quantity >= maximumQuantity" @click="changeQuantity(1)"><UIcon name="i-lucide-plus" /></button>
             </div>
             <button class="product-add-button" type="button" :disabled="!canAddToCart" @click="addToCart">
               <UIcon v-if="isAdding" name="i-lucide-loader-circle" class="is-spinning" />
               <UIcon v-else-if="isAdded" name="i-lucide-check" />
               <UIcon v-else name="i-lucide-shopping-cart" />
-              {{ isAdded ? 'Added' : selectedVariant ? (availableStock > 0 ? 'Add to cart' : 'Sold out') : 'Select options' }}
+              {{ t(isAdded ? 'productDetail.added' : selectedVariant ? (availableStock > 0 ? 'productDetail.addToCart' : 'productDetail.soldOut') : 'productDetail.selectOptions') }}
             </button>
           </div>
-          <p v-if="selectedVariant && availableStock > 0" class="stock-line">{{ availableStock }} in stock · {{ selectedVariant.sku }}</p>
+          <p v-if="selectedVariant && availableStock > 0" class="stock-line">{{ t('productDetail.stock', { count: availableStock, sku: selectedVariant.sku }) }}</p>
           <p v-if="addError" class="product-error"><UIcon name="i-lucide-circle-alert" /> {{ addError }}</p>
         </div>
       </section>
@@ -421,7 +342,7 @@ useHead(() => ({
       <section class="product-story">
         <div class="store-container story-grid">
           <div>
-            <p class="store-eyebrow">DETAILS</p>
+            <p class="store-eyebrow">{{ t('productDetail.details') }}</p>
             <h2>{{ product.name }}</h2>
             <p>{{ product.description }}</p>
             <ul v-if="product.highlight.length">
@@ -442,11 +363,11 @@ useHead(() => ({
 
           <div class="care-list">
             <div v-if="product.design_and_extras.length">
-              <h3>Design</h3>
+              <h3>{{ t('productDetail.design') }}</h3>
               <ul><li v-for="item in product.design_and_extras" :key="item">{{ item }}</li></ul>
             </div>
             <div v-if="product.care_instructions.length">
-              <h3>Care</h3>
+              <h3>{{ t('productDetail.care') }}</h3>
               <ul><li v-for="item in product.care_instructions" :key="item">{{ item }}</li></ul>
             </div>
           </div>
@@ -455,8 +376,8 @@ useHead(() => ({
 
       <section v-if="relatedProducts.length" class="product-related store-container">
         <div class="related-heading">
-          <div><p class="store-eyebrow">MORE TO EXPLORE</p><h2>You may also like</h2></div>
-          <NuxtLink to="/collections/shop">Shop all <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
+          <div><p class="store-eyebrow">{{ t('productDetail.relatedEyebrow') }}</p><h2>{{ t('productDetail.relatedTitle') }}</h2></div>
+          <NuxtLink to="/collections/shop">{{ t('productDetail.shopAll') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
         </div>
         <div class="related-grid">
           <ProductCard v-for="item in relatedProducts" :key="item.id" :product="item" />
@@ -469,15 +390,15 @@ useHead(() => ({
           class="product-image-preview"
           role="dialog"
           aria-modal="true"
-          aria-label="Product image preview"
+          :aria-label="t('productDetail.preview')"
           @click.self="isImagePreviewOpen = false"
         >
           <div class="product-image-preview-panel">
             <button
               type="button"
               class="product-image-preview-close"
-              aria-label="Close image preview"
-              title="Close image preview"
+              :aria-label="t('productDetail.closeImage')"
+              :title="t('productDetail.closeImage')"
               @click="isImagePreviewOpen = false"
             >
               <UIcon name="i-lucide-x" />

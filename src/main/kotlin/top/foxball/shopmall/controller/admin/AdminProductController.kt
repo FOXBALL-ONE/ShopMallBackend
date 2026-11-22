@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import jakarta.validation.constraints.DecimalMin
 import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
+import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -62,8 +63,6 @@ class AdminProductController(
         @RequestParam("page", defaultValue = "1") @Min(1) page: Int,
         @RequestParam("size", defaultValue = "20") @Min(1) @Max(100) size: Int,
     ): ResponseEntity<Response> {
-        data class AttributeData(val code: String, val value: String)
-        data class MaterialData(val name: String, val percentage: BigDecimal)
         data class ImageData(val url: String, @param:JsonProperty("alt_text") val altText: String?, @param:JsonProperty("is_primary") val primary: Boolean, @param:JsonProperty("sort_order") val sortOrder: Int)
         data class VariantData(
             val id: Long,
@@ -77,26 +76,25 @@ class AdminProductController(
             @param:JsonProperty("display_order") val displayOrder: Int,
             val status: String,
             @param:JsonProperty("option_signature") val optionSignature: String,
-            val attributes: List<AttributeData>,
         )
         data class ProductData(
             val id: Long,
+            val version: Long,
             @param:JsonProperty("product_type") val productType: String,
             @param:JsonProperty("product_type_id") val productTypeId: Long,
             @param:JsonProperty("category_id") val categoryId: Long?,
             val name: String,
             val status: String,
             @param:JsonProperty("deleted_at") val deletedAt: LocalDateTime?,
-            val attributes: List<AttributeData>,
-            val highlights: List<String>,
-            val materials: List<MaterialData>,
             val images: List<ImageData>,
             @param:JsonProperty("video_url") val videoUrl: String?,
-            @param:JsonProperty("fit_sense") val fitSense: String?,
-            val description: String?,
-            @param:JsonProperty("design_and_extras") val designAndExtras: List<String>,
-            @param:JsonProperty("care_instructions") val careInstructions: List<String>,
-            @param:JsonProperty("tag_ids") val tagIds: List<Long>,
+            val score: Float?,
+            @param:JsonProperty("variant_count") val variantCount: Long,
+            @param:JsonProperty("active_variant_count") val activeVariantCount: Long,
+            @param:JsonProperty("minimum_price") val minimumPrice: String?,
+            @param:JsonProperty("total_stock") val totalStock: Long,
+            @param:JsonProperty("total_sales") val totalSales: Long,
+            @param:JsonProperty("low_stock_variant_count") val lowStockVariantCount: Long,
             val variants: List<VariantData>,
             @param:JsonProperty("created_at") val createdAt: LocalDateTime?,
             @param:JsonProperty("updated_at") val updatedAt: LocalDateTime?,
@@ -108,26 +106,26 @@ class AdminProductController(
         val products = adminProductService.list(productType, status, deleted, keyword, lowStock, lowStockThreshold, sortBy, ascending, page - 1, size)
         val list = products.content.map { product ->
             ProductData(
-                id = requireNotNull(product.id),
-                productType = requireNotNull(product.productType).code,
-                productTypeId = requireNotNull(product.productType?.id),
-                categoryId = product.category?.id,
+                id = product.id,
+                version = product.version,
+                productType = product.productType,
+                productTypeId = product.productTypeId,
+                categoryId = product.categoryId,
                 name = product.name,
                 status = product.status.name,
                 deletedAt = product.deletedAt,
-                attributes = product.attributes.map { AttributeData(it.code, it.value) },
-                highlights = product.highlights.toList(),
-                materials = product.materials.map { MaterialData(it.name, it.percentage) },
                 images = product.images.mapIndexed { index, image -> ImageData(image.url, image.altText, image.primary, index) },
                 videoUrl = product.videoUrl,
-                fitSense = product.fitSense,
-                description = product.description,
-                designAndExtras = product.designAndExtras.toList(),
-                careInstructions = product.careInstructions.map { it.text },
-                tagIds = product.tags.mapNotNull { it.id }.sorted(),
-                variants = product.variants.sortedWith(compareBy(ProductVariant::displayOrder, ProductVariant::id)).map { variant ->
+                score = product.score,
+                variantCount = product.variantCount,
+                activeVariantCount = product.activeVariantCount,
+                minimumPrice = product.minimumPrice?.toPlainString(),
+                totalStock = product.totalStock,
+                totalSales = product.totalSales,
+                lowStockVariantCount = product.lowStockVariantCount,
+                variants = product.variants.map { variant ->
                     VariantData(
-                        id = requireNotNull(variant.id),
+                        id = variant.id,
                         sku = variant.sku,
                         size = variant.size,
                         color = variant.color,
@@ -138,7 +136,6 @@ class AdminProductController(
                         displayOrder = variant.displayOrder,
                         status = variant.status.name,
                         optionSignature = variant.optionSignature,
-                        attributes = variant.attributes.map { AttributeData(it.code, it.value) },
                     )
                 },
                 createdAt = product.createdAt,
@@ -172,6 +169,7 @@ class AdminProductController(
         )
         data class Response(
             val id: Long,
+            val version: Long,
             @param:JsonProperty("product_type") val productType: String,
             @param:JsonProperty("product_type_id") val productTypeId: Long,
             @param:JsonProperty("category_id") val categoryId: Long?,
@@ -197,6 +195,7 @@ class AdminProductController(
         val product = productService.getAdmin(id) ?: return builder.notFound().build()
         val rs = Response(
             id = requireNotNull(product.id),
+            version = product.version,
             productType = requireNotNull(product.productType).code,
             productTypeId = requireNotNull(product.productType?.id),
             categoryId = product.category?.id,
@@ -253,7 +252,7 @@ class AdminProductController(
         @RequestParam("tag_ids", defaultValue = "[]") tagIds: String,
         @RequestParam("variants") variants: String,
     ): ResponseEntity<Response> {
-        data class Response(val id: Long, @param:JsonProperty("created_at") val createdAt: LocalDateTime?)
+        data class Response(val id: Long, val version: Long, @param:JsonProperty("created_at") val createdAt: LocalDateTime?)
 
         adminAccessService.requireAdmin(adminId)
         val product = productService.create(
@@ -275,7 +274,7 @@ class AdminProductController(
                 variants = objectMapper.readValue<List<ProductVariantInput>>(variants),
             ),
         )
-        val rs = Response(requireNotNull(product.id), product.createdAt)
+        val rs = Response(requireNotNull(product.id), product.version, product.createdAt)
         return builder.created().data(rs).build()
     }
 
@@ -283,6 +282,7 @@ class AdminProductController(
     fun updateProduct(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("id") @Min(1) id: Long,
+        @RequestParam("version") @Min(0) version: Long,
         @RequestParam("category_id", required = false) @Min(1) categoryId: Long?,
         @RequestParam("name") @Size(min = 1, max = 200) name: String,
         @RequestParam("status") status: Product.Status,
@@ -298,12 +298,13 @@ class AdminProductController(
         @RequestParam("tag_ids", defaultValue = "[]") tagIds: String,
         @RequestParam("variants") variants: String,
     ): ResponseEntity<Response> {
-        data class Response(val id: Long, @param:JsonProperty("updated_at") val updatedAt: LocalDateTime?)
+        data class Response(val id: Long, val version: Long, @param:JsonProperty("updated_at") val updatedAt: LocalDateTime?)
 
         adminAccessService.requireAdmin(adminId)
         val product = productService.update(
             id,
             UpdateProductCommand(
+                version = version,
                 categoryId = categoryId,
                 name = name,
                 status = status,
@@ -320,7 +321,7 @@ class AdminProductController(
                 variants = objectMapper.readValue<List<ProductVariantInput>>(variants),
             ),
         ) ?: return builder.notFound().build()
-        val rs = Response(requireNotNull(product.id), product.updatedAt)
+        val rs = Response(requireNotNull(product.id), product.version, product.updatedAt)
         return builder.ok().data(rs).build()
     }
 
@@ -458,7 +459,8 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         if (!productVariantService.delete(variantId)) return builder.notFound().build()
-        return builder.ok().data(Response(variantId, true)).build()
+        val rs = Response(variantId, true)
+        return builder.ok().data(rs).build()
     }
 
     @PatchMapping("/{id}/status")
@@ -471,7 +473,8 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         val updated = adminProductService.updateStatus(id, status) ?: return builder.notFound().build()
-        return builder.ok().data(Response(id, updated.name)).build()
+        val rs = Response(id, updated.name)
+        return builder.ok().data(rs).build()
     }
 
     @PatchMapping("/variants/{variant_id}/stock")
@@ -479,12 +482,53 @@ class AdminProductController(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("variant_id") @Min(1) variantId: Long,
         @RequestParam("adjustment") @Min(-1_000_000) @Max(1_000_000) adjustment: Int,
+        @RequestParam("reason") @NotBlank @Size(max = 500) reason: String,
     ): ResponseEntity<Response> {
         data class Response(@param:JsonProperty("variant_id") val variantId: Long, val adjustment: Int, @param:JsonProperty("warehouse_volume") val warehouseVolume: Int)
 
         adminAccessService.requireAdmin(adminId)
-        val warehouseVolume = adminProductService.adjustStock(variantId, adjustment) ?: return builder.notFound().build()
-        return builder.ok().data(Response(variantId, adjustment, warehouseVolume)).build()
+        val warehouseVolume = adminProductService.adjustStock(variantId, adjustment, reason, adminId) ?: return builder.notFound().build()
+        val rs = Response(variantId, adjustment, warehouseVolume)
+        return builder.ok().data(rs).build()
+    }
+
+    @GetMapping("/variants/{variant_id}/stock-adjustments")
+    fun getStockAdjustments(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("variant_id") @Min(1) variantId: Long,
+        @RequestParam("page", defaultValue = "1") @Min(1) page: Int,
+        @RequestParam("size", defaultValue = "20") @Min(1) @Max(100) size: Int,
+    ): ResponseEntity<Response> {
+        data class AdjustmentData(
+            val id: Long,
+            @param:JsonProperty("variant_id") val variantId: Long,
+            @param:JsonProperty("operator_id") val operatorId: Long,
+            val reason: String,
+            val adjustment: Int,
+            @param:JsonProperty("stock_before") val stockBefore: Int,
+            @param:JsonProperty("stock_after") val stockAfter: Int,
+            @param:JsonProperty("created_at") val createdAt: LocalDateTime,
+        )
+        data class Pagination(
+            val page: Int,
+            val size: Int,
+            @param:JsonProperty("total_items") val totalItems: Long,
+            @param:JsonProperty("total_pages") val totalPages: Int,
+        )
+        data class Response(val list: List<AdjustmentData>, val pagination: Pagination)
+
+        adminAccessService.requireAdmin(adminId)
+        val adjustments = adminProductService.listStockAdjustments(variantId, page - 1, size)
+        val rs = Response(
+            adjustments.content.map {
+                AdjustmentData(
+                    requireNotNull(it.id), it.variantId, it.operatorId, it.reason, it.adjustment,
+                    it.stockBefore, it.stockAfter, requireNotNull(it.createdAt),
+                )
+            },
+            Pagination(page, size, adjustments.totalElements, adjustments.totalPages),
+        )
+        return builder.ok().data(rs).build()
     }
 
     @PatchMapping("/variants/batch/status")
@@ -497,7 +541,8 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         val ordered = variantIds.sorted()
-        return builder.ok().data(Response(ordered, status.name, productVariantService.updateStatuses(ordered, status))).build()
+        val rs = Response(ordered, status.name, productVariantService.updateStatuses(ordered, status))
+        return builder.ok().data(rs).build()
     }
 
     @PatchMapping("/variants/batch/stock")
@@ -505,14 +550,16 @@ class AdminProductController(
         @AuthenticationPrincipal adminId: Long,
         @RequestParam("variant_ids") @Size(min = 1, max = 100) variantIds: Set<Long>,
         @RequestParam("adjustment") @Min(-1_000_000) @Max(1_000_000) adjustment: Int,
+        @RequestParam("reason") @NotBlank @Size(max = 500) reason: String,
     ): ResponseEntity<Response> {
         data class StockData(@param:JsonProperty("variant_id") val variantId: Long, @param:JsonProperty("warehouse_volume") val warehouseVolume: Int)
         data class Response(val adjustment: Int, val list: List<StockData>)
 
         adminAccessService.requireAdmin(adminId)
-        val stocks = adminProductService.adjustStocks(variantIds.sorted(), adjustment)
+        val stocks = adminProductService.adjustStocks(variantIds.sorted(), adjustment, reason, adminId)
         val list = stocks.map { (variantId, warehouseVolume) -> StockData(variantId, warehouseVolume) }
-        return builder.ok().data(Response(adjustment, list)).build()
+        val rs = Response(adjustment, list)
+        return builder.ok().data(rs).build()
     }
 
     @PostMapping("/batch/status")
@@ -525,7 +572,8 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         val ordered = ids.sorted()
-        return builder.ok().data(Response(ordered, status.name, adminProductService.updateStatuses(ordered, status))).build()
+        val rs = Response(ordered, status.name, adminProductService.updateStatuses(ordered, status))
+        return builder.ok().data(rs).build()
     }
 
     @DeleteMapping("/batch")
@@ -537,7 +585,8 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         val ordered = ids.sorted()
-        return builder.ok().data(Response(ordered, adminProductService.softDelete(ordered))).build()
+        val rs = Response(ordered, adminProductService.softDelete(ordered))
+        return builder.ok().data(rs).build()
     }
 
     @DeleteMapping("/batch/permanent")
@@ -549,7 +598,8 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         val ordered = ids.sorted()
-        return builder.ok().data(Response(ordered, adminProductService.permanentlyDelete(ordered))).build()
+        val rs = Response(ordered, adminProductService.permanentlyDelete(ordered))
+        return builder.ok().data(rs).build()
     }
 
     @PostMapping("/{id}/restore")
@@ -561,6 +611,7 @@ class AdminProductController(
 
         adminAccessService.requireAdmin(adminId)
         val status = adminProductService.restore(id) ?: return builder.notFound().build()
-        return builder.ok().data(Response(id, status.name)).build()
+        val rs = Response(id, status.name)
+        return builder.ok().data(rs).build()
     }
 }

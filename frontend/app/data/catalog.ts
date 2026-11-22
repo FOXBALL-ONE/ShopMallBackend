@@ -12,6 +12,18 @@ export type CatalogCategory = {
   status: 'ACTIVE' | 'INACTIVE'
 }
 
+export type CatalogPagination = { page: number; size: number; total_items: number; total_pages: number }
+export type CatalogProductPage = { list: CatalogProduct[]; pagination: CatalogPagination }
+export type CatalogProductQuery = {
+  page?: number
+  size?: number
+  keyword?: string
+  category_id?: number
+  product_type?: string
+  sort_by?: 'CREATED_AT' | 'PRICE' | 'SALES'
+  ascending?: boolean
+}
+
 export type CatalogProduct = {
   id: number
   name: string
@@ -158,8 +170,8 @@ export const productTypeLabels: Record<string, string> = {
   COVER_UP: 'Cover-up',
 }
 
-export function formatPrice(value: number) {
-  return new Intl.NumberFormat('en-US', {
+export function formatPrice(value: number, locale = 'en-US') {
+  return new Intl.NumberFormat(locale, {
     style: 'currency',
     currency: 'USD',
     minimumFractionDigits: 2,

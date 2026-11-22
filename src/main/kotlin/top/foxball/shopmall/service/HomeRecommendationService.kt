@@ -119,6 +119,8 @@ interface HomeRecommendationService {
         val categories: List<ResolvedCategory> = emptyList(),
         val sections: List<ResolvedSection>,
         val fallback: Boolean,
+        /** 加载异常时的空响应只在进程内短暂合并重试，不允许 HTTP 缓存延长。 */
+        val degraded: Boolean = false,
     )
 
     fun current(sectionLimit: Int = 10, productLimitPerGroup: Int? = null): ResolvedPlan

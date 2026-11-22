@@ -1,5 +1,14 @@
+import { catalogDetailMessages } from '../../../app/i18n/catalog-detail'
+
 export default defineI18nLocale(() => ({
+  ...catalogDetailMessages['en-US'],
   catalogPage: {
+    pagination: {
+      label: 'Product pages',
+      previous: 'Previous',
+      next: 'Next',
+      page: 'Page {current} of {total}',
+    },
     sort: {
       label: 'Sort',
       sortBy: 'Sort by',
@@ -18,12 +27,15 @@ export default defineI18nLocale(() => ({
       COVER_UP: 'Cover-up',
     },
     search: {
+      categoriesFailed: 'Categories could not be loaded.',
+      loadFailed: 'Products could not be loaded. Please try again.',
+      loading: 'Loading products',
       seoTitle: 'Search | Pelissa',
       seoQueryTitle: 'Search: {query} | Pelissa',
       seoDescription: 'Search the Pelissa lingerie, lounge and swim collection.',
       eyebrow: 'FIND YOUR PELISSA',
       title: 'Search the collection.',
-      intro: 'Try a mood, fabric, color, or silhouette—lace, satin, swim, lounge, black...',
+      intro: 'Search by product name, then refine by category or price.',
       label: 'Search the Pelissa catalog',
       placeholder: 'What are you looking for?',
       submit: 'Search',
@@ -32,15 +44,15 @@ export default defineI18nLocale(() => ({
       resultsFor: 'Results for “{query}”',
       allPieces: 'All Pelissa pieces',
       matches: '{count} match | {count} matches',
-      coverage: 'Search covers the product name, color, description, tags, fit notes, highlights, and design details.',
-      filterLabel: 'Filter search by collection',
+      coverage: 'Search matches product names. Categories include their subcategories.',
+      filterLabel: 'Filter by category',
       all: 'All',
       emptyEyebrow: 'NOTHING FOUND',
       noMatch: 'No match for “{query}”',
       emptyCopy: 'Check the spelling, try “lace” or “swim”, or browse one of the edits below.',
       clear: 'Clear search',
       discoverEyebrow: 'NOT SURE WHERE TO START?',
-      discoverTitle: 'Shop by mood.',
+      discoverTitle: 'Browse categories.',
     },
     collection: {
       seoShopDescription: 'Discover every active piece in the Pelissa collection.',
@@ -67,7 +79,7 @@ export default defineI18nLocale(() => ({
       loadingProducts: 'Loading products',
       loadFailedTitle: 'We could not load this edit.',
       loadFailedCopy: 'The catalog service is unavailable right now. Please try again.',
-      emptyTitle: 'No pieces in this edit yet.',
+      emptyTitle: 'No products found.',
       emptyCopy: 'Try another product type or explore the full Pelissa collection.',
       clearFilter: 'Clear filter',
       detailImageAlt: 'Pelissa lace and fabric detail',

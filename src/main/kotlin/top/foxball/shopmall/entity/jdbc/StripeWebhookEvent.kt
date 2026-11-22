@@ -6,6 +6,7 @@ import jakarta.persistence.Id
 import jakarta.persistence.Table
 import org.hibernate.annotations.CreationTimestamp
 import java.time.Instant
+import java.time.LocalDateTime
 
 /**
  * Stripe 回调事件的去重记录。
@@ -29,4 +30,14 @@ class StripeWebhookEvent(
     @CreationTimestamp
     @Column(name = "received_at", nullable = false, updatable = false)
     var receivedAt: Instant? = null,
+
+    /** 仅保留处理需要的渠道资源标识，不保存完整回调或客户敏感信息。 */
+    @Column(name = "resource_id", length = 255)
+    var resourceId: String? = null,
+
+    @Column(name = "payment_intent_id", length = 255)
+    var paymentIntentId: String? = null,
+
+    @Column(name = "processed_at")
+    var processedAt: LocalDateTime? = null,
 )

@@ -3,6 +3,7 @@ package top.foxball.shopmall.controller
 import com.fasterxml.jackson.annotation.JsonProperty
 import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.ResponseEntity
 import org.springframework.validation.annotation.Validated
 import org.springframework.web.bind.annotation.GetMapping
@@ -12,7 +13,10 @@ import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.service.HomeRecommendationService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
+import java.time.Clock
+import java.time.Duration
 import java.time.LocalDateTime
+import java.time.ZoneId
 
 /** 客户首页商品推荐聚合接口。 */
 @Validated
@@ -20,7 +24,11 @@ import java.time.LocalDateTime
 class HomeRecommendationController(
     private val homeRecommendationService: HomeRecommendationService,
     private val builder: ResponseBuilder,
+    private val clock: Clock,
+    @Value("\${shopmall.home-recommendation.time-zone:Asia/Shanghai}") recommendationTimeZone: String,
 ) {
+    private val recommendationZoneId = ZoneId.of(recommendationTimeZone)
+
     @GetMapping("/api/home/recommendations")
     fun currentRecommendations(
         @RequestParam("section_limit", defaultValue = "10") @Min(1) @Max(20) sectionLimit: Int,
@@ -222,8 +230,17 @@ class HomeRecommendationController(
                 )
             },
         )
+        val remainingSeconds = Duration.between(
+            LocalDateTime.ofInstant(clock.instant(), recommendationZoneId),
+            recommendation.expiresAt,
+        ).seconds.coerceIn(0, 30)
+        val cacheControl = if (recommendation.degraded || remainingSeconds == 0L) {
+            "no-store"
+        } else {
+            "public, max-age=$remainingSeconds, must-revalidate"
+        }
         return builder.ok()
-            .header("Cache-Control", "public, max-age=30, stale-while-revalidate=60")
+            .header("Cache-Control", cacheControl)
             .data(rs)
             .build()
     }

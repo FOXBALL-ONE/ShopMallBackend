@@ -3,7 +3,9 @@ package top.foxball.shopmall.service
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.data.redis.listener.RedisMessageListenerContainer
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.context.bean.override.mockito.MockitoBean
 import top.foxball.shopmall.entity.jdbc.CartItem
 import top.foxball.shopmall.entity.jdbc.ShoppingCart
 import top.foxball.shopmall.entity.jdbc.User
@@ -19,9 +21,12 @@ import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 
 @SpringBootTest
 @ActiveProfiles("test")
+@MockitoBean(name = "redisMessageListenerContainer", types = [RedisMessageListenerContainer::class])
+@MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 class ProductAggregateTransactionIntegrationTest @Autowired constructor(
     private val productService: ProductService,
     private val productTypeRepository: ProductTypeRepository,
@@ -78,6 +83,7 @@ class ProductAggregateTransactionIntegrationTest @Autowired constructor(
             productService.update(
                 productId,
                 UpdateProductCommand(
+                    version = created.version,
                     categoryId = null,
                     name = "Changed Name $suffix",
                     status = Product.Status.INACTIVE,

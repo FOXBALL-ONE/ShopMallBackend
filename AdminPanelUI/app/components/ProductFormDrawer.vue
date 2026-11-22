@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowDown, ArrowUp, Film, ImagePlus, Trash2 } from '@lucide/vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import type { FormInst, FormRules, UploadCustomRequestOptions } from 'naive-ui'
 import { useMessage } from 'naive-ui'
 import type {
@@ -9,9 +9,9 @@ import type {
   ProductCategory,
   ProductMutation,
   ProductType,
-  ProductVariantMutation,
   Tag,
 } from '~/types/product'
+import { attributeHint, fixedPrice, integerInRange, INT_MAX, MAX_VARIANTS, mergeAttributes, validMaterialPercentages, validPrice, validateAttribute } from '~/utils/product-input'
 
 const props = defineProps<{
   open: boolean
@@ -31,15 +31,24 @@ const message = useMessage()
 const formRef = ref<FormInst | null>(null)
 const submitting = ref(false)
 const definitionsLoading = ref(false)
+const definitionsError = ref('')
+const loadedTypeId = ref<number | null>(null)
 const pendingUploads = ref(0)
+const versionConflict = ref(false)
 const definitions = ref<AttributeDefinition[]>([])
 const attributeValues = reactive<Record<string, string>>({})
 const MAX_VIDEO_SIZE_BYTES = 100 * 1024 * 1024
 const SUPPORTED_VIDEO_TYPES = new Set(['video/mp4', 'video/webm', 'video/ogg'])
 let definitionSequence = 0
+let requestedTypeId: number | null = null
+const formSession = ref(0)
+const formTarget = ref<{ id: number; version: number } | null>(null)
+let originalProduct: Product | null = null
+let initializing = false
 
 function emptyModel(): ProductMutation {
   return {
+    version: undefined,
     productTypeId: 0,
     categoryId: null,
     name: '',
@@ -59,7 +68,9 @@ function emptyModel(): ProductMutation {
 }
 
 const model = reactive<ProductMutation>(emptyModel())
-const isEditing = computed(() => props.product !== null)
+const isEditing = computed(() => formTarget.value !== null)
+const definitionsReady = computed(() => loadedTypeId.value === model.productTypeId && model.productTypeId > 0 && !definitionsLoading.value && !definitionsError.value)
+const historicalAttributes = computed(() => model.attributes.filter(attribute => !productDefinitions.value.some(definition => definition.code === attribute.code)))
 const productDefinitions = computed(() => definitions.value.filter(definition => definition.active && definition.scope === 'PRODUCT'))
 const variantDefinitions = computed(() => definitions.value.filter(definition => definition.active && definition.scope === 'VARIANT'))
 const typeOptions = computed(() => props.productTypes
@@ -75,7 +86,7 @@ const tagOptions = computed(() => props.tags.map(tag => ({
 })))
 
 const rules: FormRules = {
-  productTypeId: [{ required: true, type: 'number', message: '请选择商品类型', trigger: ['change'] }],
+  productTypeId: [{ required: true, type: 'number', min: 1, message: '请选择一个启用的商品类型', trigger: ['change'] }],
   name: [
     { required: true, message: '请输入商品名称', trigger: ['blur', 'input'] },
     { max: 200, message: '商品名称不能超过 200 个字符', trigger: ['blur', 'input'] },
@@ -88,18 +99,26 @@ function clearAttributeValues() {
 
 async function loadDefinitions(typeId: number) {
   const sequence = ++definitionSequence
+  const sameTypeReload = requestedTypeId === typeId
+  requestedTypeId = typeId || null
+  definitionsError.value = ''
+  if (!sameTypeReload) definitions.value = []
+  definitionsLoading.value = false
   if (!typeId) {
-    definitions.value = []
+    loadedTypeId.value = null
     return
   }
   definitionsLoading.value = true
   try {
     const result = await api.getProductTypeDefinitions(typeId)
-    if (sequence === definitionSequence) definitions.value = result
+    if (sequence === definitionSequence && props.open) {
+      definitions.value = result
+      loadedTypeId.value = typeId
+    }
   } catch (error) {
     if (sequence === definitionSequence) {
-      definitions.value = []
-      message.error(`加载属性定义失败：${errorMessage(error)}`)
+      if (!sameTypeReload) definitions.value = []
+      definitionsError.value = `加载属性定义失败：${errorMessage(error)}`
     }
   } finally {
     if (sequence === definitionSequence) definitionsLoading.value = false
@@ -108,13 +127,25 @@ async function loadDefinitions(typeId: number) {
 
 watch(
   () => props.open,
-  async open => {
+  open => {
+    formSession.value += 1
+    definitionSequence += 1
+    pendingUploads.value = 0
+    submitting.value = false
+    versionConflict.value = false
+    requestedTypeId = null
+    loadedTypeId.value = null
+    definitionsLoading.value = false
     if (!open) return
+    initializing = true
     Object.assign(model, emptyModel())
     clearAttributeValues()
     const product = props.product
+    originalProduct = product ? JSON.parse(JSON.stringify(product)) : null
+    formTarget.value = product ? { id: product.id, version: product.version } : null
     if (product) {
       Object.assign(model, {
+        version: product.version,
         productTypeId: product.productTypeId,
         categoryId: product.categoryId ?? null,
         name: product.name,
@@ -135,9 +166,9 @@ watch(
           size: variant.size ?? null,
           color: variant.color,
           price: variant.price,
-          warehouseVolume: variant.warehouseVolume,
+          warehouseVolume: String(variant.warehouseVolume),
           status: variant.status,
-          displayOrder: variant.displayOrder,
+          displayOrder: String(variant.displayOrder),
           attributes: variant.attributes.map(attribute => ({ ...attribute })),
         })),
       })
@@ -145,22 +176,28 @@ watch(
     } else if (props.productTypes.length) {
       model.productTypeId = props.productTypes.find(type => type.active)?.id ?? 0
     }
-    await loadDefinitions(model.productTypeId)
+    initializing = false
+    void loadDefinitions(model.productTypeId)
     formRef.value?.restoreValidation()
   },
+  { immediate: true, flush: 'sync' },
 )
 
 watch(
   () => model.productTypeId,
   async (typeId, previousTypeId) => {
-    if (!props.open || typeId === previousTypeId) return
+    if (initializing || !props.open || typeId === previousTypeId) return
     if (!isEditing.value) {
       clearAttributeValues()
+      model.attributes = []
       model.variants.forEach(variant => { variant.attributes = [] })
     }
     await loadDefinitions(typeId)
   },
+  { flush: 'sync' },
 )
+
+onBeforeUnmount(() => { formSession.value += 1; definitionSequence += 1 })
 
 function attributeValue(code: string): string {
   return attributeValues[code] ?? ''
@@ -172,17 +209,13 @@ function setAttributeValue(code: string, value: unknown) {
   else delete attributeValues[code]
 }
 
-function numericValue(value: string): number | null {
-  if (!value.trim()) return null
-  const result = Number(value)
-  return Number.isFinite(result) ? result : null
-}
-
 function addMaterial() {
+  if (model.materials.length >= 10) return
   model.materials.push({ name: '', percentage: '0.00' })
 }
 
 function addImageUrl() {
+  if (model.images.length >= 12) return
   model.images.push({ url: '', altText: null, primary: model.images.length === 0 })
 }
 
@@ -204,26 +237,36 @@ function moveImage(index: number, offset: number) {
 }
 
 async function uploadImage(options: UploadCustomRequestOptions) {
+  const session = formSession.value
   const file = options.file.file
   if (!file) {
+    options.onError()
+    return
+  }
+  if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type.toLowerCase()) || model.images.length >= 12) {
+    message.error('图片仅支持 JPEG、PNG、WebP、GIF，最多 12 张')
     options.onError()
     return
   }
   pendingUploads.value += 1
   try {
     const [uploaded] = await api.uploadImages([file])
+    if (session !== formSession.value || !props.open) return
     if (!uploaded) throw new Error('上传响应缺少图片地址')
+    if (model.images.length >= 12) throw new Error('图片最多 12 张')
     model.images.push({ url: uploaded.stableUrl, altText: file.name, primary: model.images.length === 0 })
     options.onFinish()
   } catch (error) {
+    if (session !== formSession.value || !props.open) return
     message.error(`图片上传失败：${errorMessage(error)}`)
     options.onError()
   } finally {
-    pendingUploads.value -= 1
+    if (session === formSession.value) pendingUploads.value -= 1
   }
 }
 
 async function uploadVideo(options: UploadCustomRequestOptions) {
+  const session = formSession.value
   const file = options.file.file
   if (!file) {
     options.onError()
@@ -242,14 +285,16 @@ async function uploadVideo(options: UploadCustomRequestOptions) {
   pendingUploads.value += 1
   try {
     const [uploaded] = await api.uploadVideos([file])
+    if (session !== formSession.value || !props.open) return
     if (!uploaded) throw new Error('上传响应缺少视频地址')
     model.videoUrl = uploaded.stableUrl
     options.onFinish()
   } catch (error) {
+    if (session !== formSession.value || !props.open) return
     message.error(`视频上传失败：${errorMessage(error)}`)
     options.onError()
   } finally {
-    pendingUploads.value -= 1
+    if (session === formSession.value) pendingUploads.value -= 1
   }
 }
 
@@ -262,46 +307,65 @@ function errorMessage(error: unknown): string {
 }
 
 function validateDynamicFields(): string | null {
+  if (!definitionsReady.value) return '请等待属性定义加载成功；加载失败时请点击重试'
+  if (!model.name.trim() || model.name.trim().length > 200) return '商品名称必填，最多 200 个字符'
   for (const definition of productDefinitions.value) {
-    if (definition.required && !attributeValue(definition.code).trim()) return `请填写 ${definition.name}`
+    const error = validateAttribute(definition, attributeValue(definition.code))
+    if (error) return error
   }
-  if (model.variants.length === 0) return '商品至少需要一个 SKU'
+  if (model.variants.length === 0 || model.variants.length > MAX_VARIANTS) return '商品须有 1 至 200 个 SKU'
   const skus = new Set<string>()
   for (const variant of model.variants) {
     const sku = variant.sku.trim().toUpperCase()
     if (!sku || !/^[A-Z0-9][A-Z0-9._-]{0,63}$/.test(sku)) return 'SKU 必须为 1 到 64 个字符，只能包含字母、数字、点、下划线和连字符，且首字符必须为字母或数字'
     if (skus.has(sku)) return `SKU 重复：${sku}`
     skus.add(sku)
-    if (!variant.color.trim()) return `SKU ${sku} 缺少颜色`
-    const price = Number(variant.price)
-    if (!Number.isFinite(price) || price <= 0 || !/^\d{1,8}(?:\.\d{1,2})?$/.test(variant.price.trim())) return `SKU ${sku} 的 USD 价格必须大于 0，整数部分最多 8 位，小数部分最多 2 位`
-    if (!Number.isInteger(variant.warehouseVolume) || variant.warehouseVolume < 0) return `SKU ${sku} 的库存必须为非负整数`
+    if (!variant.color.trim() || variant.color.trim().length > 50) return `SKU ${sku} 的颜色必填，最多 50 个字符`
+    if ((variant.size?.trim().length ?? 0) > 30) return `SKU ${sku} 的尺码最多 30 个字符`
+    if (!validPrice(variant.price)) return `SKU ${sku} 的 USD 价格必须大于 0，整数部分最多 8 位，小数部分最多 2 位`
+    if (variant.id == null && !integerInRange(variant.warehouseVolume, '0', INT_MAX)) return `SKU ${sku} 的初始库存须为 0 至 ${INT_MAX} 的整数`
+    if (!integerInRange(variant.displayOrder, '0', INT_MAX)) return `SKU ${sku} 的排序须为 0 至 ${INT_MAX} 的整数`
     for (const definition of variantDefinitions.value) {
-      if (definition.required && !variant.attributes.find(attribute => attribute.code === definition.code)?.value.trim()) {
-        return `SKU ${sku} 缺少 ${definition.name}`
-      }
+      const error = validateAttribute(definition, variant.attributes.find(attribute => attribute.code === definition.code)?.value ?? '')
+      if (error) return `SKU ${sku}：${error}`
     }
   }
   if (model.status === 'ACTIVE' && model.variants.every(variant => variant.status !== 'ACTIVE')) return '上架商品至少需要一个启用 SKU'
   if (model.images.length > 0 && model.images.filter(image => image.primary).length !== 1) return '有图片时必须指定一张主图'
-  if (model.images.some(image => !image.url.trim())) return '图片地址不能为空'
+  if (model.images.length > 12 || model.images.some(image => !image.url.trim() || image.url.trim().length > 512)) return '最多 12 张图片；图片地址必填，最多 512 个字符'
+  if (model.images.some(image => (image.altText?.trim().length ?? 0) > 255)) return '图片替代文本最多 255 个字符'
   const videoUrl = model.videoUrl?.trim() || ''
   if (videoUrl.length > 512) return '商品展示视频地址不能超过 512 个字符'
   if (videoUrl && !/^https?:\/\/\S+$/i.test(videoUrl)) return '商品展示视频地址必须是 http 或 https URL'
   if (model.materials.length > 0) {
-    const total = model.materials.reduce((sum, item) => sum + Number(item.percentage), 0)
-    if (model.materials.some(item => !item.name.trim() || !Number.isFinite(Number(item.percentage)) || Number(item.percentage) <= 0)) return '每项面料名称都不能为空，且占比必须为大于 0 的数值'
-    if (Math.abs(total - 100) > 0.001) return '面料占比合计必须为 100%'
+    if (model.materials.length > 10 || model.materials.some(item => !item.name.trim() || item.name.trim().length > 100)) return '面料最多 10 项；名称必填，最多 100 个字符'
+    if (!validMaterialPercentages(model.materials.map(item => item.percentage))) return '面料占比须为大于 0 的十进制数，不接受科学计数法，合计必须精确为 100%'
+  }
+  if ((model.description?.trim().length ?? 0) > 4000) return '商品描述最多 4000 个字符'
+  if ((model.fitSense?.trim().length ?? 0) > 255) return '版型与穿着感受最多 255 个字符'
+  if (model.tagIds.length > 20) return '商品最多选择 20 个标签'
+  for (const [label, values, limit] of [
+    ['商品卖点', model.highlights, 10],
+    ['设计细节', model.designAndExtras, 12],
+    ['洗护说明', model.careInstructions, 12],
+  ] as const) {
+    if (values.length > limit || values.some(value => !value.trim() || value.trim().length > 255)) return `${label}最多 ${limit} 项，每项必填且最多 255 个字符`
   }
   return null
 }
 
 async function submit() {
+  if (submitting.value || versionConflict.value || pendingUploads.value > 0 || !definitionsReady.value || !props.open) return
+  const session = formSession.value
+  const target = formTarget.value
+  submitting.value = true
   try {
-    await formRef.value?.validate()
-  } catch {
-    return
-  }
+    try {
+      await formRef.value?.validate()
+    } catch {
+      return
+    }
+    if (session !== formSession.value || !props.open || pendingUploads.value > 0) return
   const dynamicError = validateDynamicFields()
   if (dynamicError) {
     message.warning(dynamicError)
@@ -312,12 +376,11 @@ async function submit() {
     ...model,
     name: model.name.trim(),
     highlights: model.highlights.map(value => value.trim()).filter(Boolean),
-    materials: model.materials.map(item => ({ name: item.name.trim(), percentage: Number(item.percentage).toFixed(2) })),
+    materials: model.materials.map(item => ({ name: item.name.trim(), percentage: item.percentage.trim() })),
     images: model.images.map(image => ({ url: image.url.trim(), altText: image.altText?.trim() || null, primary: image.primary })),
     videoUrl: model.videoUrl?.trim() || null,
-    attributes: productDefinitions.value
-      .map(definition => ({ code: definition.code, value: attributeValue(definition.code).trim() }))
-      .filter(attribute => attribute.value),
+    attributes: mergeAttributes(productDefinitions.value, originalProduct?.attributes ?? [],
+      productDefinitions.value.map(definition => ({ code: definition.code, value: attributeValue(definition.code) }))),
     fitSense: model.fitSense?.trim() || null,
     description: model.description?.trim() || null,
     designAndExtras: model.designAndExtras.map(value => value.trim()).filter(Boolean),
@@ -327,26 +390,28 @@ async function submit() {
       sku: variant.sku.trim().toUpperCase(),
       size: variant.size?.trim() || null,
       color: variant.color.trim(),
-      price: Number(variant.price).toFixed(2),
-      attributes: variant.attributes.map(attribute => ({ code: attribute.code, value: attribute.value.trim() })).filter(attribute => attribute.value),
+      price: fixedPrice(variant.price),
+      attributes: mergeAttributes(variantDefinitions.value,
+        originalProduct?.variants.find(item => item.id === variant.id)?.attributes ?? [], variant.attributes),
     })),
   }
 
-  submitting.value = true
-  try {
-    if (!props.product) {
+    if (!target) {
       await api.createProduct(payload)
-      message.success('商品已创建')
     } else {
-      await api.updateProduct(props.product.id, payload)
-      message.success('商品已更新')
+      await api.updateProduct(target.id, { ...payload, version: target.version })
     }
-    emit('update:open', false)
     emit('submitted')
+    if (session !== formSession.value || !props.open) return
+    message.success(target ? '商品已更新' : '商品已创建')
+    emit('update:open', false)
   } catch (error) {
-    message.error(`保存商品失败：${errorMessage(error)}`)
+    if (session === formSession.value && (error as { statusCode?: number })?.statusCode === 409) {
+      versionConflict.value = true
+      message.warning('商品已被其他管理员修改，当前草稿已保留，请重新打开最新详情后再保存')
+    } else if (session === formSession.value) message.error(`保存商品失败：${errorMessage(error)}`)
   } finally {
-    submitting.value = false
+    if (session === formSession.value) submitting.value = false
   }
 }
 </script>
@@ -359,25 +424,47 @@ async function submit() {
     @update:show="value => emit('update:open', value)"
   >
     <NDrawerContent :title="isEditing ? '编辑商品' : '新增商品'" closable :native-scrollbar="false">
+      <NAlert v-if="definitionsError" type="error" class="definition-alert">
+        {{ definitionsError }}。加载成功后才能保存。
+        <NButton size="small" @click="loadDefinitions(model.productTypeId)">重试加载</NButton>
+      </NAlert>
+      <NAlert v-if="versionConflict" type="warning" class="definition-alert">
+        商品已被其他管理员修改。当前草稿已保留，请关闭后重新打开最新详情再保存。
+      </NAlert>
       <NSpin :show="definitionsLoading">
         <NForm ref="formRef" :model="model" :rules="rules" label-placement="top">
           <section class="form-section">
             <h3>基础信息</h3>
             <NGrid cols="1 m:2" :x-gap="16" responsive="screen">
               <NFormItemGi label="商品类型" path="productTypeId">
-                <NSelect v-model:value="model.productTypeId" :options="typeOptions" :disabled="isEditing" filterable />
+                <div class="field-with-hint">
+                  <NSelect v-model:value="model.productTypeId" :options="typeOptions" :disabled="isEditing" filterable />
+                  <small class="field-hint">必选；新增时选择启用类型，创建后不可更换。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="主分类">
-                <NSelect v-model:value="model.categoryId" :options="categoryOptions" clearable filterable />
+                <div class="field-with-hint">
+                  <NSelect v-model:value="model.categoryId" :options="categoryOptions" clearable filterable />
+                  <small class="field-hint">可选；可保留原分类或选择启用分类。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="商品名称" path="name">
-                <NInput v-model:value="model.name" maxlength="200" show-count />
+                <div class="field-with-hint">
+                  <NInput v-model:value="model.name" maxlength="200" show-count />
+                  <small class="field-hint">必填，去除首尾空白后最多 200 个字符。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="商品状态">
-                <NSelect v-model:value="model.status" :options="[{ label: '上架', value: 'ACTIVE' }, { label: '下架', value: 'INACTIVE' }]" />
+                <div class="field-with-hint">
+                  <NSelect v-model:value="model.status" :options="[{ label: '上架', value: 'ACTIVE' }, { label: '下架', value: 'INACTIVE' }]" />
+                  <small class="field-hint">上架商品至少需要一个启用 SKU。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="标签" :span="2">
-                <NSelect v-model:value="model.tagIds" :options="tagOptions" multiple clearable filterable />
+                <div class="field-with-hint">
+                  <NSelect v-model:value="model.tagIds" :options="tagOptions" :max-tag-count="5" multiple clearable filterable />
+                  <small class="field-hint">最多 20 个标签；已停用标签仅可保留原选择。</small>
+                </div>
               </NFormItemGi>
             </NGrid>
           </section>
@@ -391,6 +478,7 @@ async function submit() {
                 :label="definition.name"
                 :required="definition.required"
               >
+                <div class="field-with-hint">
                 <NSelect
                   v-if="definition.valueType === 'ENUM'"
                   :value="attributeValue(definition.code) || null"
@@ -398,33 +486,43 @@ async function submit() {
                   clearable
                   @update:value="value => setAttributeValue(definition.code, value)"
                 />
-                <NSwitch
+                <NSelect
                   v-else-if="definition.valueType === 'BOOLEAN'"
-                  :value="attributeValue(definition.code) === 'true'"
+                  :value="attributeValue(definition.code) || null"
+                  :options="[{ label: '是 (true)', value: 'true' }, { label: '否 (false)', value: 'false' }]"
+                  clearable
+                  placeholder="请选择是或否"
                   @update:value="value => setAttributeValue(definition.code, value)"
                 />
-                <NInputNumber
+                <NInput
                   v-else-if="definition.valueType === 'INTEGER' || definition.valueType === 'DECIMAL'"
-                  :value="numericValue(attributeValue(definition.code))"
-                  :precision="definition.valueType === 'INTEGER' ? 0 : undefined"
-                  style="width: 100%"
+                  :value="attributeValue(definition.code)"
                   @update:value="value => setAttributeValue(definition.code, value)"
                 />
                 <NInput
                   v-else
                   :value="attributeValue(definition.code)"
-                  :maxlength="definition.maxLength ?? 1000"
+                  :maxlength="definition.maxLength ?? undefined"
                   @update:value="value => setAttributeValue(definition.code, value)"
                 />
+                <small class="field-hint">{{ attributeHint(definition) }}</small>
+                </div>
               </NFormItemGi>
             </NGrid>
+          </section>
+          <section v-if="definitionsReady && historicalAttributes.length" class="form-section">
+            <h3>历史属性（只读）</h3>
+            <div v-for="attribute in historicalAttributes" :key="attribute.code">
+              {{ attribute.code }}：{{ attribute.value }}
+            </div>
+            <small class="field-hint">停用或已移除定义的属性按原值保留。</small>
           </section>
 
           <section class="form-section">
             <div class="section-toolbar">
               <h3>商品展示视频</h3>
               <NSpace>
-                <NUpload :show-file-list="false" accept="video/mp4,video/webm,video/ogg" :custom-request="uploadVideo">
+                <NUpload :key="`video-${formSession}`" :disabled="pendingUploads > 0" :show-file-list="false" accept="video/mp4,video/webm,video/ogg" :custom-request="uploadVideo">
                   <NButton size="small" secondary :loading="pendingUploads > 0">
                     <template #icon><Film :size="15" /></template>
                     上传视频
@@ -445,20 +543,35 @@ async function submit() {
           <section class="form-section">
             <h3>展示内容</h3>
             <NFormItem label="商品描述">
+              <div class="field-with-hint">
               <NInput v-model:value="model.description" type="textarea" maxlength="4000" show-count :autosize="{ minRows: 3, maxRows: 8 }" />
+              <small class="field-hint">可空，最多 4000 个字符。</small>
+              </div>
             </NFormItem>
             <NFormItem label="版型与穿着感受">
+              <div class="field-with-hint">
               <NInput v-model:value="model.fitSense" maxlength="255" show-count />
+              <small class="field-hint">可空，最多 255 个字符。</small>
+              </div>
             </NFormItem>
             <NGrid cols="1 m:3" :x-gap="16" responsive="screen">
               <NFormItemGi label="商品卖点">
+                <div class="field-with-hint">
                 <NDynamicInput v-model:value="model.highlights" :max="10" placeholder="商品卖点" />
+                <small class="field-hint">最多 10 项，每项必填且最多 255 个字符。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="设计细节">
+                <div class="field-with-hint">
                 <NDynamicInput v-model:value="model.designAndExtras" :max="12" placeholder="设计细节" />
+                <small class="field-hint">最多 12 项，每项必填且最多 255 个字符。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="洗护说明">
+                <div class="field-with-hint">
                 <NDynamicInput v-model:value="model.careInstructions" :max="12" placeholder="洗护说明" />
+                <small class="field-hint">最多 12 项，每项必填且最多 255 个字符。</small>
+                </div>
               </NFormItemGi>
             </NGrid>
           </section>
@@ -466,16 +579,16 @@ async function submit() {
           <section class="form-section">
             <div class="section-toolbar">
               <h3>面料</h3>
-              <NButton size="small" secondary @click="addMaterial">添加面料</NButton>
+              <NButton size="small" secondary :disabled="model.materials.length >= 10" @click="addMaterial">添加面料</NButton>
             </div>
             <div v-for="(material, index) in model.materials" :key="index" class="material-row">
               <div class="field-with-hint">
                 <NInput v-model:value="material.name" maxlength="100" placeholder="面料名称" />
-                <small class="field-hint">名称不能为空。</small>
+                <small class="field-hint">最多 10 项；名称必填，最多 100 个字符。</small>
               </div>
               <div class="field-with-hint">
-                <NInput v-model:value="material.percentage" maxlength="6" placeholder="百分比" />
-                <small class="field-hint">大于 0，所有面料占比合计须为 100%。</small>
+                <NInput v-model:value="material.percentage" placeholder="百分比" />
+                <small class="field-hint">大于 0 的十进制数，不接受科学计数法；所有面料占比合计须精确为 100%。</small>
               </div>
               <NButton quaternary circle type="error" aria-label="删除面料" @click="model.materials.splice(index, 1)"><Trash2 :size="15" /></NButton>
             </div>
@@ -486,18 +599,25 @@ async function submit() {
             <div class="section-toolbar">
               <h3>商品图片</h3>
               <NSpace>
-                <NUpload :show-file-list="false" accept="image/jpeg,image/png,image/webp,image/gif" :custom-request="uploadImage">
+                <NUpload :key="`image-${formSession}`" :disabled="model.images.length >= 12" :show-file-list="false" accept="image/jpeg,image/png,image/webp,image/gif" :custom-request="uploadImage">
                   <NButton size="small" secondary :loading="pendingUploads > 0">
                     <template #icon><ImagePlus :size="15" /></template>
                     上传图片
                   </NButton>
                 </NUpload>
-                <NButton size="small" secondary @click="addImageUrl">添加地址</NButton>
+                <NButton size="small" secondary :disabled="model.images.length >= 12" @click="addImageUrl">添加地址</NButton>
               </NSpace>
             </div>
+            <small class="field-hint">支持 JPEG、PNG、WebP、GIF；最多 12 张，有图片时必须且只能选择一张主图。</small>
             <div v-for="(image, index) in model.images" :key="index" class="image-row">
+              <div class="field-with-hint">
               <NInput v-model:value="image.url" maxlength="512" placeholder="https://" />
+              <small class="field-hint">图片地址必填，最多 512 个字符。</small>
+              </div>
+              <div class="field-with-hint">
               <NInput v-model:value="image.altText" maxlength="255" placeholder="替代文本" />
+              <small class="field-hint">可空，最多 255 个字符。</small>
+              </div>
               <NRadio :checked="image.primary" @update:checked="(checked: boolean) => checked && setPrimaryImage(index)">主图</NRadio>
               <div class="image-actions">
                 <NButton quaternary circle aria-label="图片上移" :disabled="index === 0" @click="moveImage(index, -1)"><ArrowUp :size="15" /></NButton>
@@ -517,7 +637,7 @@ async function submit() {
       <template #footer>
         <NSpace justify="end">
           <NButton :disabled="submitting" @click="emit('update:open', false)">取消</NButton>
-          <NButton type="primary" :loading="submitting" :disabled="pendingUploads > 0" @click="submit">保存</NButton>
+          <NButton type="primary" :loading="submitting" :disabled="pendingUploads > 0 || !definitionsReady || submitting" @click="submit">保存</NButton>
         </NSpace>
       </template>
     </NDrawerContent>

@@ -10,6 +10,7 @@ import type {
   CustomerOrderCompletion,
   CustomerOrderIdempotencyKey,
   CustomerOrderPayment,
+  CustomerOrderQuote,
   CustomerOrderRefund,
   CustomerOrderRefundStatus,
   CustomerOrdersResponse,
@@ -17,6 +18,7 @@ import type {
   CustomerProfile,
   CustomerProfileUpdateInput,
   CustomerProfileUpdateResponse,
+  CustomerQuoteInput,
   CustomerShipment,
   CustomerShipmentsResponse
 } from '~/types/customer-account'
@@ -144,6 +146,12 @@ export function useCustomerAccountApi() {
       return http.post<CustomerOrderIdempotencyKey>('/orders/idempotency-keys')
     },
 
+    quoteOrder(input: CustomerQuoteInput) {
+      return http.post<CustomerOrderQuote, CustomerQuoteInput>('/orders/quote', input, {
+        businessErrorStatuses: [403]
+      })
+    },
+
     placeOrder(input: CustomerPlaceOrderInput, idempotencyKey: string) {
       return http.post<CustomerOrder, CustomerPlaceOrderInput>('/orders', input, {
         headers: { 'Idempotency-Key': idempotencyKey },
@@ -151,10 +159,10 @@ export function useCustomerAccountApi() {
       })
     },
 
-    openOrderCheckout(orderNo: string) {
-      return http.post<CustomerOrderCheckout>(
+    openOrderCheckout(orderNo: string, mobile: boolean) {
+      return http.post<CustomerOrderCheckout, { mobile: boolean }>(
         `/orders/${encodeURIComponent(orderNo)}/checkout`,
-        undefined,
+        { mobile },
         {
           businessErrorStatuses: [403]
         }

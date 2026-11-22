@@ -30,10 +30,15 @@ import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.controller.admin.AdminOrderController
 import top.foxball.shopmall.handler.GlobalExceptionHandler
 import top.foxball.shopmall.handler.OrderNotFoundException
+import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
 import top.foxball.shopmall.service.AdminOrderPaymentView
 import top.foxball.shopmall.service.AdminOrderQuery
 import top.foxball.shopmall.service.AdminOrderDetails
+import top.foxball.shopmall.service.CheckoutAmounts
+import top.foxball.shopmall.service.CheckoutCurrency
+import top.foxball.shopmall.service.CheckoutQuote
+import top.foxball.shopmall.service.CheckoutQuoteItem
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderCheckoutView
@@ -41,6 +46,7 @@ import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.OrderService
 import top.foxball.shopmall.service.OrderView
 import top.foxball.shopmall.service.PlaceOrderCommand
+import top.foxball.shopmall.service.QuoteOrderCommand
 import top.foxball.shopmall.service.UserService
 import top.foxball.shopmall.shared.IssuedKey
 import top.foxball.shopmall.shared.OrderIdempotencyKeyService
@@ -49,6 +55,7 @@ import java.math.BigDecimal
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentProviderId
 import top.foxball.shopmall.service.payMent.PaymentStatus
+import java.time.LocalDateTime
 import java.util.UUID
 
 class OrderControllerTest {
@@ -105,9 +112,48 @@ class OrderControllerTest {
         )
             .andExpect(status().isCreated)
             .andExpect(jsonPath("$.data.order_no").value("ORD-API-1"))
+            .andExpect(jsonPath("$.data.currency").value("USD"))
+            .andExpect(jsonPath("$.data.payment_provider").value("stripe"))
             .andExpect(jsonPath("$.data.items[0].unit_price").value(29.99))
 
         verify(orderService).placeOrder(7L, expectedCommand, "idem-1")
+    }
+
+    @Test
+    fun `quote returns CNY line amounts provider options and local ISO expiry`() {
+        authenticate(7L)
+        val addressId = UUID.randomUUID()
+        val quoteId = UUID.randomUUID()
+        val command = QuoteOrderCommand(listOf(OrderLineCommand(40, 2)), addressId, "CNY", mobile = true)
+        val total = BigDecimal("14.04")
+        `when`(orderService.quoteOrder(7L, command)).thenReturn(
+            CheckoutQuote(
+                quoteId,
+                CheckoutCurrency.CNY,
+                CheckoutAmounts(total, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, total),
+                LocalDateTime.parse("2026-11-22T03:05:00"),
+                CheckoutCurrency.entries,
+                listOf(CheckoutQuoteItem(40, 2, BigDecimal("7.02"), total)),
+            ),
+        )
+
+        mockMvc.perform(
+            post("/api/orders/quote")
+                .param("variant_ids", "40")
+                .param("quantities", "2")
+                .param("address_id", addressId.toString())
+                .param("currency", "CNY")
+                .param("mobile", "true"),
+        )
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.quote_id").value(quoteId.toString()))
+            .andExpect(jsonPath("$.data.currency").value("CNY"))
+            .andExpect(jsonPath("$.data.payment_provider").value("alipay"))
+            .andExpect(jsonPath("$.data.expires_at").value("2026-11-22T03:05:00"))
+            .andExpect(jsonPath("$.data.available_options[0].payment_provider").value("stripe"))
+            .andExpect(jsonPath("$.data.items[0].variant_id").value(40))
+            .andExpect(jsonPath("$.data.items[0].unit_price").value(7.02))
+            .andExpect(jsonPath("$.data.total_amount").value(14.04))
     }
 
     @Test
@@ -313,10 +359,46 @@ class OrderControllerTest {
             .andExpect(jsonPath("$.data.amount_matches_order").value(true))
 
         verify(orderPaymentService).queryAdminPaymentStatus(99L, "ORD-API-1")
+        verify(orderPaymentService, never()).reconcileAdminPayment(99L, "ORD-API-1")
     }
 
     @Test
-    fun `admin can manually set the final order status after querying Stripe`() {
+    fun `admin can reconcile Stripe collection without sending an order status`() {
+        authenticate(99L)
+        `when`(orderPaymentService.reconcileAdminPayment(99L, "ORD-API-1")).thenReturn(
+            AdminOrderPaymentView(
+                orderNo = "ORD-API-1",
+                orderStatus = OrderStatus.PAID,
+                paymentStatus = OrderPaymentStatus.PAID,
+                provider = PaymentProviderId("stripe"),
+                providerStatus = PaymentStatus.SUCCEEDED,
+                querySource = AdminOrderPaymentQuerySource.PAYMENT_INTENT,
+                paymentIntentId = "pi_test_123",
+                checkoutSessionId = "cs_test_123",
+                paymentIntentStatus = "succeeded",
+                checkoutSessionStatus = "complete",
+                checkoutPaymentStatus = "paid",
+                amount = PaymentAmount(BigDecimal("29.99"), "USD"),
+                amountMatchesOrder = true,
+                failureCode = null,
+                failureMessage = null,
+            ),
+        )
+
+        mockMvc.perform(post("/admin/api/orders/ORD-API-1/reconcile-payment"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.order_no").value("ORD-API-1"))
+            .andExpect(jsonPath("$.data.order_status").value("PAID"))
+            .andExpect(jsonPath("$.data.payment_status").value("PAID"))
+            .andExpect(jsonPath("$.data.payment_intent_id").value("pi_test_123"))
+            .andExpect(jsonPath("$.data.amount_matches_order").value(true))
+
+        verify(orderPaymentService).reconcileAdminPayment(99L, "ORD-API-1")
+        verify(orderService, never()).updateAdminStatus(99L, "ORD-API-1", OrderStatus.PAID)
+    }
+
+    @Test
+    fun `legacy status endpoint returns the settled payment state`() {
         authenticate(99L)
         val updated = OrderEntity(
             id = 10,
@@ -338,6 +420,17 @@ class OrderControllerTest {
             .andExpect(jsonPath("$.data.payment_status").value("PAID"))
 
         verify(orderService).updateAdminStatus(99L, "ORD-API-1", OrderStatus.PAID)
+    }
+
+    @Test
+    fun `legacy status endpoint reports a conflict when Stripe cannot verify collection`() {
+        authenticate(99L)
+        `when`(orderService.updateAdminStatus(99L, "ORD-API-1", OrderStatus.PAID))
+            .thenThrow(OrderStatusException("订单尚未创建 Stripe 支付记录"))
+
+        mockMvc.perform(post("/admin/api/orders/ORD-API-1/status").param("status", "PAID"))
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.message").value("订单尚未创建 Stripe 支付记录"))
     }
 
     @Test

@@ -1,3 +1,12 @@
+import java.lang.classfile.ClassFile
+import java.lang.classfile.ClassTransform
+import java.lang.classfile.MethodModel
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
 plugins {
     kotlin("jvm") version "2.3.21"
     kotlin("plugin.spring") version "2.3.21"
@@ -26,6 +35,50 @@ repositories {
     mavenCentral()
 }
 
+val alipaySdkVersion = "4.40.630.ALL"
+val alipaySdkSource = configurations.dependencyScope("alipaySdkSource")
+val alipaySdkUpstream = configurations.resolvable("alipaySdkUpstream") {
+    extendsFrom(alipaySdkSource.get())
+    isTransitive = false
+}
+val patchAlipaySdk by tasks.registering {
+    description = "Remove the audited Alipay ALL SDK initializer that clears JVM certpath restrictions"
+    inputs.files(alipaySdkUpstream)
+    val patchedJar = layout.buildDirectory.file("alipay-sdk/alipay-sdk-java-$alipaySdkVersion-patched.jar")
+    outputs.file(patchedJar)
+    doLast {
+        val upstream = alipaySdkUpstream.get().singleFile
+        val digest = MessageDigest.getInstance("SHA-256").digest(upstream.readBytes())
+        check(HexFormat.of().formatHex(digest) == "a1eabcb98ba814690a8aaa06a39a378fe37962748bef3f93fd6d03102cb96999") {
+            "Alipay SDK changed. Audit AbstractAlipayClient before updating the pinned digest."
+        }
+        val destination = patchedJar.get().asFile
+        destination.parentFile.mkdirs()
+        val clientClass = "com/alipay/api/AbstractAlipayClient.class"
+        ZipFile(upstream).use { input ->
+            val classFile = ClassFile.of()
+            val client = input.getInputStream(requireNotNull(input.getEntry(clientClass))).use {
+                classFile.parse(it.readBytes())
+            }
+            check(client.methods().count { it.methodName().stringValue() == "<clinit>" } == 1)
+            val patched = classFile.transformClass(client, ClassTransform.dropping {
+                it is MethodModel && it.methodName().stringValue() == "<clinit>"
+            })
+            ZipOutputStream(destination.outputStream().buffered()).use { output ->
+                for (entry in input.entries()) {
+                    output.putNextEntry(ZipEntry(entry.name).apply { time = 0 })
+                    if (entry.name == clientClass) {
+                        output.write(patched)
+                    } else {
+                        input.getInputStream(entry).use { it.copyTo(output) }
+                    }
+                    output.closeEntry()
+                }
+            }
+        }
+    }
+}
+
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")
@@ -42,6 +95,12 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.85")
     implementation("tools.jackson.module:jackson-module-kotlin")
     implementation("com.stripe:stripe-java:33.1.1")
+    add(alipaySdkSource.name, "com.alipay.sdk:alipay-sdk-java:$alipaySdkVersion")
+    implementation(files(patchAlipaySdk))
+    runtimeOnly("commons-logging:commons-logging:1.3.6")
+    runtimeOnly("com.alibaba:fastjson:1.2.83_noneautotype")
+    runtimeOnly("org.dom4j:dom4j:2.0.3")
+    runtimeOnly("com.squareup.okhttp3:okhttp:4.12.0")
     compileOnly("org.projectlombok:lombok")
     developmentOnly("org.springframework.boot:spring-boot-devtools")
     runtimeOnly("org.postgresql:postgresql")

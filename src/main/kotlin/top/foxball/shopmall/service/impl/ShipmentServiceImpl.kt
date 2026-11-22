@@ -11,7 +11,9 @@ import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.NormalizedTrackingStatus
 import top.foxball.shopmall.entity.jdbc.OrderEntity
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
@@ -31,12 +33,15 @@ import top.foxball.shopmall.repository.FulfillmentQueryRepository
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.repository.ShipmentTrackRepository
+import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminShipmentQuery
 import top.foxball.shopmall.service.DomainEventPublisher
+import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.ShipmentDetails
 import top.foxball.shopmall.service.ShipmentService
 import top.foxball.shopmall.shared.LogisticsIdempotencyService
@@ -63,6 +68,8 @@ class ShipmentServiceImpl(
     private val shipmentNoGenerator: ShipmentNoGenerator,
     private val entityManager: EntityManager,
     private val clock: Clock,
+    private val outboxEventRepository: OutboxEventRepository,
+    private val stripeWebhookEventRepository: StripeWebhookEventRepository,
 ) : ShipmentService {
 
     @Transactional
@@ -109,9 +116,12 @@ class ShipmentServiceImpl(
                 tracks = shipmentTrackRepository.findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(it),
             )
         }
-        if (order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED)) {
+        if (order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED) ||
+            order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)
+        ) {
             throw OrderStatusException("当前订单不可创建运单")
         }
+        requireDisputeCleared(order)
         val orderId = requireNotNull(order.id)
         val requestIds = orderItemIds
         if (requestIds.distinct().size != requestIds.size) {
@@ -415,6 +425,7 @@ class ShipmentServiceImpl(
                     .findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(shipmentId),
             )
         }
+        if (shipment.status == ShipmentStatus.LABEL_CREATED) requireDisputeCleared(order)
         note?.let { shipment.note = it }
         ensureDispatchedLocked(order, shipment, clock.instant())
         val shipmentId = requireNotNull(shipment.id)
@@ -740,8 +751,31 @@ class ShipmentServiceImpl(
         }
     }
 
+    private fun requireDisputeCleared(order: OrderEntity) {
+        val queuedDispute = order.paymentIntentId?.let {
+            stripeWebhookEventRepository.existsByPaymentIntentIdAndEventTypeInAndProcessedAtIsNull(
+                it, PaymentDisputeCase.webhookEventTypes,
+            )
+        } == true
+        if (queuedDispute || outboxEventRepository.existsByAggregateTypeAndAggregateIdAndEventTypeAndStatus(
+                "ORDER", requireNotNull(order.id), PaymentDisputeCase.EVENT_TYPE, OutboxEvent.Status.NEEDS_REPLAY,
+            )
+        ) throw OrderStatusException("订单存在 Stripe 支付争议，请先在支付任务中核查")
+    }
+
     private fun ensureDispatchedLocked(order: OrderEntity, shipment: Shipment, occurredAt: Instant): Shipment {
         requireMutableShipment(shipment)
+        if (order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)) {
+            if (shipment.status in setOf(
+                    ShipmentStatus.IN_TRANSIT,
+                    ShipmentStatus.OUT_FOR_DELIVERY,
+                    ShipmentStatus.DELIVERED,
+                )
+            ) {
+                return shipment
+            }
+            throw ShipmentStatusException("订单退款中或已全额退款，不可发货")
+        }
         val shipmentId = requireNotNull(shipment.id)
         if (shipment.status == ShipmentStatus.LABEL_CREATED) {
             // 条件 UPDATE 只接受 LABEL_CREATED → IN_TRANSIT，重复在途事件返回 0 行。

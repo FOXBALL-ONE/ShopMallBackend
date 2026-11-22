@@ -8,11 +8,14 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.context.annotation.Import
+import org.springframework.data.redis.listener.RedisMessageListenerContainer
 import org.springframework.http.HttpHeaders
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
@@ -25,12 +28,15 @@ import top.foxball.shopmall.authentication.TokenType
 import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.entity.jdbc.Role
+import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
+import java.util.UUID
 
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @Import(AdminApiSecurityIntegrationTest.AdminApiSecurityProbe::class)
+@MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 class AdminApiSecurityIntegrationTest @Autowired constructor(
     private val mockMvc: MockMvc,
     private val jwtService: JwtService,
@@ -55,6 +61,41 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
         mockMvc.perform(get("/api/support-tickets/options"))
             .andExpect(status().isUnauthorized)
             .andExpect(jsonPath("$.status").value(401))
+    }
+
+    @Test
+    fun `issued customer tokens lose access when the account is disabled or deleted`() {
+        val accountStates = listOf(Status.ACTIVE to false, Status.INACTIVE to true, Status.DELETED to false)
+        for ((accountStatus, enabled) in accountStates) {
+            val userId = createUser(Role.CUSTOMER)
+            val authorization = bearerToken(userId, "CUSTOMER")
+            mockMvc.perform(get("/api/cart").header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().isOk)
+
+            userRepository.saveAndFlush(userRepository.findById(userId).orElseThrow().apply {
+                this.status = accountStatus
+                this.enabled = enabled
+            })
+
+            mockMvc.perform(get("/api/cart").header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().isUnauthorized)
+            mockMvc.perform(delete("/api/cart").header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().isUnauthorized)
+            mockMvc.perform(get("/api/users/me/delivery-addresses").header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().isUnauthorized)
+            mockMvc.perform(post("/api/orders/idempotency-keys").header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().isUnauthorized)
+            mockMvc.perform(
+                post("/api/orders")
+                    .header(HttpHeaders.AUTHORIZATION, authorization)
+                    .header("Idempotency-Key", UUID.randomUUID().toString())
+                    .param("variant_ids", "1")
+                    .param("quantities", "1")
+                    .param("address_id", UUID.randomUUID().toString()),
+            ).andExpect(status().isUnauthorized)
+            mockMvc.perform(get("/api/product-types").header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().isOk)
+        }
     }
 
     @Test
@@ -115,7 +156,7 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
     fun `customer access token cannot access admin api`() {
         mockMvc.perform(
             get("/admin/api/security-probe")
-                .header("Authorization", bearerToken(userId = 41L, role = "CUSTOMER")),
+                .header("Authorization", bearerToken(userId = createUser(Role.CUSTOMER), role = "CUSTOMER")),
         )
             .andExpect(status().isForbidden)
             .andExpect(jsonPath("$.status").value(403))
@@ -123,19 +164,20 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
 
     @Test
     fun `admin access token authenticates on admin api`() {
+        val adminId = createUser(Role.ADMIN)
         mockMvc.perform(
             get("/admin/api/security-probe")
-                .header("Authorization", bearerToken(userId = 42L, role = "ADMIN")),
+                .header("Authorization", bearerToken(userId = adminId, role = "ADMIN")),
         )
             .andExpect(status().isOk)
-            .andExpect(jsonPath("$.user_id").value(42L))
+            .andExpect(jsonPath("$.user_id").value(adminId))
     }
 
     @Test
     fun `customer access token can access customer support ticket api`() {
         mockMvc.perform(
             get("/api/support-tickets/options")
-                .header("Authorization", bearerToken(userId = 41L, role = "CUSTOMER")),
+                .header("Authorization", bearerToken(userId = createUser(Role.CUSTOMER), role = "CUSTOMER")),
         )
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.default_priority").value("LOW"))
@@ -145,7 +187,7 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
     fun `credentialed cors exposes retry after header`() {
         mockMvc.perform(
             get("/api/support-tickets/options")
-                .header("Authorization", bearerToken(userId = 41L, role = "CUSTOMER"))
+                .header("Authorization", bearerToken(userId = createUser(Role.CUSTOMER), role = "CUSTOMER"))
                 .header(HttpHeaders.ORIGIN, "https://frontend.example.test"),
         )
             .andExpect(status().isOk)
@@ -153,20 +195,29 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
     }
     @Test
     fun `admin access token can use customer support ticket entry points`() {
+        val adminId = createUser(Role.ADMIN)
         mockMvc.perform(
             get("/api/support-tickets/options")
-                .header("Authorization", bearerToken(userId = 42L, role = "ADMIN")),
+                .header("Authorization", bearerToken(userId = adminId, role = "ADMIN")),
         )
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.default_priority").value("LOW"))
 
         mockMvc.perform(
             get("/api/support-tickets")
-                .header("Authorization", bearerToken(userId = 42L, role = "ADMIN")),
+                .header("Authorization", bearerToken(userId = adminId, role = "ADMIN")),
         )
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.list").isArray)
     }
+
+    private fun createUser(role: Role): Long {
+        val username = "security-${UUID.randomUUID()}"
+        return requireNotNull(userRepository.saveAndFlush(
+            User(username = username, email = "$username@example.test", password = "test-password", role = role),
+        ).id)
+    }
+
     private fun bearerToken(userId: Long, role: String): String =
         "Bearer ${jwtService.issue(userId, TokenType.ACCESS, ttlSeconds = 60, role = role).token}"
 

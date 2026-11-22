@@ -3,6 +3,8 @@ package top.foxball.shopmall.service
 import java.math.BigDecimal
 import java.time.LocalDateTime
 
+data class ShoppingCartVariantAttribute(val code: String, val value: String)
+
 data class ShoppingCartItemView(
     val id: Long,
     val productId: Long,
@@ -24,6 +26,7 @@ data class ShoppingCartItemView(
     val primaryImage: String?,
     val createdAt: LocalDateTime?,
     val updatedAt: LocalDateTime?,
+    val variantAttributes: List<ShoppingCartVariantAttribute> = emptyList(),
 )
 
 data class ShoppingCartView(

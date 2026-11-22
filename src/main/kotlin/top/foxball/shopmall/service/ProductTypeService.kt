@@ -11,6 +11,7 @@ data class ProductTypeMutation(
     val description: String?,
     val active: Boolean,
     val displayOrder: Int,
+    val version: Long? = null,
 )
 
 data class AttributeDefinitionMutation(
@@ -24,6 +25,7 @@ data class AttributeDefinitionMutation(
     val maxLength: Int?,
     val displayOrder: Int,
     val active: Boolean,
+    val version: Long? = null,
 )
 
 interface ProductTypeService {

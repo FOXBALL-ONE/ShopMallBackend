@@ -2,19 +2,29 @@ package top.foxball.shopmall.service.impl
 
 import org.springframework.stereotype.Service
 import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.support.TransactionTemplate
+import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderCheckoutView
+import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.payMent.PaymentAmount
+import top.foxball.shopmall.service.payMent.PaymentCancelRequest
 import top.foxball.shopmall.service.payMent.PaymentClientAction
 import top.foxball.shopmall.service.payMent.PaymentCreateRequest
 import top.foxball.shopmall.service.payMent.PaymentProviderError
 import top.foxball.shopmall.service.payMent.PaymentProviderException
+import top.foxball.shopmall.service.payMent.PaymentQueryRequest
+import top.foxball.shopmall.service.payMent.PaymentStatus
+import top.foxball.shopmall.service.payMent.stripe.StripeCheckoutSession
 import top.foxball.shopmall.service.payMent.stripe.StripeProperties
 import top.foxball.shopmall.service.payMent.stripe.StripeService
 import java.net.URI
@@ -27,16 +37,21 @@ import java.time.Instant
  * 数据库读写使用短事务；创建和查询 Stripe 会话始终发生在事务之外，避免外部网络调用占用订单锁。
  */
 @Service
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
 class OrderCheckoutServiceImpl(
     private val orderRepository: OrderRepository,
     private val stripeService: StripeService,
     private val stripeProperties: StripeProperties,
     private val clock: Clock,
     transactionManager: PlatformTransactionManager,
+    private val alipayOrders: AlipayOrderPaymentService? = null,
 ) : OrderCheckoutService {
     private val transactions = TransactionTemplate(transactionManager)
 
-    override fun openCheckout(customerId: Long, orderNo: String): OrderCheckoutView {
+    override fun openCheckout(customerId: Long, orderNo: String): OrderCheckoutView =
+        openCheckout(customerId, orderNo, false)
+
+    override fun openCheckout(customerId: Long, orderNo: String, mobile: Boolean): OrderCheckoutView {
         val candidate = requireNotNull(transactions.execute {
             val order = orderRepository.findByOrderNoAndCustomerId(orderNo, customerId)
                 ?: orderRepository.findByOrderNo(orderNo)
@@ -47,7 +62,10 @@ class OrderCheckoutServiceImpl(
                         }
                     }
                 ?: throw OrderNotFoundException()
-            if (order.status != OrderStatus.PENDING_PAYMENT) {
+            if (order.paymentStatus == OrderPaymentStatus.PROCESSING) {
+                throw OrderStatusException("付款正在处理中，请等待支付结果")
+            }
+            if (order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT) {
                 throw OrderStatusException("当前订单不可发起支付")
             }
             val expiresAt = requireNotNull(order.expiresAt) { "待支付订单必须设置支付截止时间" }
@@ -61,8 +79,12 @@ class OrderCheckoutServiceImpl(
                 currency = order.currency,
                 expiresAt = expiresAt,
                 sessionId = order.stripeCheckoutSessionId,
+                paymentProvider = order.effectivePaymentProvider,
             )
         })
+        if (candidate.paymentProvider == "alipay") {
+            return requireNotNull(alipayOrders).openCheckout(customerId, orderNo, mobile)
+        }
         candidate.sessionId?.let { return reuseCheckout(candidate, it) }
 
         val storefrontBaseUrl = stripeProperties.checkout.storefrontBaseUrl.toString().trimEnd('/')
@@ -82,60 +104,64 @@ class OrderCheckoutServiceImpl(
         val sessionId = requireNotNull(transaction.checkoutReference) {
             "Stripe Checkout payment did not return a session reference"
         }
-        val checkoutUrl = (transaction.clientAction as? PaymentClientAction.Redirect)?.url?.toString()
-            ?: throw PaymentProviderException(
-                provider = stripeService.provider,
-                error = PaymentProviderError.UNKNOWN,
-                retryable = false,
-                message = "Stripe Checkout payment did not return a redirect URL",
-            )
-
         val binding = requireNotNull(transactions.execute {
-            if (orderRepository.attachStripeCheckoutSession(
-                    candidate.orderId,
-                    sessionId,
-                    transaction.providerPaymentId,
-                ) == 1
+            val current = orderRepository.lockById(candidate.orderId)
+                ?: return@execute CheckoutBinding()
+            val boundSessionId = current.stripeCheckoutSessionId
+            val unpaid = current.status == OrderStatus.PENDING_PAYMENT &&
+                current.paymentStatus == OrderPaymentStatus.PENDING_PAYMENT
+            val canOpen = unpaid && current.expiresAt?.isAfter(clock.instant()) == true
+
+            if (boundSessionId == null && unpaid && current.paymentIntentId == null) {
+                check(orderRepository.attachStripeCheckoutSession(candidate.orderId, sessionId, transaction.providerPaymentId) == 1)
+                // 到期时保留会话引用，让超时任务可以重试关闭 Stripe 会话。
+                return@execute CheckoutBinding(sessionId, canOpen, expireCreatedSession = !canOpen, newlyAttached = true)
+            }
+            if (boundSessionId == null && current.status == OrderStatus.CANCELLED &&
+                current.paymentStatus == OrderPaymentStatus.CANCELLED && current.paymentIntentId == null
             ) {
-                CheckoutBinding(attached = true, sessionId = sessionId)
-            } else {
-                val current = orderRepository.findById(candidate.orderId).orElse(null)
-                CheckoutBinding(attached = false, sessionId = current?.stripeCheckoutSessionId)
+                // 取消先提交时，会话从未对客户公开。保留引用供补偿任务重试。
+                current.stripeCheckoutSessionId = sessionId
+                current.paymentIntentId = transaction.providerPaymentId
+                current.paymentCancellationPending = true
+                return@execute CheckoutBinding(sessionId)
             }
+
+            CheckoutBinding(boundSessionId, canOpen, expireCreatedSession = boundSessionId != sessionId)
         })
-        if (binding.attached) {
-            return OrderCheckoutView(candidate.orderNo, OrderStatus.PENDING_PAYMENT, checkoutUrl, candidate.expiresAt)
-        }
-
-        val winnerSessionId = binding.sessionId
-        if (winnerSessionId != null) {
-            if (winnerSessionId == sessionId) {
-                return OrderCheckoutView(candidate.orderNo, OrderStatus.PENDING_PAYMENT, checkoutUrl, candidate.expiresAt)
+        if (binding.expireCreatedSession) {
+            val session = expireAndReadCheckout(stripeService, sessionId)
+            check(session.id == sessionId && session.status == "expired" && session.paymentStatus != "paid") {
+                "Unable to expire unused Stripe Checkout Session"
             }
-            stripeService.expireCheckoutSession(sessionId)
-            return reuseCheckout(candidate, winnerSessionId)
         }
-
-        stripeService.expireCheckoutSession(sessionId)
-        throw OrderStatusException("订单状态已变化，无法创建支付会话")
+        val winnerSessionId = binding.sessionId?.takeIf { binding.canOpen }
+            ?: throw OrderStatusException("订单状态已变化，无法创建支付会话")
+        if (winnerSessionId == sessionId && binding.newlyAttached && clock.instant().isBefore(candidate.expiresAt)) {
+            val checkoutUrl = (transaction.clientAction as? PaymentClientAction.Redirect)?.url?.toString()
+                ?.takeIf { transaction.rawStatus == "open" && transaction.status == PaymentStatus.PENDING }
+            if (checkoutUrl != null) return OrderCheckoutView(
+                candidate.orderNo, OrderStatus.PENDING_PAYMENT, checkoutUrl, candidate.expiresAt, currency = candidate.currency,
+            )
+        }
+        return reuseCheckout(candidate, winnerSessionId)
     }
 
     private fun reuseCheckout(candidate: CheckoutCandidate, sessionId: String): OrderCheckoutView {
         val session = stripeService.retrieveCheckoutSession(sessionId)
-        if (session.paymentIntentId != null) {
-            transactions.executeWithoutResult {
-                orderRepository.attachPaymentIntentToStripeCheckoutSession(session.id, session.paymentIntentId)
-            }
-        }
-        if (session.status != "open" || session.url.isNullOrBlank()) {
+        if (session.id != sessionId || session.status != "open" || session.paymentStatus == "paid" || session.url.isNullOrBlank()) {
             throw OrderStatusException("当前支付会话不可继续使用")
         }
-        return OrderCheckoutView(
-            orderNo = candidate.orderNo,
-            status = OrderStatus.PENDING_PAYMENT,
-            checkoutUrl = session.url,
-            expiresAt = candidate.expiresAt,
-        )
+        return requireNotNull(transactions.execute {
+            val order = orderRepository.lockById(candidate.orderId)
+            val expiresAt = order?.expiresAt
+            if (order == null || expiresAt == null || !expiresAt.isAfter(clock.instant()) ||
+                order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT ||
+                order.stripeCheckoutSessionId != sessionId
+            ) throw OrderStatusException("订单状态已变化，无法继续支付")
+            session.paymentIntentId?.let { orderRepository.attachPaymentIntentToStripeCheckoutSession(sessionId, it) }
+            OrderCheckoutView(candidate.orderNo, OrderStatus.PENDING_PAYMENT, session.url, expiresAt, currency = candidate.currency)
+        })
     }
 
     private data class CheckoutCandidate(
@@ -145,10 +171,102 @@ class OrderCheckoutServiceImpl(
         val currency: String,
         val expiresAt: Instant,
         val sessionId: String?,
+        val paymentProvider: String,
     )
 
     private data class CheckoutBinding(
-        val attached: Boolean,
-        val sessionId: String?,
+        val sessionId: String? = null,
+        val canOpen: Boolean = false,
+        val expireCreatedSession: Boolean = true,
+        val newlyAttached: Boolean = false,
     )
+}
+
+internal data class CheckoutPaymentReference(val sessionId: String?, val paymentIntentId: String?, val alipay: Boolean = false)
+
+internal fun OrderEntity.checkoutPaymentReference() =
+    CheckoutPaymentReference(stripeCheckoutSessionId, paymentIntentId)
+
+/** 库存释放前，确认渠道支付已结束且未收款。 */
+@Service
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
+class CheckoutCancellationGuard(
+    private val stripeService: StripeService,
+    private val paymentService: OrderPaymentService,
+) {
+    fun canRelease(orderId: Long, sessionId: String?, paymentIntentId: String?): Boolean {
+        val session = sessionId?.let(stripeService::retrieveCheckoutSession)
+        check(session == null || session.id == sessionId) { "Checkout Session mismatch" }
+        check(paymentIntentId == null || session?.paymentIntentId == null || paymentIntentId == session.paymentIntentId) {
+            "Checkout PaymentIntent mismatch"
+        }
+        val intentId = session?.paymentIntentId ?: paymentIntentId
+        val payment = intentId?.let { stripeService.queryPayment(PaymentQueryRequest(it)) }
+        check(payment == null || payment.providerPaymentId == intentId) { "PaymentIntent mismatch" }
+        if (session?.paymentStatus == "paid" || session?.status == "complete" ||
+            payment?.status == PaymentStatus.SUCCEEDED || payment?.status == PaymentStatus.PROCESSING ||
+            payment?.rawStatus == "requires_action"
+        ) {
+            paymentService.reconcilePayment(orderId)
+            return false
+        }
+
+        if (session != null) {
+            val closed = if (session.status == "open") expireAndReadCheckout(stripeService, session.id) else session
+            check(closed.id == session.id) { "Checkout Session mismatch" }
+            val finalIntentId = closed.paymentIntentId ?: intentId
+            check(intentId == null || finalIntentId == intentId) { "Checkout PaymentIntent changed during expiration" }
+            val finalPayment = if (session === closed) payment else finalIntentId?.let {
+                stripeService.queryPayment(PaymentQueryRequest(it))
+            }
+            check(finalPayment == null || finalPayment.providerPaymentId == finalIntentId) { "PaymentIntent mismatch" }
+            if (closed.paymentStatus == "paid" || closed.status == "complete" ||
+                finalPayment?.status == PaymentStatus.SUCCEEDED || finalPayment?.status == PaymentStatus.PROCESSING ||
+                finalPayment?.rawStatus == "requires_action"
+            ) {
+                paymentService.reconcilePayment(orderId)
+                return false
+            }
+            return closed.status == "expired" && closed.paymentStatus == "unpaid" &&
+                (finalPayment == null || finalPayment.status == PaymentStatus.CANCELLED ||
+                    finalPayment.rawStatus in setOf("requires_payment_method", "requires_confirmation"))
+        }
+        if (intentId == null || payment?.status == PaymentStatus.CANCELLED) return true
+
+        // 兼容仍保存独立 PaymentIntent 的历史订单。
+        try {
+            stripeService.cancelPayment(PaymentCancelRequest(intentId, "order-$orderId:cancel-payment"))
+        } catch (ex: PaymentProviderException) {
+            val current = stripeService.queryPayment(PaymentQueryRequest(intentId))
+            check(current.providerPaymentId == intentId) { "PaymentIntent mismatch" }
+            if (current.status != PaymentStatus.CANCELLED) {
+                if (current.status == PaymentStatus.SUCCEEDED || current.status == PaymentStatus.PROCESSING ||
+                    current.rawStatus == "requires_action"
+                ) {
+                    paymentService.reconcilePayment(orderId)
+                    return false
+                }
+                throw ex
+            }
+            return true
+        }
+        val current = stripeService.queryPayment(PaymentQueryRequest(intentId))
+        check(current.providerPaymentId == intentId) { "PaymentIntent mismatch" }
+        if (current.status == PaymentStatus.SUCCEEDED || current.status == PaymentStatus.PROCESSING ||
+            current.rawStatus == "requires_action"
+        ) paymentService.reconcilePayment(orderId)
+        return current.status == PaymentStatus.CANCELLED
+    }
+}
+
+private fun expireAndReadCheckout(stripeService: StripeService, sessionId: String): StripeCheckoutSession {
+    val expireFailure = try {
+        stripeService.expireCheckoutSession(sessionId)
+        null
+    } catch (ex: PaymentProviderException) {
+        ex
+    }
+    val session = stripeService.retrieveCheckoutSession(sessionId)
+    if (expireFailure != null && session.status == "open") throw expireFailure
+    return session
 }

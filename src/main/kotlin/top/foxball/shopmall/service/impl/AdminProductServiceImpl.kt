@@ -1,6 +1,7 @@
 package top.foxball.shopmall.service.impl
 
 import org.springframework.data.domain.Page
+import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.jpa.domain.Specification
 import org.springframework.stereotype.Service
@@ -8,10 +9,16 @@ import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.ProductType
+import top.foxball.shopmall.entity.jdbc.ProductStockAdjustment
 import top.foxball.shopmall.handler.ParamErrorException
+import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
+import top.foxball.shopmall.repository.ProductTypeRepository
+import top.foxball.shopmall.repository.ProductStockAdjustmentRepository
 import top.foxball.shopmall.service.AdminProductService
+import top.foxball.shopmall.service.AdminProductListSummary
+import top.foxball.shopmall.service.AdminProductVariantSummary
 import java.math.BigDecimal
 import java.time.LocalDateTime
 
@@ -20,6 +27,9 @@ import java.time.LocalDateTime
 class AdminProductServiceImpl(
     private val productRepository: ProductRepository,
     private val variantRepository: ProductVariantRepository,
+    private val orderItemRepository: OrderItemRepository,
+    private val stockAdjustmentRepository: ProductStockAdjustmentRepository,
+    private val productTypeRepository: ProductTypeRepository,
 ) : AdminProductService {
     override fun list(
         productType: String?,
@@ -32,7 +42,7 @@ class AdminProductServiceImpl(
         ascending: Boolean,
         page: Int,
         size: Int,
-    ): Page<Product> {
+    ): Page<AdminProductListSummary> {
         if (page < 0 || size !in 1..100) throw ParamErrorException("分页参数无效")
         val normalizedType = productType?.trim()?.uppercase()?.takeIf(String::isNotEmpty)
         val normalizedKeyword = keyword?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
@@ -99,19 +109,55 @@ class AdminProductServiceImpl(
             }
             criteriaBuilder.and(*predicates.toTypedArray())
         }
-        return productRepository.findAll(specification, PageRequest.of(page, size)).also { products ->
-            products.content.forEach { product ->
-                product.productType?.code
-                product.category?.id
-                product.highlights.size
-                product.materials.size
-                product.attributes.size
-                product.images.size
-                product.designAndExtras.size
-                product.careInstructions.size
-                product.tags.size
-                product.variants.forEach { it.attributes.size }
-            }
+        val products = productRepository.findAll(specification, PageRequest.of(page, size))
+        val productIds = products.content.map { requireNotNull(it.id) }
+        if (productIds.isEmpty()) return PageImpl(emptyList(), products.pageable, products.totalElements)
+        val rows = productRepository.findListRowsByIds(productIds).associateBy { it.id }
+        val images = productRepository.findImageSummariesByProductIds(productIds).groupBy { it.productId }
+        val variants = variantRepository.findAdminListRowsByProductIds(productIds).groupBy { it.productId }
+        val aggregates = variantRepository.findListAggregatesByProductIds(productIds, lowStockThreshold = lowStockThreshold)
+            .associateBy { it.productId }
+        return products.map { product ->
+            val id = requireNotNull(product.id)
+            val row = rows[id] ?: error("商品列表投影缺少商品 $id")
+            val aggregate = aggregates[id]
+            AdminProductListSummary(
+                id = row.id,
+                version = row.version,
+                productType = row.productType,
+                productTypeId = row.productTypeId,
+                categoryId = row.categoryId,
+                name = row.name,
+                status = row.status,
+                deletedAt = row.deletedAt,
+                images = images[id].orEmpty().map { image ->
+                    top.foxball.shopmall.entity.jdbc.ProductImage(image.imageUrl, image.altText, image.isPrimary)
+                },
+                videoUrl = row.videoUrl,
+                score = row.score,
+                variantCount = aggregate?.variantCount ?: 0L,
+                activeVariantCount = aggregate?.activeVariantCount ?: 0L,
+                minimumPrice = aggregate?.minimumPrice,
+                totalStock = aggregate?.totalStock ?: 0L,
+                totalSales = aggregate?.totalSales ?: 0L,
+                lowStockVariantCount = aggregate?.lowStockVariantCount ?: 0L,
+                variants = variants[id].orEmpty().map { variant ->
+                    AdminProductVariantSummary(
+                        id = variant.id,
+                        sku = variant.sku,
+                        size = variant.size,
+                        color = variant.color,
+                        price = variant.price,
+                        warehouseVolume = variant.warehouseVolume,
+                        salesVolume = variant.salesVolume,
+                        displayOrder = variant.displayOrder,
+                        status = variant.status,
+                        optionSignature = variant.optionSignature,
+                    )
+                },
+                createdAt = row.createdAt,
+                updatedAt = row.updatedAt,
+            )
         }
     }
 
@@ -125,6 +171,7 @@ class AdminProductServiceImpl(
             throw ParamErrorException("上架商品至少需要一个启用 SKU")
         }
         product.status = status
+        product.markUpdated()
         return status
     }
 
@@ -140,7 +187,10 @@ class AdminProductServiceImpl(
         ) {
             throw ParamErrorException("上架商品至少需要一个启用 SKU")
         }
-        products.forEach { it.status = status }
+        products.forEach {
+            it.status = status
+            it.markUpdated()
+        }
         return products.size
     }
 
@@ -154,15 +204,28 @@ class AdminProductServiceImpl(
         changed.forEach {
             it.status = Product.Status.INACTIVE
             it.deletedAt = LocalDateTime.now()
+            it.markUpdated()
         }
         return changed.size
     }
 
     @Transactional
     override fun permanentlyDelete(ids: Collection<Long>): Int {
-        val distinct = ids.distinct()
+        val distinct = ids.distinct().sorted()
+        if (distinct.isEmpty()) return 0
+        val typeIds = distinct.map { productRepository.findProductTypeIdById(it) ?: throw ParamErrorException("包含不存在的商品") }
+        typeIds.distinct().sorted().forEach {
+            productTypeRepository.findByIdForUpdate(it) ?: throw ParamErrorException("商品类型不存在")
+        }
         val products = productRepository.findAllByIdForUpdate(distinct)
         if (products.size != distinct.size || products.any { it.deletedAt == null }) throw ParamErrorException("永久删除只能包含已删除商品")
+        // 商品类型、商品、SKU 依次加锁。在商品和 SKU 锁内检查订单引用。
+        val variantIds = variantRepository.findAllByProductIdsForUpdate(distinct).map { requireNotNull(it.id) }
+        if (orderItemRepository.existsByProductIdIn(distinct) ||
+            (variantIds.isNotEmpty() && orderItemRepository.existsByVariantIdIn(variantIds))
+        ) {
+            throw ParamErrorException("商品或 SKU 已被历史订单引用，只能保留已删除状态，不能永久删除")
+        }
         productRepository.deleteCartItemsForProducts(distinct)
         productRepository.deleteReviewsForProducts(distinct)
         productRepository.deleteAll(products)
@@ -175,31 +238,59 @@ class AdminProductServiceImpl(
         if (product.deletedAt == null) throw ParamErrorException("商品未处于已删除状态")
         product.status = Product.Status.INACTIVE
         product.deletedAt = null
+        product.markUpdated()
         return product.status
     }
 
     @Transactional
-    override fun restore(ids: Collection<Long>): Int = ids.distinct().count { restore(it) != null }
+    override fun restore(ids: Collection<Long>): Int = ids.distinct().sorted().count { restore(it) != null }
 
     @Transactional
-    override fun adjustStock(variantId: Long, adjustment: Int): Int? {
-        if (adjustment == 0 || adjustment !in -1_000_000..1_000_000) throw ParamErrorException("库存调整量无效")
-        val variant = variantRepository.findById(variantId).orElse(null) ?: return null
-        val changed = if (adjustment > 0) {
-            variantRepository.increaseStock(variantId, adjustment, Int.MAX_VALUE - adjustment)
-        } else {
-            variantRepository.decreaseStock(variantId, -adjustment)
-        }
-        if (changed == 0) throw ParamErrorException("库存不足或已达到上限")
-        return variantRepository.findById(variantId).orElseThrow().warehouseVolume
+    override fun adjustStock(variantId: Long, adjustment: Int, reason: String, operatorId: Long): Int? {
+        if (variantRepository.findProductIdById(variantId) == null) return null
+        return adjustStocks(listOf(variantId), adjustment, reason, operatorId)[variantId]
     }
 
     @Transactional
-    override fun adjustStocks(variantIds: Collection<Long>, adjustment: Int): Map<Long, Int> {
-        val distinctIds = variantIds.distinct()
-        if (distinctIds.isEmpty()) return emptyMap()
-        return distinctIds.associateWith { variantId ->
-            adjustStock(variantId, adjustment) ?: throw ParamErrorException("包含不存在的 SKU")
+    override fun adjustStocks(variantIds: Collection<Long>, adjustment: Int, reason: String, operatorId: Long): Map<Long, Int> {
+        if (adjustment == 0 || adjustment !in -1_000_000..1_000_000) {
+            throw ParamErrorException("库存调整量必须为 -1000000 至 1000000 之间的非零整数")
         }
+        val normalizedReason = reason.trim()
+        if (normalizedReason.isEmpty() || normalizedReason.length > 500) throw ParamErrorException("调账原因必须为 1 至 500 个字符")
+        if (operatorId <= 0) throw ParamErrorException("调账操作人必须为有效管理员 ID")
+        val distinctIds = variantIds.distinct().sorted()
+        if (distinctIds.isEmpty()) return emptyMap()
+        if (distinctIds.size > 100) throw ParamErrorException("一次最多调整 100 个 SKU")
+        val productIds = distinctIds.map {
+            variantRepository.findProductIdById(it) ?: throw ParamErrorException("包含不存在的 SKU")
+        }.distinct().sorted()
+        val products = productRepository.findAllByIdForUpdate(productIds)
+        if (products.size != productIds.size) throw ParamErrorException("包含不存在的商品")
+        if (products.any { it.deletedAt != null }) throw ParamErrorException("已删除商品不能调整库存")
+        val variants = variantRepository.findAllByIdForUpdate(distinctIds)
+        if (variants.size != distinctIds.size) throw ParamErrorException("包含不存在的 SKU")
+        val adjustments = variants.map { variant ->
+            val after = variant.warehouseVolume.toLong() + adjustment
+            if (after !in 0L..Int.MAX_VALUE.toLong()) throw ParamErrorException("库存不足或已达到上限")
+            ProductStockAdjustment(
+                variantId = requireNotNull(variant.id),
+                operatorId = operatorId,
+                reason = normalizedReason,
+                adjustment = adjustment,
+                stockBefore = variant.warehouseVolume,
+                stockAfter = after.toInt(),
+            )
+        }
+        variants.zip(adjustments).forEach { (variant, entry) -> variant.warehouseVolume = entry.stockAfter }
+        products.forEach(Product::markUpdated)
+        variantRepository.saveAllAndFlush(variants)
+        stockAdjustmentRepository.saveAllAndFlush(adjustments)
+        return adjustments.associate { it.variantId to it.stockAfter }
+    }
+
+    override fun listStockAdjustments(variantId: Long, page: Int, size: Int): Page<ProductStockAdjustment> {
+        if (variantId <= 0 || page < 0 || size !in 1..100) throw ParamErrorException("SKU ID 必须大于 0，页码不能小于 0，每页数量为 1 至 100")
+        return stockAdjustmentRepository.findAllByVariantIdOrderByCreatedAtDescIdDesc(variantId, PageRequest.of(page, size))
     }
 }

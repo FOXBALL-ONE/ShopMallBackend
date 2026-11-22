@@ -10,6 +10,7 @@ import top.foxball.shopmall.entity.jdbc.AllocationStatus
 import top.foxball.shopmall.entity.jdbc.NormalizedTrackingStatus
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.Role
@@ -37,6 +38,12 @@ import kotlin.test.assertNull
 @SpringBootTest
 @ActiveProfiles("test")
 @Transactional
+@org.springframework.test.context.bean.override.mockito.MockitoBean(
+    name = "redisMessageListenerContainer", types = [org.springframework.data.redis.listener.RedisMessageListenerContainer::class],
+)
+@org.springframework.test.context.bean.override.mockito.MockitoBean(
+    name = "loggingSettingsMessageListenerContainer", types = [org.springframework.data.redis.listener.RedisMessageListenerContainer::class],
+)
 class ShipmentServiceIntegrationTest @Autowired constructor(
     private val shipmentService: ShipmentService,
     private val userRepository: UserRepository,
@@ -46,7 +53,45 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
     private val shipmentItemRepository: ShipmentItemRepository,
     private val shipmentTrackRepository: ShipmentTrackRepository,
     private val logisticsIdempotencyRepository: LogisticsIdempotencyRepository,
+    private val outboxEventRepository: top.foxball.shopmall.repository.OutboxEventRepository,
+    private val stripeWebhookEventRepository: top.foxball.shopmall.repository.StripeWebhookEventRepository,
 ) {
+    @Test
+    fun `dispute already received blocks manual dispatch until Stripe resolves it`() {
+        val fixture = createFixture("payment-dispute")
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        order.paymentIntentId = "pi_dispute_shipping"
+        orderRepository.saveAndFlush(order)
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-DISPUTE", listOf(fixture.orderItemId), listOf(1),
+            null, fixture.adminId, "create-dispute-shipment",
+        ).shipment
+        val received = stripeWebhookEventRepository.saveAndFlush(
+            top.foxball.shopmall.entity.jdbc.StripeWebhookEvent(
+                eventId = "evt_dispute_shipping", eventType = "charge.dispute.created",
+                paymentIntentId = order.paymentIntentId,
+            ),
+        )
+        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+            shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
+        }
+        received.processedAt = java.time.LocalDateTime.of(2026, 11, 22, 12, 0)
+        stripeWebhookEventRepository.saveAndFlush(received)
+        val review = outboxEventRepository.saveAndFlush(
+            top.foxball.shopmall.entity.jdbc.OutboxEvent(
+                aggregateType = "ORDER", aggregateId = fixture.orderId, eventType = "PAYMENT_DISPUTE",
+                status = top.foxball.shopmall.entity.jdbc.OutboxEvent.Status.NEEDS_REPLAY,
+            ),
+        )
+        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+            shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
+        }
+        review.status = top.foxball.shopmall.entity.jdbc.OutboxEvent.Status.ACKNOWLEDGED
+        outboxEventRepository.saveAndFlush(review)
+        shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
+        assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+    }
+
     @Test
     fun `manual shipment is replayed idempotently and dispatches the order`() {
         val fixture = createFixture("dispatch")
@@ -83,6 +128,51 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         )
 
         assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+    }
+
+    @Test
+    fun `refunded shipped order cannot create or dispatch an unshipped shipment`() {
+        val fixture = createFixture("refunded-shipment")
+        val created = shipmentService.createShipment(
+            orderNo = fixture.orderNo,
+            carrierCode = CarrierCode.MANUAL,
+            trackingNo = "TRACK-REFUNDED-SHIPMENT",
+            orderItemIds = listOf(fixture.orderItemId),
+            quantities = listOf(1),
+            note = null,
+            adminId = fixture.adminId,
+            idempotencyKey = "create-refunded-shipment",
+        )
+        val order = orderRepository.findById(fixture.orderId).orElseThrow().apply {
+            status = OrderStatus.SHIPPED
+            paymentStatus = OrderPaymentStatus.REFUNDED
+        }
+        orderRepository.saveAndFlush(order)
+
+        assertFailsWith<ShipmentStatusException> {
+            shipmentService.dispatchShipment(
+                shipmentNo = created.shipment.shipmentNo,
+                note = null,
+                adminId = fixture.adminId,
+                idempotencyKey = "dispatch-refunded-shipment",
+            )
+        }
+        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+            shipmentService.createShipment(
+                orderNo = fixture.orderNo,
+                carrierCode = CarrierCode.MANUAL,
+                trackingNo = "TRACK-REFUNDED-SHIPMENT-2",
+                orderItemIds = listOf(fixture.orderItemId),
+                quantities = listOf(1),
+                note = null,
+                adminId = fixture.adminId,
+                idempotencyKey = "create-refunded-shipment-2",
+            )
+        }
+        assertEquals(
+            ShipmentStatus.LABEL_CREATED,
+            shipmentRepository.findById(requireNotNull(created.shipment.id)).orElseThrow().status,
+        )
     }
 
     @Test

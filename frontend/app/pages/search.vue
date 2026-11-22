@@ -1,58 +1,45 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { CollectionSlug } from '~/data/catalog'
-import { collectionMeta, collectionNavigation } from '~/data/catalog'
+import { catalogPageNumber, catalogSort, catalogSortName } from '~/utils/catalog-query'
 
 const route = useRoute()
 const router = useRouter()
 const catalogApi = useCatalogApi()
 const { catalogCategoryName, t } = useStorefrontI18n()
-const { data: products } = await useAsyncData('search-catalog-products', () => catalogApi.listProducts(), { default: () => [] })
+const { data: categories, error: categoryError, refresh: refreshCategories } = await useCatalogCategories()
 
 const queryInput = ref(typeof route.query.q === 'string' ? route.query.q : '')
-const collectionFilter = ref<'all' | CollectionSlug>('all')
-const sortBy = ref('relevance')
-
 const submittedQuery = computed(() => typeof route.query.q === 'string' ? route.query.q.trim() : '')
-
-const searchResults = computed(() => {
-  const needle = submittedQuery.value.toLocaleLowerCase()
-  let result = products.value.filter(product => product.status === 'ACTIVE')
-
-  if (needle) {
-    result = result.filter(product => {
-      const searchable = [
-        product.name,
-        product.color,
-        product.description,
-        product.fit_sense || '',
-        product.product_type,
-        ...product.tags,
-        ...product.highlight,
-        ...product.design_and_extras
-      ].join(' ').toLocaleLowerCase()
-
-      return searchable.includes(needle)
-    })
-  }
-
-  if (collectionFilter.value !== 'all' && collectionFilter.value !== 'shop') {
-    result = result.filter(product => product.collections.includes(collectionFilter.value as CollectionSlug))
-  }
-
-  const sorted = [...result]
-  if (sortBy.value === 'newest') sorted.sort((a, b) => b.created_at.localeCompare(a.created_at))
-  if (sortBy.value === 'best-selling') sorted.sort((a, b) => b.sales_volume - a.sales_volume)
-  if (sortBy.value === 'price-low') sorted.sort((a, b) => a.price - b.price)
-  if (sortBy.value === 'price-high') sorted.sort((a, b) => b.price - a.price)
-  return sorted
+const page = computed(() => catalogPageNumber(route.query.page))
+const collectionFilter = computed(() => Number(route.query.category_id) || null)
+const sortBy = computed({
+  get: () => catalogSortName(route.query.sort),
+  set: value => { void updateFilters({ sort: value }) },
 })
+const requestQuery = computed(() => ({
+  page: page.value,
+  size: 24,
+  keyword: submittedQuery.value || undefined,
+  category_id: collectionFilter.value ?? undefined,
+  ...catalogSort(sortBy.value),
+}))
+const { data: productPage, status, error, refresh } = await useAsyncData(
+  () => `search-catalog-${JSON.stringify(requestQuery.value)}`,
+  () => catalogApi.listProducts(requestQuery.value),
+  { lazy: true },
+)
+const searchResults = computed(() => productPage.value?.list ?? [])
+const pagination = computed(() => productPage.value?.pagination)
+const popularCollections = computed(() => categories.value.filter(category => category.parent_id === null).slice(0, 3))
+const categoryImages = ['/lingerie/hero-soft.jpg', '/lingerie/lace-green.jpg', '/lingerie/hero-lace.jpg']
 
-const popularCollections = computed(() => [
-  collectionMeta.lounge,
-  collectionMeta.swim,
-  collectionMeta.intimate
-])
+function updateFilters(values: Record<string, string | undefined>) {
+  return router.replace({ path: '/search', query: { ...route.query, ...values, page: undefined } })
+}
+
+function changePage(next: number) {
+  return router.replace({ query: { ...route.query, page: String(next) } })
+}
 
 watch(
   () => route.query.q,
@@ -63,13 +50,11 @@ watch(
 
 async function submitSearch() {
   const q = queryInput.value.trim()
-  await router.replace({ path: '/search', query: q ? { q } : {} })
+  await updateFilters({ q: q || undefined })
 }
 
 function resetSearch() {
   queryInput.value = ''
-  collectionFilter.value = 'all'
-  sortBy.value = 'relevance'
   void router.replace('/search')
 }
 
@@ -99,6 +84,7 @@ useHead(() => ({
             id="catalog-search"
             v-model="queryInput"
             type="search"
+            maxlength="200"
             :placeholder="t('catalogPage.search.placeholder')"
             autofocus
           >
@@ -113,31 +99,31 @@ useHead(() => ({
           <p class="store-eyebrow">{{ submittedQuery ? t('catalogPage.search.resultsEyebrow') : t('catalogPage.search.exploreEyebrow') }}</p>
           <h2 v-if="submittedQuery">{{ t('catalogPage.search.resultsFor', { query: submittedQuery }) }}</h2>
           <h2 v-else>{{ t('catalogPage.search.allPieces') }}</h2>
-          <span>{{ t('catalogPage.search.matches', searchResults.length) }}</span>
+          <span v-if="status === 'success'">{{ t('catalogPage.search.matches', pagination?.total_items ?? 0) }}</span>
         </div>
         <p>{{ t('catalogPage.search.coverage') }}</p>
       </div>
 
       <div class="search-toolbar">
         <div class="search-collection-filter" :aria-label="t('catalogPage.search.filterLabel')">
-          <button :class="{ active: collectionFilter === 'all' }" type="button" @click="collectionFilter = 'all'">
+          <button :class="{ active: collectionFilter === null }" :aria-pressed="collectionFilter === null" type="button" @click="updateFilters({ category_id: undefined })">
             {{ t('catalogPage.search.all') }}
           </button>
           <button
-            v-for="item in collectionNavigation.filter(item => item.slug !== 'shop')"
-            :key="item.slug"
-            :class="{ active: collectionFilter === item.slug }"
+            v-for="item in categories"
+            :key="item.id"
+            :class="{ active: collectionFilter === item.id }"
+            :aria-pressed="collectionFilter === item.id"
             type="button"
-            @click="collectionFilter = item.slug"
+            @click="updateFilters({ category_id: String(item.id) })"
           >
-            {{ catalogCategoryName(item.slug, item.englishLabel) }}
+            {{ catalogCategoryName(item.code, item.name) }}
           </button>
         </div>
 
         <label class="search-sort">
           <span>{{ t('catalogPage.sort.label') }}</span>
           <select v-model="sortBy">
-            <option value="relevance">{{ t('catalogPage.sort.relevance') }}</option>
             <option value="newest">{{ t('catalogPage.sort.newest') }}</option>
             <option value="best-selling">{{ t('catalogPage.sort.bestSelling') }}</option>
             <option value="price-low">{{ t('catalogPage.sort.priceLow') }}</option>
@@ -147,7 +133,21 @@ useHead(() => ({
         </label>
       </div>
 
-      <div v-if="searchResults.length" class="search-product-grid">
+      <p v-if="categoryError" role="alert">
+        {{ t('catalogPage.search.categoriesFailed') }}
+        <button type="button" @click="refreshCategories()">{{ t('common.actions.retry') }}</button>
+      </p>
+
+      <div v-if="status === 'pending' || status === 'idle'" class="search-empty" aria-busy="true" role="status">
+        <UIcon name="i-lucide-loader-circle" />
+        <p>{{ t('catalogPage.search.loading') }}</p>
+      </div>
+      <div v-else-if="error" class="search-empty" role="alert">
+        <UIcon name="i-lucide-cloud-alert" />
+        <h2>{{ t('catalogPage.search.loadFailed') }}</h2>
+        <button class="store-button" type="button" @click="refresh()">{{ t('common.actions.retry') }}</button>
+      </div>
+      <div v-else-if="searchResults.length" class="search-product-grid">
         <ProductCard
           v-for="(product, index) in searchResults"
           :key="product.id"
@@ -159,24 +159,29 @@ useHead(() => ({
       <div v-else class="search-empty">
         <span class="search-empty-icon"><UIcon name="i-lucide-search-x" /></span>
         <p class="store-eyebrow">{{ t('catalogPage.search.emptyEyebrow') }}</p>
-        <h2>{{ t('catalogPage.search.noMatch', { query: submittedQuery }) }}</h2>
+        <h2>{{ submittedQuery ? t('catalogPage.search.noMatch', { query: submittedQuery }) : t('catalogPage.search.emptyTitle') }}</h2>
         <p>{{ t('catalogPage.search.emptyCopy') }}</p>
         <button class="store-button" type="button" @click="resetSearch">{{ t('catalogPage.search.clear') }}</button>
       </div>
+      <nav v-if="status === 'success' && ((pagination?.total_pages ?? 0) > 1 || page > 1)" class="catalog-pagination" :aria-label="t('catalogPage.pagination.label')">
+        <button class="store-button" type="button" :disabled="page <= 1" @click="changePage(page - 1)">{{ t('catalogPage.pagination.previous') }}</button>
+        <span aria-live="polite">{{ t('catalogPage.pagination.page', { current: page, total: Math.max(1, pagination?.total_pages ?? 1) }) }}</span>
+        <button class="store-button" type="button" :disabled="page >= (pagination?.total_pages ?? 1)" @click="changePage(page + 1)">{{ t('catalogPage.pagination.next') }}</button>
+      </nav>
     </section>
 
-    <section class="search-discover">
+    <section v-if="popularCollections.length" class="search-discover">
       <div class="store-container">
         <div class="search-discover-heading">
           <p class="store-eyebrow">{{ t('catalogPage.search.discoverEyebrow') }}</p>
           <h2>{{ t('catalogPage.search.discoverTitle') }}</h2>
         </div>
         <div class="search-discover-grid">
-          <NuxtLink v-for="collection in popularCollections" :key="collection.slug" :to="`/collections/${collection.slug}`">
-            <img :src="collection.image" :alt="catalogCategoryName(collection.slug, collection.englishLabel)" :style="{ objectPosition: collection.position }">
+          <NuxtLink v-for="(collection, index) in popularCollections" :key="collection.id" :to="`/collections/${collection.code}`">
+            <img :src="categoryImages[index]" :alt="catalogCategoryName(collection.code, collection.name)">
             <div>
               <span>PELISSA</span>
-              <strong>{{ catalogCategoryName(collection.slug, collection.englishLabel) }}</strong>
+              <strong>{{ catalogCategoryName(collection.code, collection.name) }}</strong>
               <UIcon name="i-lucide-arrow-up-right" />
             </div>
           </NuxtLink>
@@ -189,6 +194,9 @@ useHead(() => ({
 </template>
 
 <style scoped>
+.catalog-pagination { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 18px; margin-top: 40px; }
+.catalog-pagination button:disabled { opacity: .4; cursor: not-allowed; }
+
 .search-hero {
   padding: 96px 0 88px;
   color: #fff;

@@ -4,6 +4,8 @@ import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.data.redis.listener.RedisMessageListenerContainer
+import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationCategory
@@ -22,6 +24,8 @@ import kotlin.test.assertNotNull
 
 @SpringBootTest
 @ActiveProfiles("test")
+@MockitoBean(name = "redisMessageListenerContainer", types = [RedisMessageListenerContainer::class])
+@MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 @Transactional
 class AdminHomeRecommendationServiceIntegrationTest {
     @Autowired

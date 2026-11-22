@@ -8,16 +8,92 @@ import org.springframework.data.jpa.repository.Modifying
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import java.math.BigDecimal
+
+interface PublishedVariantSummary {
+    val id: Long
+    val productId: Long
+    val sku: String
+    val size: String?
+    val color: String
+    val price: BigDecimal
+    val warehouseVolume: Int
+    val salesVolume: Long
+    val displayOrder: Int
+}
+
+interface ProductVariantListAggregate {
+    val productId: Long
+    val variantCount: Long
+    val activeVariantCount: Long
+    val minimumPrice: BigDecimal?
+    val totalStock: Long?
+    val totalSales: Long?
+    val lowStockVariantCount: Long?
+}
+
+interface AdminProductVariantListRow {
+    val id: Long
+    val productId: Long
+    val sku: String
+    val size: String?
+    val color: String
+    val price: BigDecimal
+    val warehouseVolume: Int
+    val salesVolume: Long
+    val displayOrder: Int
+    val status: ProductVariant.Status
+    val optionSignature: String
+}
 
 /** SKU 仓储。所有库存及销量变更采用条件更新，避免并发下出现负库存。 */
 interface ProductVariantRepository : JpaRepository<ProductVariant, Long> {
+    @Query(
+        "select v.id as id, v.product.id as productId, v.sku as sku, v.size as size, v.color as color, " +
+            "v.price as price, v.warehouseVolume as warehouseVolume, v.salesVolume as salesVolume, " +
+            "v.displayOrder as displayOrder from ProductVariant v " +
+            "where v.product.id in :productIds and v.status = :status order by v.displayOrder, v.id",
+    )
+    fun findPublishedSummaries(
+        @Param("productIds") productIds: Collection<Long>,
+        @Param("status") status: ProductVariant.Status = ProductVariant.Status.ACTIVE,
+    ): List<PublishedVariantSummary>
+
+    @Query(
+        "select v.product.id as productId, count(v.id) as variantCount, " +
+            "sum(case when v.status = :activeStatus then 1 else 0 end) as activeVariantCount, " +
+            "min(v.price) as minimumPrice, sum(v.warehouseVolume) as totalStock, " +
+            "sum(v.salesVolume) as totalSales, " +
+            "sum(case when v.warehouseVolume <= :lowStockThreshold then 1 else 0 end) as lowStockVariantCount " +
+            "from ProductVariant v where v.product.id in :productIds group by v.product.id",
+    )
+    fun findListAggregatesByProductIds(
+        @Param("productIds") productIds: Collection<Long>,
+        @Param("activeStatus") activeStatus: ProductVariant.Status = ProductVariant.Status.ACTIVE,
+        @Param("lowStockThreshold") lowStockThreshold: Int,
+    ): List<ProductVariantListAggregate>
+
+    @Query(
+        "select v.id as id, v.product.id as productId, v.sku as sku, v.size as size, v.color as color, " +
+            "v.price as price, v.warehouseVolume as warehouseVolume, v.salesVolume as salesVolume, " +
+            "v.displayOrder as displayOrder, v.status as status, v.optionSignature as optionSignature " +
+            "from ProductVariant v where v.product.id in :productIds order by v.product.id, v.displayOrder, v.id",
+    )
+    fun findAdminListRowsByProductIds(@Param("productIds") productIds: Collection<Long>): List<AdminProductVariantListRow>
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select v from ProductVariant v where v.id in :variantIds order by v.id")
+    fun findAllByIdForUpdate(@Param("variantIds") variantIds: Collection<Long>): List<ProductVariant>
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select v from ProductVariant v where v.product.id in :productIds order by v.id")
+    fun findAllByProductIdsForUpdate(@Param("productIds") productIds: Collection<Long>): List<ProductVariant>
+
     @EntityGraph(attributePaths = ["product", "product.productType", "product.images", "attributes"])
     fun findDetailedById(id: Long): ProductVariant?
 
-    @EntityGraph(attributePaths = ["product", "product.productType", "product.images", "attributes"])
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("select v from ProductVariant v where v.id in :variantIds order by v.id")
-    fun findAllDetailedByIdForUpdate(@Param("variantIds") variantIds: Collection<Long>): List<ProductVariant>
+    @Query("select distinct v.product.id from ProductVariant v where v.id in :variantIds order by v.product.id")
+    fun findProductIdsByVariantIds(@Param("variantIds") variantIds: Collection<Long>): List<Long>
 
     fun findBySku(sku: String): ProductVariant?
 
@@ -42,6 +118,8 @@ interface ProductVariantRepository : JpaRepository<ProductVariant, Long> {
     fun findAllByProduct_IdOrderByDisplayOrderAscIdAsc(productId: Long): List<ProductVariant>
 
     fun countByProduct_IdAndStatus(productId: Long, status: ProductVariant.Status): Long
+
+    fun countByProduct_Id(productId: Long): Long
 
     fun countByStatusAndWarehouseVolumeLessThanEqual(status: ProductVariant.Status, warehouseVolume: Int): Long
 

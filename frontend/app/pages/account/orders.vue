@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import type { CustomerAddress, CustomerOrder, CustomerProfile, CustomerShippingAddress } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
 import {
+  customerCanPayOrder,
+  customerOrderDisplayStatus,
   customerStatusTone,
   orderItemCount,
   parseProductSnapshot
@@ -88,7 +90,7 @@ function itemPreview(order: CustomerOrder) {
 }
 
 function orderCanCancel(order: CustomerOrder) {
-  return order.status === 'PENDING_PAYMENT'
+  return customerCanPayOrder(order)
 }
 
 function toggleOrder(orderNo: string) {
@@ -142,6 +144,7 @@ async function changePage(nextPage: number) {
 }
 
 function openCancel(order: CustomerOrder) {
+  if (!orderCanCancel(order)) return
   cancelTarget.value = order.order_no
   cancelReason.value = ''
   expandedOrderNo.value = order.order_no
@@ -270,7 +273,7 @@ onMounted(() => {
               <p>{{ t('accountOrders.pieces', orderItemCount(order.items)) }} · {{ orderAddress(order) }}</p>
             </div>
             <div class="order-card-total">
-              <span class="status-pill" :class="`tone-${customerStatusTone(order.status)}`">{{ orderStatusLabel(order.status) }}</span>
+              <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderDisplayStatus(order))}`">{{ orderStatusLabel(customerOrderDisplayStatus(order)) }}</span>
               <strong>{{ formatMoney(order.total_amount, order.currency) }}</strong>
             </div>
             <button class="order-expand-button" type="button" :aria-expanded="expandedOrderNo === order.order_no" :aria-label="expandedOrderNo === order.order_no ? t('accountOrders.closeOrder', { orderNo: order.order_no }) : t('accountOrders.openOrder', { orderNo: order.order_no })" @click="toggleOrder(order.order_no)">
@@ -289,7 +292,7 @@ onMounted(() => {
               <span v-if="order.items.length > 1">{{ t('accountOrders.morePieces', order.items.length - 1) }}</span>
             </div>
             <div class="order-preview-meta">
-              <span>{{ order.currency }}</span>
+            <span>{{ t(`customerPayment.provider.${order.payment_provider ?? 'stripe'}`) }} · {{ order.currency }}</span>
               <span v-if="order.shipped_at">{{ t('accountOrders.shipped', { date: formatDate(order.shipped_at) }) }}</span>
               <span v-else-if="order.paid_at">{{ t('accountOrders.paid', { date: formatDate(order.paid_at) }) }}</span>
               <span v-else>{{ t('accountOrders.placed', { date: formatDate(order.created_at) }) }}</span>
@@ -357,7 +360,7 @@ onMounted(() => {
               </button>
             </div>
 
-            <form v-if="cancelTarget === order.order_no" class="cancel-form" @submit.prevent="cancelOrder(order)">
+            <form v-if="cancelTarget === order.order_no && orderCanCancel(order)" class="cancel-form" @submit.prevent="cancelOrder(order)">
               <label class="field-label">
                 <span>{{ t('accountOrders.reason') }} <small>{{ t('accountOrders.optional') }}</small></span>
                 <textarea v-model="cancelReason" maxlength="200" rows="2" :placeholder="t('accountOrders.reasonPlaceholder')" />

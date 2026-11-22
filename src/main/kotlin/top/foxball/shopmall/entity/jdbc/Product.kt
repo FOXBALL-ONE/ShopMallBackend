@@ -153,7 +153,8 @@ class Product(
 
     /** 首页商品卡片悬停播放的展示视频地址；详情页不使用该媒体。 */
     @field:ValidationSize(max = 512)
-    @field:URL(protocol = "http,https")
+    @field:URL
+    @field:Pattern(regexp = "(?i)^https?://\\S+$", message = "商品展示视频地址必须是 http 或 https URL")
     @Column(name = "video_url", length = 512)
     var videoUrl: String? = null,
 
@@ -233,6 +234,7 @@ class Product(
         orphanRemoval = true,
     )
     @BatchSize(size = 100)
+    @field:ValidationSize(max = 200)
     var variants: MutableList<@Valid ProductVariant> = mutableListOf()
         protected set
 
@@ -248,6 +250,12 @@ class Product(
 
     fun removeVariant(variant: ProductVariant) {
         if (variants.remove(variant)) variant.product = null
+    }
+
+    /** 独立 SKU 操作也必须使聚合变脏，由 JPA 推进 version，阻止旧商品表单覆盖。 */
+    fun markUpdated() {
+        val now = LocalDateTime.now()
+        updatedAt = updatedAt?.takeIf { !now.isAfter(it) }?.plusNanos(1_000) ?: now
     }
 
     @get:JsonIgnore

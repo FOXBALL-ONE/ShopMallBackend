@@ -18,6 +18,15 @@ data class PlaceOrderCommand(
     val items: List<OrderLineCommand>,
     val addressId: UUID,
     val clientMessage: String? = null,
+    val currency: String? = null,
+    val quoteId: UUID? = null,
+)
+
+data class QuoteOrderCommand(
+    val items: List<OrderLineCommand>,
+    val addressId: UUID,
+    val currency: String,
+    val mobile: Boolean = false,
 )
 
 data class OrderPageQuery(
@@ -50,6 +59,10 @@ data class OrderPaymentView(
     val paymentStatus: OrderPaymentStatus,
     val checkoutSessionId: String?,
     val expiresAt: Instant?,
+    val paymentProvider: String = "stripe",
+    val currency: String = "USD",
+    val providerTradeNo: String? = null,
+    val cancellationPending: Boolean = false,
 )
 
 data class OrderRefundView(
@@ -61,6 +74,11 @@ data class OrderRefundView(
     val refundAmount: java.math.BigDecimal?,
     val currency: String?,
     val amountMatchesOrder: Boolean?,
+    val refundedAmount: java.math.BigDecimal = java.math.BigDecimal.ZERO,
+    val remainingRefundableAmount: java.math.BigDecimal = java.math.BigDecimal.ZERO,
+    val refunds: List<OrderRefundDetailView> = emptyList(),
+    val providerRefundId: String? = null,
+    val paymentProvider: String = "stripe",
 )
 
 /**
@@ -69,6 +87,8 @@ data class OrderRefundView(
  * 支付会话的创建由 [OrderCheckoutService] 负责，第三方支付回调及补偿由 [OrderPaymentService] 负责。
  */
 interface OrderService {
+    fun quoteOrder(customerId: Long, command: QuoteOrderCommand): CheckoutQuote
+
     /**
      * 根据服务端商品与地址快照创建待支付订单，并使用服务端签发的幂等键防止重复扣减库存。
      * 幂等键必须由 [top.foxball.shopmall.shared.OrderIdempotencyKeyService] 提前签发并属于当前用户。

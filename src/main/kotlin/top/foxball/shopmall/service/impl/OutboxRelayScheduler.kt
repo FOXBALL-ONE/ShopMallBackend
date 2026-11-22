@@ -1,6 +1,8 @@
 package top.foxball.shopmall.service.impl
 
 import org.slf4j.LoggerFactory
+import org.springframework.dao.QueryTimeoutException
+import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.data.redis.connection.RedisStreamCommands
 import org.springframework.data.redis.connection.stream.MapRecord
 import org.springframework.data.redis.core.StringRedisTemplate
@@ -28,7 +30,7 @@ class OutboxRelayScheduler(
         repository.lockRelayBatch(now, sentBefore).forEach { event ->
             try {
                 val eventId = requireNotNull(event.id)
-                redis.opsForStream<String, String>().add(
+                val recordId = redis.opsForStream<String, String>().add(
                     MapRecord.create(
                         STREAM,
                         mapOf(
@@ -42,8 +44,10 @@ class OutboxRelayScheduler(
                     RedisStreamCommands.XAddOptions.maxlen(properties.streamMaxLen)
                         .approximateTrimming(true),
                 )
+                checkNotNull(recordId) { "OUTBOX_RELAY_NO_RECORD" }
                 event.status = OutboxEvent.Status.SENT
                 event.nextAttemptAt = now
+                event.lastErrorCode = null
             } catch (ex: Exception) {
                 event.attempts += 1
                 event.status = if (event.attempts >= properties.outboxMaxAttempts) {
@@ -51,8 +55,15 @@ class OutboxRelayScheduler(
                 } else {
                     OutboxEvent.Status.PENDING
                 }
-                event.nextAttemptAt = now.plus(backoff(event.attempts))
-                logger.error("Failed to relay outbox event {}", event.id, ex)
+                event.nextAttemptAt = now.plusSeconds(
+                    (1L shl event.attempts.coerceIn(0, 8)).coerceAtMost(300),
+                )
+                event.lastErrorCode = when (ex) {
+                    is RedisConnectionFailureException -> "OUTBOX_RELAY_UNAVAILABLE"
+                    is QueryTimeoutException -> "OUTBOX_RELAY_TIMEOUT"
+                    else -> "OUTBOX_RELAY_FAILED"
+                }
+                logger.error("Failed to relay outbox event {} code={}", event.id, event.lastErrorCode)
             }
         }
     }
@@ -65,9 +76,6 @@ class OutboxRelayScheduler(
             clock.instant().minus(Duration.ofDays(properties.outboxRetentionDays)),
         )
     }
-
-    private fun backoff(attempts: Int): Duration =
-        Duration.ofSeconds((1L shl attempts.coerceIn(0, 8)).coerceAtMost(300))
 
     private companion object {
         const val STREAM = "order:events"

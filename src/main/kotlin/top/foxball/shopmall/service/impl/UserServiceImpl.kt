@@ -14,13 +14,8 @@ import top.foxball.shopmall.repository.AnnouncementUserStateRepository
 import top.foxball.shopmall.repository.CustomerReviewRepository
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderIdempotencyRepository
-import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
-import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ShoppingCartRepository
-import top.foxball.shopmall.repository.ShipmentItemRepository
-import top.foxball.shopmall.repository.ShipmentRepository
-import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
 import top.foxball.shopmall.repository.SupportTicketMessageRepository
 import top.foxball.shopmall.repository.SupportTicketRepository
@@ -39,10 +34,6 @@ class UserServiceImpl(
     private val passwordEncoder: PasswordEncoder,
     private val shoppingCartRepository: ShoppingCartRepository,
     private val orderRepository: OrderRepository,
-    private val orderItemRepository: OrderItemRepository,
-    private val shipmentRepository: ShipmentRepository,
-    private val shipmentItemRepository: ShipmentItemRepository,
-    private val shipmentTrackRepository: ShipmentTrackRepository,
     private val logisticsIdempotencyRepository: LogisticsIdempotencyRepository,
     private val orderIdempotencyRepository: OrderIdempotencyRepository,
     private val customerReviewRepository: CustomerReviewRepository,
@@ -50,7 +41,6 @@ class UserServiceImpl(
     private val supportTicketRepository: SupportTicketRepository,
     private val supportTicketMessageRepository: SupportTicketMessageRepository,
     private val supportTicketMessageAttachmentRepository: SupportTicketMessageAttachmentRepository,
-    private val outboxEventRepository: OutboxEventRepository,
     private val fileService: FileService,
 ) : UserService {
 
@@ -269,21 +259,15 @@ class UserServiceImpl(
     }
 
     /**
-     * 按外键依赖从子表到主表清理用户数据，避免订单、运单和工单留下孤儿记录。
-     * 所有删除均处于调用方事务中；用户行在进入这里前已经按稳定顺序加锁。
+     * 有任何历史订单的用户只能保留软删除状态，不能通过账户清理移除订单及资金记录。
+     * 调用方已按稳定顺序锁住所有用户，与下单的用户行锁互斥；批量预检必须早于任何关联删除。
      */
     private fun deleteRelatedData(userIds: Collection<Long>) {
-        val orderIds = orderRepository.findIdsByCustomerIdIn(userIds)
-        val shipmentIds = if (orderIds.isEmpty()) {
-            emptyList()
-        } else {
-            shipmentRepository.findIdsByOrderIdIn(orderIds)
+        if (orderRepository.findIdsByCustomerIdIn(userIds).isNotEmpty()) {
+            throw UserStatusException("用户存在历史订单，只能保留已删除状态，不能彻底删除")
         }
 
-        val ticketIds = (
-            supportTicketRepository.findIdsByCustomerIdIn(userIds) +
-                if (orderIds.isEmpty()) emptyList() else supportTicketRepository.findIdsByOrderIdIn(orderIds)
-            ).distinct()
+        val ticketIds = supportTicketRepository.findIdsByCustomerIdIn(userIds).distinct()
         val messageIds = (
             if (ticketIds.isEmpty()) emptyList() else supportTicketMessageRepository.findIdsByTicketIdIn(ticketIds)
             ) + supportTicketMessageRepository.findIdsBySenderIdIn(userIds)
@@ -297,20 +281,8 @@ class UserServiceImpl(
         }
         supportTicketRepository.clearHandledByIn(userIds)
 
-        if (shipmentIds.isNotEmpty()) {
-            outboxEventRepository.deleteAllByAggregateTypeAndAggregateIdIn("SHIPMENT", shipmentIds)
-            logisticsIdempotencyRepository.deleteAllByShipmentIdIn(shipmentIds)
-            shipmentTrackRepository.deleteAllByShipmentIdIn(shipmentIds)
-            shipmentItemRepository.deleteAllByShipmentIdIn(shipmentIds)
-            shipmentRepository.deleteAllByIdIn(shipmentIds)
-        }
         logisticsIdempotencyRepository.deleteAllByActorIdIn(userIds)
 
-        if (orderIds.isNotEmpty()) {
-            outboxEventRepository.deleteAllByAggregateTypeAndAggregateIdIn("ORDER", orderIds)
-            orderItemRepository.deleteAllByOrderIdIn(orderIds)
-            orderRepository.deleteAllByIdIn(orderIds)
-        }
         orderIdempotencyRepository.deleteAllByCustomerIdIn(userIds)
         customerReviewRepository.deleteAllByCustomerIdIn(userIds)
         announcementUserStateRepository.deleteAllByUserIdIn(userIds)

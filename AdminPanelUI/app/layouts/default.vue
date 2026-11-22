@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Activity, Boxes, Cloud, ClipboardList, Gauge, LayoutDashboard, LifeBuoy, LogOut, Megaphone, Package, RefreshCw, ScrollText, Sparkles, Truck, Users } from '@lucide/vue'
+import { Activity, Boxes, Cloud, ClipboardList, Gauge, LayoutDashboard, LifeBuoy, LogOut, Megaphone, Package, RefreshCw, RotateCcw, ScrollText, Sparkles, Truck, Users } from '@lucide/vue'
 import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { Component } from 'vue'
 import type { MenuOption } from 'naive-ui'
@@ -17,6 +17,7 @@ const menuOptions: MenuOption[] = [
   { label: '商品管理', key: 'products', icon: renderMenuIcon(Package) },
   { label: '商品元数据', key: 'product-metadata', icon: renderMenuIcon(Boxes) },
   { label: '订单管理', key: 'orders', icon: renderMenuIcon(ClipboardList) },
+  { label: '支付任务', key: 'payment-tasks', icon: renderMenuIcon(RotateCcw) },
   { label: '物流管理', key: 'shipments', icon: renderMenuIcon(Truck) },
   { label: '工单支持', key: 'support-tickets', icon: renderMenuIcon(LifeBuoy) },
   { label: '公告管理', key: 'announcements', icon: renderMenuIcon(Megaphone) },
@@ -32,6 +33,7 @@ const activeMenuKey = computed(() => {
   if (route.path.startsWith('/product-metadata')) return 'product-metadata'
   if (route.path.startsWith('/products')) return 'products'
   if (route.path.startsWith('/orders')) return 'orders'
+  if (route.path.startsWith('/payment-tasks')) return 'payment-tasks'
   if (route.path.startsWith('/shipments')) return 'shipments'
   if (route.path.startsWith('/support-tickets')) return 'support-tickets'
   if (route.path.startsWith('/announcements')) return 'announcements'
@@ -54,6 +56,8 @@ function handleMenuSelect(key: string) {
     navigateTo('/product-metadata')
   } else if (key === 'orders') {
     navigateTo('/orders')
+  } else if (key === 'payment-tasks') {
+    navigateTo('/payment-tasks')
   } else if (key === 'shipments') {
     navigateTo('/shipments')
   } else if (key === 'support-tickets') {

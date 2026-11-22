@@ -8,7 +8,9 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.web.filter.OncePerRequestFilter
 import top.foxball.shopmall.config.DevTokenManager
+import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.handler.AccessTokenExpiredException
+import top.foxball.shopmall.repository.UserRepository
 
 /**
  * JWT 认证过滤器：双 Token 模型下，受保护请求仅验 **访问令牌**（无状态、不查 Redis）。
@@ -18,8 +20,8 @@ import top.foxball.shopmall.handler.AccessTokenExpiredException
  * [SecurityContextHolder]。Access Token 过期时写入请求属性，交由 Security 的 entry point 返回专用异常；
  * 其他失败不设置认证，交由 `authorizeHttpRequests` 判定 401。
  *
- * 去掉了旧模型的每请求 Redis 白名单查询（`LoginTokenAuthentication.isValid`）——令牌完整性已由 HS256
- * 保证，撤销靠刷新令牌侧（登出/改密删 refresh，access 在 ≤ [top.foxball.shopmall.config.JwtProperties.Access.ttlSeconds] 内自然过期）。
+ * 普通令牌还需通过数据库中的账号启用状态与生命周期校验。登出和改密通过撤销刷新令牌生效，
+ * 已签发的 access 在 [top.foxball.shopmall.config.JwtProperties.Access.ttlSeconds] 内自然过期。
  *
  * 开发旁路：[devTokenManager] 识别到固定令牌（绑定启动期落库的默认管理员）时直接放行——令牌仍需通过
  * HS256 验签且 `typ=access`，故泄漏密钥才会被伪造。生产环境务必保持关闭。
@@ -29,6 +31,7 @@ import top.foxball.shopmall.handler.AccessTokenExpiredException
 class JwtAuthenticationFilter(
     private val jwtService: JwtService,
     private val devTokenManager: DevTokenManager,
+    private val userRepository: UserRepository,
 ) : OncePerRequestFilter() {
 
     // suspend 控制器完成时会触发 ASYNC 二次派发；无状态会话需要重新从 Bearer token 恢复认证。
@@ -48,8 +51,8 @@ class JwtAuthenticationFilter(
                     val devUserId = devTokenManager.fixedTokenUserId(claims)
                     when {
                         devUserId != null -> authenticate(devUserId, "ROLE_ADMIN")
-                        // 正常分支：role 由 verifyDetailed 保证为已知角色（非已知 → Invalid），映射为 Spring Security authority
-                        else -> authenticate(claims.userId, "ROLE_${claims.role ?: "CUSTOMER"}")
+                        userRepository.existsByIdAndEnabledTrueAndStatus(claims.userId, Status.ACTIVE) ->
+                            authenticate(claims.userId, "ROLE_${claims.role ?: "CUSTOMER"}")
                     }
                 }
                 is JwtService.VerificationResult.Expired -> {

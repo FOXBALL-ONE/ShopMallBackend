@@ -15,6 +15,30 @@ import java.time.Instant
 import java.time.LocalDateTime
 
 interface OrderRepository : JpaRepository<OrderEntity, Long> {
+    @Query(
+        "select o.id from OrderEntity o where o.id > :after and " +
+            "(o.paymentStatus in ('PROCESSING', 'REFUNDING') or o.paymentCancellationPending = true or o.alipayNoticePendingAt is not null " +
+            "or (o.status = 'PENDING_PAYMENT' and (o.stripeCheckoutSessionId is not null or o.alipayStartedAt is not null))) " +
+            "order by o.id",
+    )
+    fun findPaymentRecoveryIds(@Param("after") after: Long, pageable: Pageable): List<Long>
+
+    fun countByPaymentProviderAndAlipayStartedAtIsNotNullAndPaymentStatusIn(
+        paymentProvider: String,
+        paymentStatus: Collection<OrderPaymentStatus>,
+    ): Long
+
+    @Query(
+        "select o.id from OrderEntity o where o.id > :after and o.paidAt >= :since " +
+            "and o.paymentIntentId is not null and o.paymentCancellationPending = false " +
+            "and o.paymentStatus in ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED') order by o.id",
+    )
+    fun findRecentCollectedPaymentIds(
+        @Param("after") after: Long,
+        @Param("since") since: Instant,
+        pageable: Pageable,
+    ): List<Long>
+
     @Query("select o.id from OrderEntity o where o.customerId in :customerIds order by o.id")
     fun findIdsByCustomerIdIn(@Param("customerIds") customerIds: Collection<Long>): List<Long>
 
@@ -78,8 +102,19 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
 
     fun findByStripeCheckoutSessionId(sessionId: String): OrderEntity?
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select o from OrderEntity o where o.paymentIntentId = :paymentIntentId")
+    fun lockByPaymentIntentId(@Param("paymentIntentId") paymentIntentId: String): OrderEntity?
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select o from OrderEntity o where o.stripeCheckoutSessionId = :sessionId")
+    fun lockByStripeCheckoutSessionId(@Param("sessionId") sessionId: String): OrderEntity?
+
     @Query("select o.status from OrderEntity o where o.id = :id")
     fun findStatusById(@Param("id") id: Long): OrderStatus?
+
+    @Query("select o.paymentStatus from OrderEntity o where o.id = :id")
+    fun findPaymentStatusById(@Param("id") id: Long): OrderPaymentStatus?
 
     @Query("select o.orderNo from OrderEntity o where o.id = :id")
     fun findOrderNoById(@Param("id") id: Long): String?
@@ -90,7 +125,8 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
 
     @Query(
         "select o.id from OrderEntity o where o.status = :status " +
-            "and o.expiresAt is not null and o.expiresAt < :now order by o.expiresAt, o.id",
+            "and o.paymentStatus = 'PENDING_PAYMENT' " +
+            "and o.expiresAt is not null and o.expiresAt <= :now order by o.expiresAt, o.id",
     )
     fun findExpiredPendingIds(
         @Param("now") now: Instant,
@@ -98,10 +134,37 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
         pageable: Pageable,
     ): List<Long>
 
+    @Query(
+        "select o.id from OrderEntity o where o.id > :afterId and o.status = :status " +
+            "and o.paymentStatus = 'PENDING_PAYMENT' " +
+            "and o.expiresAt is not null and o.expiresAt <= :now order by o.id",
+    )
+    fun findExpiredPendingIdsAfter(
+        @Param("now") now: Instant,
+        @Param("afterId") afterId: Long,
+        @Param("status") status: OrderStatus = OrderStatus.PENDING_PAYMENT,
+        pageable: Pageable,
+    ): List<Long>
+
+    @Query(
+        "select o.id from OrderEntity o where o.id > :afterId and o.status = :status " +
+            "and o.paymentStatus = 'PENDING_PAYMENT' " +
+            "and o.expiresAt is not null and o.expiresAt <= :now " +
+            "and o.id not in :excludedIds order by o.id",
+    )
+    fun findExpiredPendingIdsAfterExcluding(
+        @Param("now") now: Instant,
+        @Param("afterId") afterId: Long,
+        @Param("excludedIds") excludedIds: Collection<Long>,
+        @Param("status") status: OrderStatus = OrderStatus.PENDING_PAYMENT,
+        pageable: Pageable,
+    ): List<Long>
+
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(
         "update OrderEntity o set o.stripeCheckoutSessionId = :sessionId, o.paymentIntentId = :paymentIntentId " +
-            "where o.id = :id and o.status = :status and o.stripeCheckoutSessionId is null",
+            "where o.id = :id and o.status = :status and o.paymentStatus = 'PENDING_PAYMENT' " +
+            "and o.stripeCheckoutSessionId is null",
     )
     fun attachStripeCheckoutSession(
         @Param("id") id: Long,
@@ -247,8 +310,10 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(
         "update OrderEntity o set o.status = :next, o.paymentStatus = 'CANCELLED', " +
-            "o.cancelledAt = :at, o.cancelReason = :reason " +
-            "where o.id = :id and o.status = :expected",
+            "o.cancelledAt = :at, o.cancelReason = :reason, " +
+            "o.paymentCancellationPending = case when o.stripeCheckoutSessionId is not null " +
+            "or o.paymentIntentId is not null then true else false end " +
+            "where o.id = :id and o.status = :expected and o.paymentStatus = 'PENDING_PAYMENT'",
     )
     fun markCancelled(
         @Param("id") id: Long,
@@ -256,6 +321,21 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
         @Param("next") next: OrderStatus,
         @Param("at") at: Instant,
         @Param("reason") reason: String?,
+    ): Int
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(
+        "update OrderEntity o set o.status = 'CANCELLED', o.paymentStatus = 'CANCELLED', " +
+            "o.cancelledAt = :at, o.cancelReason = :reason, " +
+            "o.paymentCancellationPending = case when o.stripeCheckoutSessionId is not null " +
+            "or o.paymentIntentId is not null then true else false end " +
+            "where o.id = :id and o.status = 'PENDING_PAYMENT' and o.paymentStatus = 'PENDING_PAYMENT' " +
+            "and o.expiresAt is not null and o.expiresAt <= :at",
+    )
+    fun markExpiredUnpaidCancelled(
+        @Param("id") id: Long,
+        @Param("at") at: Instant,
+        @Param("reason") reason: String,
     ): Int
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)

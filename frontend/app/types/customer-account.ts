@@ -1,4 +1,6 @@
 export type NullableNumber = number | string | null
+export type CheckoutCurrency = 'USD' | 'CNY'
+export type CustomerPaymentProvider = 'stripe' | 'alipay'
 
 export type CustomerOrderStatus =
   | 'PENDING_PAYMENT'
@@ -127,6 +129,11 @@ export interface CustomerAddressDeleteResponse {
   deleted: boolean
 }
 
+export interface CustomerVariantAttribute {
+  code: string
+  value: string
+}
+
 export interface CustomerCartItem {
   id: number
   product_id: number
@@ -138,6 +145,8 @@ export interface CustomerCartItem {
   size: string | null
   top_size: string | null
   bottom_size: string | null
+  variant_attributes?: CustomerVariantAttribute[]
+  variant_status?: string
   unit_price: NullableNumber
   quantity: number
   line_total: NullableNumber
@@ -195,6 +204,8 @@ export interface CustomerOrder {
   discount_amount: NullableNumber
   total_amount: NullableNumber
   currency: string
+  payment_provider?: CustomerPaymentProvider | null
+  payment_cancellation_pending?: boolean
   payment_intent_id: string | null
   shipping_address: CustomerShippingAddress
   client_message: string | null
@@ -234,8 +245,10 @@ export interface CustomerOrderCompletion {
 
 export type CustomerPaymentStatus =
   | 'PENDING_PAYMENT'
+  | 'PROCESSING'
   | 'PAID'
   | 'REFUNDING'
+  | 'REFUND_FAILED'
   | 'PARTIALLY_REFUNDED'
   | 'REFUNDED'
   | 'CANCELLED'
@@ -245,11 +258,38 @@ export interface CustomerOrderIdempotencyKey {
   expires_at: string
 }
 
-export interface CustomerPlaceOrderInput {
+interface CustomerOrderSelection {
   variant_ids: number[]
   quantities: number[]
   address_id: string
+}
+
+export interface CustomerQuoteInput extends CustomerOrderSelection {
+  currency: CheckoutCurrency
+  mobile?: boolean
+}
+
+export interface CustomerPaymentOption {
+  currency: CheckoutCurrency
+  payment_provider: CustomerPaymentProvider
+}
+
+export interface CustomerOrderQuote extends CustomerPaymentOption {
+  quote_id: string
+  items_subtotal: NullableNumber
+  shipping_fee: NullableNumber
+  tax_amount: NullableNumber
+  discount_amount: NullableNumber
+  total_amount: NullableNumber
+  expires_at: string
+  available_options: CustomerPaymentOption[]
+  items: Array<Pick<CustomerOrderItem, 'variant_id' | 'quantity' | 'unit_price' | 'line_total'>>
+}
+
+export interface CustomerPlaceOrderInput extends CustomerOrderSelection {
   client_message?: string
+  currency?: CheckoutCurrency
+  quote_id?: string
 }
 
 export interface CustomerOrderCheckout {
@@ -257,6 +297,8 @@ export interface CustomerOrderCheckout {
   status: CustomerOrderStatus
   checkout_url: string
   expires_at: string
+  payment_provider: CustomerPaymentProvider
+  currency: CheckoutCurrency
 }
 
 export interface CustomerOrderPayment {
@@ -265,6 +307,10 @@ export interface CustomerOrderPayment {
   payment_status: CustomerPaymentStatus
   checkout_session_id: string | null
   expires_at: string | null
+  payment_provider: CustomerPaymentProvider
+  currency: CheckoutCurrency
+  provider_trade_no: string | null
+  payment_cancellation_pending?: boolean
 }
 
 export interface CustomerOrderRefund {

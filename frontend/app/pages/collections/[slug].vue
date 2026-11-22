@@ -1,116 +1,91 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
+import { catalogPageNumber, catalogSort, catalogSortName } from '~/utils/catalog-query'
 
 const route = useRoute()
+const router = useRouter()
 const catalogApi = useCatalogApi()
 const { catalogCategoryName, catalogProductTypeName, t } = useStorefrontI18n()
-
 const activeSlug = computed(() => String(route.params.slug || 'shop'))
 const isShopCollection = computed(() => activeSlug.value === 'shop')
-const productType = ref<string>('ALL')
-const sortBy = ref('featured')
-
-const {
-  data: catalog,
-  status: catalogRequestStatus,
-  error: catalogRequestError,
-  refresh: refreshCatalog
-} = await useAsyncData(
-  'collection-catalog',
-  async () => {
-    const [categories, products] = await Promise.all([
-      catalogApi.listCategories(),
-      catalogApi.listProducts()
-    ])
-    return { categories, products }
-  },
-  { default: () => ({ categories: [], products: [] }) }
-)
-
-const categories = computed(() => catalog.value.categories)
-const products = computed(() => catalog.value.products)
-const activeCategory = computed(() => categories.value.find(category => category.code === activeSlug.value) ?? null)
-const collectionNotFound = computed(() =>
-  catalogRequestStatus.value === 'success' && !isShopCollection.value && !activeCategory.value
-)
-
-const activeCategoryIds = computed(() => {
-  if (isShopCollection.value || !activeCategory.value) return new Set<number>()
-
-  const ids = new Set([activeCategory.value.id])
-  let added = true
-  while (added) {
-    added = false
-    categories.value.forEach(category => {
-      if (category.parent_id !== null && ids.has(category.parent_id) && !ids.has(category.id)) {
-        ids.add(category.id)
-        added = true
-      }
-    })
-  }
-  return ids
+const page = computed(() => catalogPageNumber(route.query.page))
+const productType = computed(() => typeof route.query.product_type === 'string' ? route.query.product_type : 'ALL')
+const sortBy = computed({
+  get: () => catalogSortName(route.query.sort),
+  set: value => { void updateFilters({ sort: value }) },
 })
-
-const collectionProducts = computed(() => products.value.filter(product => {
-  if (product.status !== 'ACTIVE') return false
-  const categoryId = product.category_id
-  return isShopCollection.value || (categoryId != null && activeCategoryIds.value.has(categoryId))
+const { data: categories, status: categoryStatus, error: categoryError, refresh: refreshCategories } = await useCatalogCategories()
+const { data: productTypes } = useAsyncData(
+  'catalog-product-types',
+  () => catalogApi.listProductTypes().catch(() => []),
+  { default: () => [], lazy: true },
+)
+const activeCategory = computed(() => categories.value.find(category => category.code === activeSlug.value) ?? null)
+const collectionNotFound = computed(() => categoryStatus.value === 'success' && !isShopCollection.value && !activeCategory.value)
+const requestQuery = computed(() => ({
+  page: page.value, size: 24,
+  category_id: isShopCollection.value ? undefined : activeCategory.value?.id,
+  product_type: productType.value === 'ALL' ? undefined : productType.value,
+  ...catalogSort(sortBy.value),
 }))
-
+const { data: productPage, status: productStatus, error: productError, refresh: refreshProducts } = await useAsyncData(
+  () => `collection-${activeSlug.value}-${JSON.stringify(requestQuery.value)}`,
+  () => {
+    if (!isShopCollection.value && !activeCategory.value) {
+      return Promise.resolve({ list: [], pagination: { page: page.value, size: 24, total_items: 0, total_pages: 0 } })
+    }
+    return catalogApi.listProducts(requestQuery.value)
+  },
+  { lazy: true },
+)
+const catalogRequestStatus = computed(() => !isShopCollection.value && categoryStatus.value === 'pending' ? 'pending' : productStatus.value)
+const catalogRequestError = computed(() => productError.value || (!isShopCollection.value && categoryError.value))
+const visibleProducts = computed(() => productPage.value?.list ?? [])
+const pagination = computed(() => productPage.value?.pagination)
 const activeCollection = computed(() => {
   const category = activeCategory.value
-  const image = collectionProducts.value.find(product => product.images[0])?.images[0] ?? '/lingerie/hero-corset.jpg'
-  if (isShopCollection.value) {
-    return {
-      label: t('catalogPage.collection.allProducts'),
-      eyebrow: t('catalogPage.collection.eyebrow'),
-      title: t('catalogPage.collection.shopTitle'),
-      subtitle: t('catalogPage.collection.shopSubtitle'),
-      description: t('catalogPage.collection.shopDescription'),
-      image
-    }
+  const image = visibleProducts.value.find(product => product.images[0])?.images[0] ?? '/lingerie/hero-corset.jpg'
+  if (isShopCollection.value) return {
+    label: t('catalogPage.collection.allProducts'),
+    eyebrow: t('catalogPage.collection.eyebrow'),
+    title: t('catalogPage.collection.shopTitle'),
+    subtitle: t('catalogPage.collection.shopSubtitle'),
+    description: t('catalogPage.collection.shopDescription'), image,
   }
   return {
     label: category ? catalogCategoryName(category.code, category.name) : t('catalogPage.collection.fallbackLabel'),
     eyebrow: t('catalogPage.collection.eyebrow'),
     title: category ? catalogCategoryName(category.code, category.name) : t('catalogPage.collection.notFoundTitle'),
     subtitle: category ? t('catalogPage.collection.categorySubtitle', { name: catalogCategoryName(category.code, category.name) }) : '',
-    description: category ? t('catalogPage.collection.categoryDescription', { name: catalogCategoryName(category.code, category.name) }) : '',
-    image
+    description: category ? t('catalogPage.collection.categoryDescription', { name: catalogCategoryName(category.code, category.name) }) : '', image,
   }
 })
-
-const visibleProducts = computed(() => {
-  let result = collectionProducts.value
-
-  if (productType.value !== 'ALL') {
-    result = result.filter(product => product.product_type === productType.value)
-  }
-
-  const sorted = [...result]
-  if (sortBy.value === 'newest') sorted.sort((a, b) => b.created_at.localeCompare(a.created_at))
-  if (sortBy.value === 'price-low') sorted.sort((a, b) => a.price - b.price)
-  if (sortBy.value === 'price-high') sorted.sort((a, b) => b.price - a.price)
-  if (sortBy.value === 'best-selling') sorted.sort((a, b) => b.sales_volume - a.sales_volume)
-  return sorted
-})
-
-const availableTypes = computed(() => [...new Set(collectionProducts.value.map(product => product.product_type))].sort())
-
-watch(activeSlug, () => {
-  productType.value = 'ALL'
-  sortBy.value = 'featured'
-})
+const availableTypes = computed(() => [...new Set([
+  ...productTypes.value.map(type => type.code),
+  ...visibleProducts.value.map(product => product.product_type),
+  ...(productType.value === 'ALL' ? [] : [productType.value]),
+])].sort())
 
 function selectProductType(type: string) {
-  productType.value = type
+  void updateFilters({ product_type: type === 'ALL' ? undefined : type })
+}
+
+function updateFilters(values: Record<string, string | undefined>) {
+  return router.replace({ query: { ...route.query, ...values, page: undefined } })
+}
+
+function changePage(next: number) {
+  return router.replace({ query: { ...route.query, page: String(next) } })
+}
+
+async function refreshCatalog() {
+  if (categoryError.value) await refreshCategories()
+  await refreshProducts()
 }
 
 useHead(() => ({
   title: `${activeCollection.value.label} | Pelissa`,
-  meta: [
-    { name: 'description', content: activeCollection.value.description }
-  ]
+  meta: [{ name: 'description', content: activeCollection.value.description }],
 }))
 </script>
 
@@ -131,7 +106,7 @@ useHead(() => ({
           <div>
             <div class="collection-hero-kicker">
               <p class="store-eyebrow">{{ activeCollection.eyebrow }}</p>
-              <span>{{ catalogRequestStatus === 'pending' ? t('catalogPage.collection.curating') : t('catalogPage.collection.pieces', collectionProducts.length) }}</span>
+              <span v-if="!catalogRequestError">{{ catalogRequestStatus === 'pending' ? t('catalogPage.collection.curating') : t('catalogPage.collection.pieces', pagination?.total_items ?? 0) }}</span>
             </div>
             <h1>{{ activeCollection.title }}</h1>
             <p class="collection-hero-subtitle">{{ activeCollection.subtitle }}</p>
@@ -163,7 +138,7 @@ useHead(() => ({
             <p class="store-eyebrow">{{ t('catalogPage.collection.curatedEyebrow') }}</p>
             <div>
               <h2>{{ activeCollection.label }}</h2>
-              <span>{{ catalogRequestStatus === 'pending' ? t('catalogPage.collection.loadingProducts') : t('catalogPage.collection.pieces', visibleProducts.length) }}</span>
+              <span v-if="!catalogRequestError">{{ catalogRequestStatus === 'pending' ? t('catalogPage.collection.loadingProducts') : t('catalogPage.collection.pieces', pagination?.total_items ?? 0) }}</span>
             </div>
           </div>
           <p>{{ t('catalogPage.collection.curatedCopy') }}</p>
@@ -194,7 +169,6 @@ useHead(() => ({
           <label class="collection-sort">
             <span>{{ t('catalogPage.sort.sortBy') }}</span>
             <select v-model="sortBy">
-              <option value="featured">{{ t('catalogPage.sort.featured') }}</option>
               <option value="newest">{{ t('catalogPage.sort.newest') }}</option>
               <option value="best-selling">{{ t('catalogPage.sort.bestSelling') }}</option>
               <option value="price-low">{{ t('catalogPage.sort.priceLow') }}</option>
@@ -205,7 +179,7 @@ useHead(() => ({
         </div>
 
         <div
-          v-if="catalogRequestStatus === 'pending'"
+          v-if="catalogRequestStatus === 'pending' || catalogRequestStatus === 'idle'"
           class="collection-product-grid"
           :aria-label="t('catalogPage.collection.loadingProducts')"
           aria-busy="true"
@@ -239,6 +213,11 @@ useHead(() => ({
           <p>{{ t('catalogPage.collection.emptyCopy') }}</p>
           <button v-if="productType !== 'ALL'" class="store-button" type="button" @click="selectProductType('ALL')">{{ t('catalogPage.collection.clearFilter') }}</button>
         </div>
+        <nav v-if="catalogRequestStatus === 'success' && !catalogRequestError && ((pagination?.total_pages ?? 0) > 1 || page > 1)" class="catalog-pagination" :aria-label="t('catalogPage.pagination.label')">
+          <button class="store-button" type="button" :disabled="page <= 1" @click="changePage(page - 1)">{{ t('catalogPage.pagination.previous') }}</button>
+          <span aria-live="polite">{{ t('catalogPage.pagination.page', { current: page, total: Math.max(1, pagination?.total_pages ?? 1) }) }}</span>
+          <button class="store-button" type="button" :disabled="page >= (pagination?.total_pages ?? 1)" @click="changePage(page + 1)">{{ t('catalogPage.pagination.next') }}</button>
+        </nav>
       </section>
 
       <section class="collection-note">
@@ -249,7 +228,7 @@ useHead(() => ({
           <p class="store-eyebrow">{{ t('catalogPage.collection.detailEyebrow') }}</p>
           <h2>{{ t('catalogPage.collection.detailTitle') }}</h2>
           <p>{{ t('catalogPage.collection.detailCopy') }}</p>
-          <NuxtLink to="/product/1">{{ t('catalogPage.collection.detailLink') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
+          <NuxtLink v-if="visibleProducts[0]" :to="`/product/${visibleProducts[0].id}`">{{ t('catalogPage.collection.detailLink') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
         </div>
       </section>
     </template>
@@ -259,6 +238,9 @@ useHead(() => ({
 </template>
 
 <style scoped>
+.catalog-pagination { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 18px; margin-top: 40px; }
+.catalog-pagination button:disabled { opacity: .4; cursor: not-allowed; }
+
 .collection-hero {
   position: relative;
   min-height: 650px;

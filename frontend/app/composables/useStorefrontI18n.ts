@@ -1,3 +1,5 @@
+import { orderPaymentMessages } from '~/i18n/order-payment'
+
 export const STOREFRONT_LOCALE_OPTIONS = [
   { code: 'en-US', label: 'English', shortLabel: 'EN' },
   { code: 'zh-CN', label: '简体中文', shortLabel: '中文' },
@@ -18,9 +20,15 @@ export function normalizeStorefrontLocale(value: string | null | undefined): Sto
 }
 
 export function useStorefrontI18n() {
-  const { locale, setLocale, t, te, n, d } = useI18n()
+  const { locale, setLocale, t, te, n, d, mergeLocaleMessage } = useI18n()
 
   const currentLocale = computed<StorefrontLocale>(() => normalizeStorefrontLocale(locale.value))
+
+  watch(currentLocale, value => {
+    if (!te('paymentPage.result.refundFailedTitle', value)) {
+      mergeLocaleMessage(value, orderPaymentMessages[value])
+    }
+  }, { immediate: true, flush: 'sync' })
 
   async function setStorefrontLocale(value: string) {
     const nextLocale = normalizeStorefrontLocale(value)

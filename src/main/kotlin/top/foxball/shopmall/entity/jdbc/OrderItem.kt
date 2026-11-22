@@ -53,8 +53,8 @@ class OrderItem(
     var sku: String = "",
 
     /** 下单时保存的商品展示信息快照。 */
-    @field:Size(max = 2000)
-    @Column(name = "product_snapshot", nullable = false, length = 2000, updatable = false)
+    @field:Size(max = 524288)
+    @Column(name = "product_snapshot", nullable = false, columnDefinition = "text", updatable = false)
     var productSnapshot: String = "",
 
     /** 下单时确定的商品单价。 */

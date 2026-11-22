@@ -2,6 +2,7 @@
 import {computed, onMounted, ref} from 'vue'
 import {customerRequestMessage} from '~/composables/useCustomerAccountApi'
 import type {CustomerCartItem} from '~/types/customer-account'
+import {customerCartQuantityTarget} from '~/utils/customer-display'
 
 const emit = defineEmits<{ close: [] }>()
 const session = useCustomerSession()
@@ -20,7 +21,8 @@ function itemVariant(item: CustomerCartItem) {
 }
 
 function canAdjustQuantity(item: CustomerCartItem) {
-  return item.purchasable || (item.product_status === 'ACTIVE' && item.stock > 0 && item.quantity > item.stock)
+  return customerCartQuantityTarget(item, item.quantity - 1) !== null
+    || customerCartQuantityTarget(item, item.quantity + 1) !== null
 }
 
 async function refreshCart() {
@@ -35,8 +37,8 @@ async function refreshCart() {
 
 async function updateQuantity(item: CustomerCartItem, quantity: number) {
   if (busyItemId.value !== null || !canAdjustQuantity(item)) return
-  const nextQuantity = Math.max(1, Math.min(quantity, Math.min(item.stock, 99)))
-  if (nextQuantity === item.quantity) return
+  const nextQuantity = customerCartQuantityTarget(item, quantity)
+  if (nextQuantity === null) return
 
   busyItemId.value = item.id
   requestError.value = ''
@@ -145,7 +147,7 @@ onMounted(() => {
                     type="button"
                     :aria-label="t('cartPopover.decrease')"
                     :title="t('cartPopover.decrease')"
-                    :disabled="busyItemId === item.id || item.quantity <= 1 || !canAdjustQuantity(item)"
+                    :disabled="busyItemId === item.id || customerCartQuantityTarget(item, item.quantity - 1) === null"
                     @click="updateQuantity(item, item.quantity - 1)"
                 >
                   <UIcon name="i-lucide-minus"/>
@@ -155,7 +157,7 @@ onMounted(() => {
                     type="button"
                     :aria-label="t('cartPopover.increase')"
                     :title="t('cartPopover.increase')"
-                    :disabled="busyItemId === item.id || item.quantity >= item.stock || item.quantity >= 99 || !canAdjustQuantity(item)"
+                    :disabled="busyItemId === item.id || customerCartQuantityTarget(item, item.quantity + 1) === null"
                     @click="updateQuantity(item, item.quantity + 1)"
                 >
                   <UIcon name="i-lucide-plus"/>

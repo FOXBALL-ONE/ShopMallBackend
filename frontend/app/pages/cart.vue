@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import type { CustomerCartItem, CustomerProfile } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
+import { customerCartQuantityTarget } from '~/utils/customer-display'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -45,10 +46,14 @@ function maxQuantity(item: CustomerCartItem) {
   return Math.max(1, Math.min(Number(item.stock || 1), 99))
 }
 
+function canDecreaseQuantity(item: CustomerCartItem) {
+  return customerCartQuantityTarget(item, item.quantity - 1) !== null
+}
+
 async function updateQuantity(item: CustomerCartItem, quantity: number) {
-  if (busyItemId.value === item.id || !isPurchasable(item)) return
-  const nextQuantity = Math.max(1, Math.min(quantity, maxQuantity(item)))
-  if (nextQuantity === item.quantity) return
+  if (busyItemId.value === item.id) return
+  const nextQuantity = customerCartQuantityTarget(item, quantity)
+  if (nextQuantity === null) return
 
   busyItemId.value = item.id
   requestError.value = ''
@@ -195,10 +200,10 @@ onMounted(() => {
                 <span>{{ t('cartPage.each', { price: formatMoney(item.unit_price, currency) }) }}</span>
                 <strong>{{ formatMoney(item.line_total, currency) }}</strong>
               </div>
-              <div class="quantity-control" :class="{ disabled: !isPurchasable(item) || busyItemId === item.id }">
-                <button type="button" :disabled="!isPurchasable(item) || busyItemId === item.id || item.quantity <= 1" :aria-label="t('cartPage.decrease')" @click="updateQuantity(item, item.quantity - 1)"><UIcon name="i-lucide-minus" /></button>
+              <div class="quantity-control" :class="{ disabled: !isPurchasable(item) && !canDecreaseQuantity(item) || busyItemId === item.id }">
+                <button type="button" :disabled="!canDecreaseQuantity(item) || busyItemId === item.id" :aria-label="t('cartPage.decrease')" @click="updateQuantity(item, item.quantity - 1)"><UIcon name="i-lucide-minus" /></button>
                 <span>{{ busyItemId === item.id ? '…' : item.quantity }}</span>
-                <button type="button" :disabled="!isPurchasable(item) || busyItemId === item.id || item.quantity >= maxQuantity(item)" :aria-label="t('cartPage.increase')" @click="updateQuantity(item, item.quantity + 1)"><UIcon name="i-lucide-plus" /></button>
+                <button type="button" :disabled="customerCartQuantityTarget(item, item.quantity + 1) === null || busyItemId === item.id || item.quantity >= maxQuantity(item)" :aria-label="t('cartPage.increase')" @click="updateQuantity(item, item.quantity + 1)"><UIcon name="i-lucide-plus" /></button>
               </div>
               <button class="cart-remove" type="button" :disabled="busyItemId === item.id" :aria-label="t('cartPage.remove')" @click="removeItem(item)">
                 <UIcon :name="busyItemId === item.id ? 'i-lucide-loader-circle' : 'i-lucide-x'" :class="{ 'is-spinning': busyItemId === item.id }" />

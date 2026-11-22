@@ -1,8 +1,10 @@
 package top.foxball.shopmall.service.payment
 
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.TransactionDefinition
@@ -10,9 +12,12 @@ import org.springframework.transaction.TransactionStatus
 import org.springframework.transaction.support.SimpleTransactionStatus
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.service.OrderPaymentService
+import top.foxball.shopmall.service.impl.CheckoutCancellationGuard
 import top.foxball.shopmall.service.impl.OrderCheckoutServiceImpl
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentClientAction
@@ -35,7 +40,9 @@ import java.util.Optional
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 class OrderCheckoutServiceImplTest {
     private val repository = mock(OrderRepository::class.java)
     private val stripeService = mock(StripeService::class.java)
@@ -55,9 +62,75 @@ class OrderCheckoutServiceImplTest {
     )
 
     @Test
+    fun `cancellation waits for Stripe to confirm the Checkout session is closed`() {
+        val payments = mock(OrderPaymentService::class.java)
+        val guard = CheckoutCancellationGuard(stripeService, payments)
+        val open = StripeCheckoutSession("cs_timeout", null, null, "open", null, "unpaid")
+        val closed = StripeCheckoutSession("cs_timeout", null, null, "expired", null, "unpaid")
+        `when`(stripeService.retrieveCheckoutSession("cs_timeout")).thenReturn(open, closed)
+        `when`(stripeService.expireCheckoutSession("cs_timeout")).thenReturn(closed)
+
+        assertTrue(guard.canRelease(10, "cs_timeout", null))
+        val calls = org.mockito.Mockito.inOrder(stripeService)
+        calls.verify(stripeService).retrieveCheckoutSession("cs_timeout")
+        calls.verify(stripeService).expireCheckoutSession("cs_timeout")
+        calls.verify(stripeService).retrieveCheckoutSession("cs_timeout")
+        verifyNoInteractions(payments)
+    }
+
+    @Test
+    fun `collection winning the Checkout expiry race reconciles instead of releasing stock`() {
+        val payments = mock(OrderPaymentService::class.java)
+        val guard = CheckoutCancellationGuard(stripeService, payments)
+        val open = StripeCheckoutSession("cs_race", null, null, "open", null, "unpaid")
+        val paid = StripeCheckoutSession("cs_race", "pi_race", null, "complete", null, "paid")
+        val amount = PaymentAmount(BigDecimal("29.99"), "USD")
+        `when`(stripeService.retrieveCheckoutSession("cs_race")).thenReturn(open, paid)
+        `when`(stripeService.expireCheckoutSession("cs_race")).thenThrow(
+            PaymentProviderException(PaymentProviderId("stripe"), PaymentProviderError.UNKNOWN, false, "Session already completed"),
+        )
+        `when`(stripeService.queryPayment(top.foxball.shopmall.service.payMent.PaymentQueryRequest("pi_race")))
+            .thenReturn(PaymentTransaction("pi_race", amount, PaymentStatus.SUCCEEDED, amountReceived = amount))
+
+        assertFalse(guard.canRelease(10, "cs_race", null))
+        verify(payments).reconcilePayment(10)
+    }
+
+    @Test
+    fun `processing payment cannot open another Checkout even before expiry`() {
+        val order = pendingOrder(expiresAt = clock.instant().plusSeconds(600)).apply {
+            paymentStatus = OrderPaymentStatus.PROCESSING
+            stripeCheckoutSessionId = "cs_processing"
+        }
+        `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
+
+        assertFailsWith<OrderStatusException> { service.openCheckout(order.customerId, order.orderNo) }
+        verifyNoInteractions(stripeService)
+    }
+
+    @Test
+    fun `cancelled binding winner cannot return a payable checkout URL`() {
+        val order = pendingOrder(expiresAt = clock.instant().plusSeconds(600))
+        val cancelled = pendingOrder(expiresAt = order.expiresAt!!).apply {
+            status = OrderStatus.CANCELLED
+            paymentStatus = OrderPaymentStatus.CANCELLED
+            stripeCheckoutSessionId = "cs_cancelled"
+        }
+        `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
+        `when`(stripeService.createPayment(paymentCreateRequest(order))).thenReturn(
+            checkoutTransaction("cs_cancelled", "pi_cancelled", "https://checkout.stripe.com/c/pay/cs_cancelled"),
+        )
+        `when`(repository.lockById(10)).thenReturn(cancelled)
+
+        assertFailsWith<OrderStatusException> { service.openCheckout(order.customerId, order.orderNo) }
+        verify(stripeService, never()).expireCheckoutSession("cs_cancelled")
+    }
+
+    @Test
     fun `retry after Stripe response timeout uses identical create request`() {
         val order = pendingOrder(expiresAt = Instant.parse("2026-07-28T08:25:00Z"))
         val expectedRequest = paymentCreateRequest(order)
+        `when`(repository.lockById(10)).thenReturn(order)
         `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
         `when`(repository.attachStripeCheckoutSession(10, "cs_recovered", "pi_recovered")).thenReturn(1)
         `when`(stripeService.createPayment(expectedRequest))
@@ -101,8 +174,11 @@ class OrderCheckoutServiceImplTest {
             checkoutTransaction("cs_loser", "pi_loser", "https://checkout.stripe.com/c/pay/cs_loser"),
         )
         `when`(repository.attachStripeCheckoutSession(10, "cs_loser", "pi_loser")).thenReturn(0)
-        `when`(repository.findById(10)).thenReturn(Optional.of(winner))
+        `when`(repository.lockById(10)).thenReturn(winner)
         `when`(stripeService.expireCheckoutSession("cs_loser")).thenReturn(
+            StripeCheckoutSession("cs_loser", "pi_loser", null, "expired", null),
+        )
+        `when`(stripeService.retrieveCheckoutSession("cs_loser")).thenReturn(
             StripeCheckoutSession("cs_loser", "pi_loser", null, "expired", null),
         )
         `when`(stripeService.retrieveCheckoutSession("cs_winner")).thenReturn(

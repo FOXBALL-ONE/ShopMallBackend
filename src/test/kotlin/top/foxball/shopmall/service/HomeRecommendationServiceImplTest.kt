@@ -4,7 +4,10 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
+import org.springframework.data.domain.Pageable
+import org.springframework.data.jpa.domain.Specification
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationCategory
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationGroup
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationItem
@@ -23,6 +26,7 @@ import java.math.BigDecimal
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -41,7 +45,71 @@ class HomeRecommendationServiceImplTest {
         Clock.fixed(currentInstant, ZoneOffset.UTC),
         "UTC",
         60,
+        top.foxball.shopmall.support.NoOpTransactionManager(),
     )
+
+    @BeforeTest
+    fun stubRecommendationBoundaryQueries() {
+        `when`(
+            planRepository.findCurrent(
+                HomeRecommendationPlan.Channel.CUSTOMER_WEB,
+                HomeRecommendationPlan.Status.SCHEDULED,
+                java.time.LocalDateTime.of(2026, 8, 12, 4, 0),
+                PageRequest.of(0, 1),
+            ),
+        ).thenReturn(emptyList())
+        `when`(
+            planRepository.findAll(
+                org.mockito.ArgumentMatchers.any<Specification<HomeRecommendationPlan>>(),
+                org.mockito.ArgumentMatchers.any<Pageable>(),
+            ),
+        ).thenReturn(PageImpl(emptyList()))
+    }
+
+    @Test
+    fun `manual selection strictly follows sort order even when a later item is pinned`() {
+        val group = automaticGroup("manual").apply {
+            selectionMode = HomeRecommendationGroup.SelectionMode.MANUAL
+            replaceItems(
+                listOf(
+                    HomeRecommendationItem(productId = 1, pinned = false, sortOrder = 0),
+                    HomeRecommendationItem(productId = 2, pinned = true, sortOrder = 1),
+                ),
+            )
+        }
+        `when`(productRepository.findRecommendationProductsByIdIn(listOf(1L, 2L)))
+            .thenReturn(listOf(sellableProduct(1), sellableProduct(2)))
+
+        val resolved = service.resolve(recommendationPlan(group))
+
+        assertEquals(listOf(1L, 2L), resolved.sections.single().groups.single().products.map { it.product.id })
+    }
+
+    @Test
+    fun `one hundred candidates fill six distinct sections of eight products`() {
+        val products = (1L..100L).map { sellableProduct(it) }
+        val plan = recommendationPlan(automaticGroup("unused")).apply {
+            replaceSections(
+                (0..5).map { index ->
+                    recommendationSection("section_$index", automaticGroup("group_$index").apply { itemLimit = 8 }, index)
+                },
+            )
+        }
+        for (page in 0..3) {
+            `when`(
+                productRepository.findNewArrivalRecommendationCandidates(
+                    Product.Status.ACTIVE, ProductVariant.Status.ACTIVE, 1, null, null, null,
+                    java.time.LocalDateTime.of(2026, 7, 13, 4, 0), PageRequest.of(page, 32),
+                ),
+            ).thenReturn(products.drop(page * 32).take(32))
+        }
+
+        val resolved = service.resolve(plan)
+
+        assertEquals(6, resolved.sections.size)
+        assertEquals(List(6) { 8 }, resolved.sections.map { it.groups.single().products.size })
+        assertEquals((1L..48L).toList(), resolved.sections.flatMap { it.groups.single().products.map { item -> item.product.id } })
+    }
 
     @Test
     fun `configured homepage categories keep plan order and exclude inactive categories`() {

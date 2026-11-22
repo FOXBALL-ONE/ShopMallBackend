@@ -21,6 +21,7 @@ import top.foxball.shopmall.ratelimit.ClientIpResolver
 import top.foxball.shopmall.ratelimit.RateLimitMetrics
 import top.foxball.shopmall.ratelimit.RateLimitProperties
 import top.foxball.shopmall.ratelimit.RateLimitSettingsService
+import top.foxball.shopmall.repository.UserRepository
 import tools.jackson.databind.ObjectMapper
 
 /**
@@ -49,11 +50,12 @@ class SecurityConfig(
     private val clientIpResolver: ClientIpResolver,
     private val objectMapper: ObjectMapper,
     private val rateLimitMetrics: RateLimitMetrics,
+    private val userRepository: UserRepository,
 ) {
 
     @Bean
     fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
-        val jwtAuthenticationFilter = JwtAuthenticationFilter(jwtService, devTokenManager)
+        val jwtAuthenticationFilter = JwtAuthenticationFilter(jwtService, devTokenManager, userRepository)
         http
             .csrf { it.disable() }   // 无状态 JWT，CSRF 关闭；refresh cookie 靠 SameSite 防 CSRF（§6.3）
             .cors(Customizer.withDefaults())
@@ -99,6 +101,7 @@ class SecurityConfig(
                 // 否则 hasRole('ADMIN') 会把它误拦（现状即此 permitAll）。
                 it.requestMatchers("/admin/api/project/**").permitAll()
                 it.requestMatchers(HttpMethod.POST, "/webhook").permitAll()
+                it.requestMatchers(HttpMethod.POST, "/api/payments/alipay/webhook").permitAll()
                 it.requestMatchers(HttpMethod.POST, "/api/logistics/webhook/**").permitAll()
                 it.requestMatchers(HttpMethod.GET, "/api/orders/*/shipments/**").authenticated()
                 // 其余管理端：凭角色（access 的 role claim 映射为 ROLE_ADMIN）

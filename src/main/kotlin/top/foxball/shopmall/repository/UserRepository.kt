@@ -15,6 +15,8 @@ import java.util.UUID
 
 /** 用户持久化查询；带 `EntityGraph` 的方法用于一次加载配送地址集合。 */
 interface UserRepository : JpaRepository<User, Long> {
+    fun existsByIdAndEnabledTrueAndStatus(id: Long, status: Status): Boolean
+
     fun existsByUsername(username: String): Boolean
     fun existsByEmail(email: String): Boolean
     fun existsByUsernameAndIdNot(username: String, id: Long): Boolean

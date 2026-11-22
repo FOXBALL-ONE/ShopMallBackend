@@ -4,9 +4,12 @@ import type {
   CatalogImage,
   CatalogMaterial,
   CatalogProduct,
+  CatalogProductPage,
+  CatalogProductQuery,
   CatalogVariant,
   CollectionSlug,
 } from '~/data/catalog'
+import { catalogImages } from '../utils/catalog-images.ts'
 
 export type CatalogAttributeDefinition = {
   id: number
@@ -92,7 +95,7 @@ export function normalizeCatalogProduct(value: RawProduct): CatalogProduct {
     display_order: Number(variant.display_order ?? 0),
     attributes: Array.isArray(variant.attributes) ? variant.attributes : [],
   }))
-  const images = Array.isArray(value.images) ? [...value.images].sort((left, right) => Number(left.sort_order ?? 0) - Number(right.sort_order ?? 0)) : []
+  const images = catalogImages({ image_details: value.images ?? [], images: [], name: value.name })
   const tags = Array.isArray(value.tags) ? value.tags : []
   const collections = collectionSlugs(tags)
   const prices = variants.map(variant => Number(variant.price)).filter(Number.isFinite)
@@ -133,13 +136,16 @@ export function normalizeCatalogProduct(value: RawProduct): CatalogProduct {
 export function useCatalogApi() {
   const http = useHttp()
 
-  async function listProducts(): Promise<CatalogProduct[]> {
-    const first = await http.get<ProductListResponse>('/products', { page: 1, size: 100 })
-    const totalPages = Math.max(1, Number(first.pagination?.total_pages ?? 1))
-    const remaining = totalPages > 1
-      ? await Promise.all(Array.from({ length: totalPages - 1 }, (_, index) => http.get<ProductListResponse>('/products', { page: index + 2, size: 100 })) )
-      : []
-    return [first, ...remaining].flatMap(response => response.list ?? []).map(normalizeCatalogProduct)
+  async function listProducts(query: CatalogProductQuery = {}): Promise<CatalogProductPage> {
+    const page = Number.isSafeInteger(query.page) && query.page! > 0 ? query.page! : 1
+    const size = Number.isSafeInteger(query.size) ? Math.max(1, Math.min(query.size!, 100)) : 24
+    const response = await http.get<ProductListResponse>('/products', {
+      ...query, page, size, sort_by: query.sort_by ?? 'CREATED_AT', ascending: query.ascending ?? false,
+    })
+    return {
+      list: (response.list ?? []).map(normalizeCatalogProduct),
+      pagination: response.pagination ?? { page, size, total_items: response.list?.length ?? 0, total_pages: 1 },
+    }
   }
 
   async function getProduct(id: number): Promise<CatalogProduct> {
@@ -154,12 +160,13 @@ export function useCatalogApi() {
   }
 
   async function getDefinitions(productTypeCode: string): Promise<CatalogAttributeDefinition[]> {
-    const typeResponse = await http.get<ProductTypeResponse>('/product-types')
-    const productType = typeResponse.list.find(type => type.code === productTypeCode)
-    if (!productType) return []
-    const response = await http.get<DefinitionResponse>(`/product-types/${productType.id}/attributes`)
+    const response = await http.get<DefinitionResponse>(`/product-types/by-code/${encodeURIComponent(productTypeCode)}/attributes`)
     return response.list ?? []
   }
 
-  return { listProducts, getProduct, listCategories, getDefinitions }
+  async function listProductTypes(): Promise<ProductTypeResponse['list']> {
+    return (await http.get<ProductTypeResponse>('/product-types')).list ?? []
+  }
+
+  return { listProducts, getProduct, listCategories, getDefinitions, listProductTypes }
 }

@@ -108,9 +108,7 @@ const isMenuOpen = ref(false)
 const isSearchOpen = ref(false)
 const isCartOpen = ref(false)
 const activeSlide = ref(0)
-const email = ref('')
 const searchQuery = ref('')
-const isSubscribed = ref(false)
 let carouselTimer: ReturnType<typeof setInterval> | undefined
 
 const heroSection = computed(() => recommendations.value?.sections.find(section => section.code === HERO_CAROUSEL_CODE))
@@ -131,7 +129,7 @@ const heroSlides = computed<HeroSlide[]>(() => {
     .slice(0, HERO_CAROUSEL_MAX_ITEMS)
     .map(product => ({
       productId: product.id,
-      eyebrow: product.badge || heroSection.value?.eyebrow || t('home.featuredProduct'),
+      eyebrow: (product.is_sale ? t('productCard.sale') : product.is_new ? t('productCard.new') : product.badge) || heroSection.value?.eyebrow || t('home.featuredProduct'),
       title: product.name,
       copy: product.description.trim() || product.highlight.find(Boolean) || t('home.featuredFallback'),
       image: product.images[0]!,
@@ -184,12 +182,6 @@ async function refreshCart(force = false) {
     await customerCart.refresh(force)
   } catch {
     // The shared cart popover displays refresh failures when opened.
-  }
-}
-
-function subscribe() {
-  if (email.value.trim()) {
-    isSubscribed.value = true
   }
 }
 
@@ -442,15 +434,13 @@ onBeforeUnmount(() => {
 
     <section class="newsletter-section">
       <div class="newsletter-content">
-        <p class="eyebrow light">{{ t('home.newsletterEyebrow') }}</p>
-        <h2>{{ t('home.newsletterTitle') }}</h2>
-        <p>{{ t('home.newsletterCopy') }}</p>
-        <form class="newsletter-form" @submit.prevent="subscribe">
-          <label class="sr-only" for="newsletter-email">{{ t('home.email') }}</label>
-          <input id="newsletter-email" v-model="email" type="email" required :placeholder="t('home.email')">
-          <button type="submit">{{ isSubscribed ? t('home.subscribed') : t('home.subscribe') }} <UIcon v-if="!isSubscribed" name="i-lucide-arrow-right" /></button>
-        </form>
-        <small>{{ t('home.newsletterTerms') }}</small>
+        <p class="eyebrow light">{{ t('home.catalogEyebrow') }}</p>
+        <h2>{{ t('home.catalogTitle') }}</h2>
+        <p>{{ t('home.catalogCopy') }}</p>
+        <div class="catalog-explore-actions">
+          <NuxtLink to="/collections/shop?sort=newest">{{ t('home.viewNew') }} <UIcon name="i-lucide-arrow-right" /></NuxtLink>
+          <NuxtLink to="/collections/shop">{{ t('home.viewCatalog') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
+        </div>
       </div>
     </section>
 
@@ -660,14 +650,12 @@ a { color: inherit; text-decoration: none; }
 
 .newsletter-section { padding: 92px 32px; color: #fff; background: var(--sea); text-align: center; }
 .newsletter-content { max-width: 600px; margin: auto; }
+.catalog-explore-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-top: 25px; }
+.catalog-explore-actions a { min-height: 48px; display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 12px 20px; border: 1px solid currentColor; color: inherit; text-decoration: none; font-size: 13px; }
+.catalog-explore-actions a:hover { color: var(--sea); background: #fff; }
+.catalog-explore-actions a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
 .newsletter-section h2 { font-size: clamp(38px, 4.5vw, 60px); line-height: 1; }
 .newsletter-section > .newsletter-content > p:not(.eyebrow) { margin: 15px 0 27px; color: rgba(255,255,255,.82); font-size: 14px; }
-.newsletter-form { max-width: 510px; min-height: 53px; display: flex; margin: auto; padding: 4px; background: #fff; }
-.newsletter-form input { flex: 1; min-width: 0; padding: 0 14px; border: 0; outline: none; color: var(--ink); font-size: 13px; }
-.newsletter-form button { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-width: 145px; border: 0; color: #fff; background: var(--coral); font-family: 'DM Mono', monospace; font-size: 10px; font-weight: 500; letter-spacing: .04em; text-transform: uppercase; cursor: pointer; }
-.newsletter-form button:hover { background: var(--coral-dark); }
-.newsletter-form .iconify { width: 14px; height: 14px; }
-.newsletter-section small { display: block; margin-top: 14px; color: rgba(255,255,255,.62); font-size: 10px; }
 
 .site-footer { padding-top: 72px; background: #241d21; color: #fbf7f5; }
 .footer-grid { display: grid; grid-template-columns: 2.1fr repeat(3, 1fr); gap: 36px; padding-bottom: 65px; }
@@ -766,9 +754,6 @@ a { color: inherit; text-decoration: none; }
   .escape-image { min-height: 390px; }
   .escape-content { padding-inline: 24px; }
   .escape-content h2 { font-size: 44px; }
-  .newsletter-form { min-height: 48px; }
-  .newsletter-form button { min-width: 115px; padding: 0 9px; font-size: 9px; }
-  .newsletter-form input { padding: 0 9px; font-size: 12px; }
   .footer-bottom > div { flex-wrap: wrap; gap: 10px 16px; }
 }
 </style>

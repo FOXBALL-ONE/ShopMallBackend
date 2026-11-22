@@ -9,7 +9,7 @@ export type OrderStatus =
     | "CANCELLED"
     | "DELETED";
 
-export type StripeCollectionStatus =
+export type OrderCollectionStatus =
     | "REQUIRES_ACTION"
     | "PENDING"
     | "PROCESSING"
@@ -20,12 +20,14 @@ export type StripeCollectionStatus =
     | "REFUNDED"
     | "UNKNOWN";
 
-export type OrderPaymentQuerySource = "PAYMENT_INTENT" | "CHECKOUT_SESSION";
+export type OrderPaymentQuerySource = "PAYMENT_INTENT" | "CHECKOUT_SESSION" | "ALIPAY_TRADE";
 
 export type OrderPaymentStatus =
     | "PENDING_PAYMENT"
+    | "PROCESSING"
     | "PAID"
     | "REFUNDING"
+    | "REFUND_FAILED"
     | "PARTIALLY_REFUNDED"
     | "REFUNDED"
     | "CANCELLED";
@@ -45,6 +47,7 @@ export interface OrderListItem {
     customer_username: string;
     status: OrderStatus;
     payment_status: OrderPaymentStatus;
+    payment_provider?: string | null;
     total_amount: number | string;
     currency: string;
     created_at: string | null;
@@ -57,15 +60,6 @@ export interface OrderListResponse {
     pagination: {
         count: number;
     };
-}
-
-export interface UpdateOrderStatusResponse {
-    id: number;
-    order_no: string;
-    status: OrderStatus;
-    payment_status: OrderPaymentStatus;
-    cancel_reason: string | null;
-    updated_at: string | null;
 }
 
 export interface RefundOrderResponse {
@@ -125,6 +119,12 @@ export interface OrderDetail {
     customer_username: string;
     status: OrderStatus;
     payment_status: OrderPaymentStatus;
+    payment_provider?: string | null;
+    provider_trade_no?: string | null;
+    merchant_trade_no?: string | null;
+    alipay_seller_id?: string | null;
+    alipay_started_at?: string | null;
+    payment_reconciled_at?: string | null;
     items_subtotal: number | string;
     shipping_fee: number | string;
     tax_amount: number | string;
@@ -134,6 +134,7 @@ export interface OrderDetail {
     payment_intent_id: string | null;
     stripe_checkout_session_id: string | null;
     stripe_refund_id: string | null;
+    provider_refund_id?: string | null;
     shipping_address: OrderShippingAddress;
     client_message: string | null;
     expires_at: string | null;
@@ -156,7 +157,11 @@ export interface OrderPaymentStatusResponse {
     order_status: OrderStatus;
     payment_status: OrderPaymentStatus;
     provider: string;
-    provider_status: StripeCollectionStatus;
+    payment_provider?: string | null;
+    provider_trade_no?: string | null;
+    merchant_trade_no?: string | null;
+    provider_raw_status?: string | null;
+    provider_status: OrderCollectionStatus;
     query_source: OrderPaymentQuerySource;
     payment_intent_id: string | null;
     stripe_checkout_session_id: string | null;
@@ -170,13 +175,21 @@ export interface OrderPaymentStatusResponse {
     failure_message: string | null;
 }
 
-export interface OrderRefundStatusResponse {
-    order_no: string;
-    order_status: OrderStatus;
-    payment_status: OrderPaymentStatus;
+export interface OrderRefundRecord {
     stripe_refund_id: string | null;
+    provider_refund_id?: string | null;
     provider_refund_status: string | null;
     refund_amount: number | string | null;
     currency: string | null;
+}
+
+export interface OrderRefundStatusResponse extends OrderRefundRecord {
+    order_no: string;
+    order_status: OrderStatus;
+    payment_status: OrderPaymentStatus;
+    payment_provider?: string | null;
     amount_matches_order: boolean | null;
+    refunded_amount?: number | string | null;
+    remaining_refundable_amount?: number | string | null;
+    refunds?: OrderRefundRecord[];
 }

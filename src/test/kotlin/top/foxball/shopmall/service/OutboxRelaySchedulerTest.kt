@@ -1,0 +1,119 @@
+package top.foxball.shopmall.service
+
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
+import org.junit.jupiter.api.Test
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
+import org.slf4j.LoggerFactory
+import org.springframework.dao.QueryTimeoutException
+import org.springframework.data.redis.RedisConnectionFailureException
+import org.springframework.data.redis.connection.stream.RecordId
+import org.springframework.data.redis.core.StreamOperations
+import org.springframework.data.redis.core.StringRedisTemplate
+import top.foxball.shopmall.config.OrderProperties
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
+import top.foxball.shopmall.repository.OutboxEventRepository
+import top.foxball.shopmall.service.impl.OutboxRelayScheduler
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class OutboxRelaySchedulerTest {
+    private val repository = mock(OutboxEventRepository::class.java)
+    private val redis = mock(StringRedisTemplate::class.java)
+    private val properties = OrderProperties(outboxMaxAttempts = 2)
+    private val clock = Clock.fixed(Instant.parse("2026-11-21T08:09:10Z"), ZoneOffset.UTC)
+    private val scheduler = OutboxRelayScheduler(repository, redis, properties, clock)
+
+    @Test
+    fun `relay failure persists only a safe code and never logs exception credentials`() {
+        val event = relayEvent()
+        `when`(redis.opsForStream<String, String>())
+            .thenThrow(RedisConnectionFailureException("redis://private-user:private-password@localhost"))
+        val logger = LoggerFactory.getLogger(OutboxRelayScheduler::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            scheduler.relay()
+
+            assertEquals(OutboxEvent.Status.PENDING, event.status)
+            assertEquals(1, event.attempts)
+            assertEquals(clock.instant().plusSeconds(2), event.nextAttemptAt)
+            assertEquals("OUTBOX_RELAY_UNAVAILABLE", event.lastErrorCode)
+            scheduler.relay()
+            assertEquals(OutboxEvent.Status.DEAD, event.status)
+            assertEquals(2, event.attempts)
+            assertEquals(clock.instant().plusSeconds(4), event.nextAttemptAt)
+            assertEquals(2, appender.list.size)
+            appender.list.forEach {
+                assertNull(it.throwableProxy)
+                assertTrue(it.formattedMessage.contains("OUTBOX_RELAY_UNAVAILABLE"))
+                assertFalse(it.formattedMessage.contains("private-password"))
+                assertFalse(it.formattedMessage.contains("private-user"))
+            }
+        } finally {
+            logger.detachAppender(appender)
+            appender.stop()
+        }
+    }
+
+    @Test
+    fun `timeout has a bounded safe error code`() {
+        val event = relayEvent()
+        `when`(redis.opsForStream<String, String>()).thenThrow(QueryTimeoutException("sensitive timeout details"))
+
+        scheduler.relay()
+
+        assertEquals("OUTBOX_RELAY_TIMEOUT", event.lastErrorCode)
+        assertEquals(1, event.attempts)
+    }
+
+    @Test
+    fun `successful delivery clears the old code and retains replay metadata and payload`() {
+        val event = relayEvent().apply {
+            lastErrorCode = "OUTBOX_RELAY_FAILED"
+            lastReplayedBy = 99
+            lastReplayedAt = java.time.LocalDateTime.now(clock)
+            payload = """{"refundAttemptKey":"original-attempt"}"""
+        }
+        @Suppress("UNCHECKED_CAST")
+        val operations = mock(StreamOperations::class.java) { invocation ->
+            if (invocation.method.name == "add") RecordId.of("1-0") else null
+        } as StreamOperations<String, String, String>
+        `when`(redis.opsForStream<String, String>()).thenReturn(operations)
+
+        scheduler.relay()
+
+        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals(clock.instant(), event.nextAttemptAt)
+        assertNull(event.lastErrorCode)
+        assertEquals(99L, event.lastReplayedBy)
+        assertEquals(java.time.LocalDateTime.now(clock), event.lastReplayedAt)
+        assertEquals("""{"refundAttemptKey":"original-attempt"}""", event.payload)
+    }
+
+    @Test
+    fun `missing redis record id is a failed delivery instead of SENT`() {
+        val event = relayEvent()
+        @Suppress("UNCHECKED_CAST")
+        val operations = mock(StreamOperations::class.java) as StreamOperations<String, String, String>
+        `when`(redis.opsForStream<String, String>()).thenReturn(operations)
+
+        scheduler.relay()
+
+        assertEquals(OutboxEvent.Status.PENDING, event.status)
+        assertEquals(1, event.attempts)
+        assertEquals("OUTBOX_RELAY_FAILED", event.lastErrorCode)
+    }
+
+    private fun relayEvent(): OutboxEvent = OutboxEvent(id = 7).also {
+        `when`(repository.lockRelayBatch(clock.instant(), clock.instant().minusSeconds(properties.outboxAckSlaSeconds)))
+            .thenReturn(listOf(it))
+    }
+}

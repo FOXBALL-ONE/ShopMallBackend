@@ -34,6 +34,7 @@ class ShoppingCartController(
         @AuthenticationPrincipal userId: Long,
     ): ResponseEntity<Response> {
         
+        data class AttributeData(val code: String, val value: String)
         data class ItemData(
             val id: Long,
             @param:JsonProperty("product_id")
@@ -41,6 +42,8 @@ class ShoppingCartController(
             @param:JsonProperty("variant_id")
             val variantId: Long,
             val sku: String,
+            @param:JsonProperty("variant_attributes")
+            val variantAttributes: List<AttributeData>,
             @param:JsonProperty("product_type")
             val productType: String,
             val name: String,
@@ -87,6 +90,7 @@ class ShoppingCartController(
                 productId = item.productId,
                 variantId = item.variantId,
                 sku = item.sku,
+                variantAttributes = item.variantAttributes.map { AttributeData(it.code, it.value) },
                 productType = item.productType,
                 name = item.name,
                 color = item.color,
@@ -124,6 +128,7 @@ class ShoppingCartController(
             return builder.badRequest().message("SKU ID 必须大于 0，数量必须在 1 到 99 之间").build()
         }
 
+        data class AttributeData(val code: String, val value: String)
         data class ItemData(
             val id: Long,
             @param:JsonProperty("product_id")
@@ -131,6 +136,8 @@ class ShoppingCartController(
             @param:JsonProperty("variant_id")
             val variantId: Long,
             val sku: String,
+            @param:JsonProperty("variant_attributes")
+            val variantAttributes: List<AttributeData>,
             @param:JsonProperty("product_type")
             val productType: String,
             val name: String,
@@ -177,6 +184,7 @@ class ShoppingCartController(
                 productId = item.productId,
                 variantId = item.variantId,
                 sku = item.sku,
+                variantAttributes = item.variantAttributes.map { AttributeData(it.code, it.value) },
                 productType = item.productType,
                 name = item.name,
                 color = item.color,
@@ -214,6 +222,7 @@ class ShoppingCartController(
             return builder.badRequest().message("购物车商品 ID 必须大于 0，数量必须在 1 到 99 之间").build()
         }
 
+        data class AttributeData(val code: String, val value: String)
         data class ItemData(
             val id: Long,
             @param:JsonProperty("product_id")
@@ -221,6 +230,8 @@ class ShoppingCartController(
             @param:JsonProperty("variant_id")
             val variantId: Long,
             val sku: String,
+            @param:JsonProperty("variant_attributes")
+            val variantAttributes: List<AttributeData>,
             @param:JsonProperty("product_type")
             val productType: String,
             val name: String,
@@ -268,6 +279,7 @@ class ShoppingCartController(
                 productId = item.productId,
                 variantId = item.variantId,
                 sku = item.sku,
+                variantAttributes = item.variantAttributes.map { AttributeData(it.code, it.value) },
                 productType = item.productType,
                 name = item.name,
                 color = item.color,
@@ -303,6 +315,7 @@ class ShoppingCartController(
             return builder.badRequest().message("购物车商品 ID 必须大于 0").build()
         }
 
+        data class AttributeData(val code: String, val value: String)
         data class ItemData(
             val id: Long,
             @param:JsonProperty("product_id")
@@ -310,6 +323,8 @@ class ShoppingCartController(
             @param:JsonProperty("variant_id")
             val variantId: Long,
             val sku: String,
+            @param:JsonProperty("variant_attributes")
+            val variantAttributes: List<AttributeData>,
             @param:JsonProperty("product_type")
             val productType: String,
             val name: String,
@@ -357,6 +372,7 @@ class ShoppingCartController(
                 productId = item.productId,
                 variantId = item.variantId,
                 sku = item.sku,
+                variantAttributes = item.variantAttributes.map { AttributeData(it.code, it.value) },
                 productType = item.productType,
                 name = item.name,
                 color = item.color,
@@ -384,6 +400,7 @@ class ShoppingCartController(
     fun clearMyCart(
         @AuthenticationPrincipal userId: Long,
     ): ResponseEntity<Response> {
+        data class AttributeData(val code: String, val value: String)
         data class ItemData(
             val id: Long,
             @param:JsonProperty("product_id")
@@ -391,6 +408,8 @@ class ShoppingCartController(
             @param:JsonProperty("variant_id")
             val variantId: Long,
             val sku: String,
+            @param:JsonProperty("variant_attributes")
+            val variantAttributes: List<AttributeData>,
             @param:JsonProperty("product_type")
             val productType: String,
             val name: String,
@@ -437,6 +456,7 @@ class ShoppingCartController(
                 productId = item.productId,
                 variantId = item.variantId,
                 sku = item.sku,
+                variantAttributes = item.variantAttributes.map { AttributeData(it.code, it.value) },
                 productType = item.productType,
                 name = item.name,
                 color = item.color,

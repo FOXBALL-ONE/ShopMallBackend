@@ -7,10 +7,12 @@ import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentProviderId
 import top.foxball.shopmall.service.payMent.PaymentStatus
+import java.math.BigDecimal
 
 enum class AdminOrderPaymentQuerySource {
     PAYMENT_INTENT,
     CHECKOUT_SESSION,
+    ALIPAY_TRADE,
 }
 
 data class AdminOrderPaymentView(
@@ -29,6 +31,9 @@ data class AdminOrderPaymentView(
     val amountMatchesOrder: Boolean?,
     val failureCode: String?,
     val failureMessage: String?,
+    val providerTradeNo: String? = null,
+    val merchantTradeNo: String? = null,
+    val rawStatus: String? = null,
 )
 
 data class OrderRefundStatusView(
@@ -39,6 +44,18 @@ data class OrderRefundStatusView(
     val providerRefundStatus: String?,
     val refundAmount: PaymentAmount?,
     val amountMatchesOrder: Boolean?,
+    val refundedAmount: BigDecimal = BigDecimal.ZERO,
+    val remainingRefundableAmount: BigDecimal = BigDecimal.ZERO,
+    val refunds: List<OrderRefundDetailView> = emptyList(),
+    val providerRefundId: String? = null,
+    val paymentProvider: String = "stripe",
+)
+
+data class OrderRefundDetailView(
+    val stripeRefundId: String?,
+    val providerRefundStatus: String,
+    val refundAmount: PaymentAmount,
+    val providerRefundId: String? = null,
 )
 
 /**
@@ -53,6 +70,15 @@ interface OrderPaymentService {
      */
     fun handleWebhookEvent(event: Event)
 
+    /** 消费已持久化的回调，网络查询发生在本地事务之外。 */
+    fun processWebhookEvent(eventId: String)
+
+    fun reconcilePayment(orderId: Long)
+
+    fun cancelAlipayUnpaid(orderId: Long, reason: String?, timeout: Boolean = false): Boolean
+
+    fun reconcileAdminPayment(adminId: Long, orderNo: String): AdminOrderPaymentView
+
     /** 由管理员手动向 Stripe 查询订单的最新收款状态；此操作不修改本地订单状态。 */
     fun queryAdminPaymentStatus(adminId: Long, orderNo: String): AdminOrderPaymentView
 
@@ -65,8 +91,8 @@ interface OrderPaymentService {
     /** 在申请退款的事务内写入 Stripe 退款外盒事件。 */
     fun requestRefund(order: OrderEntity)
 
-    /** 立即向 Stripe 发起已申请的退款并记录退款标识；外盒消费者也使用此方法进行可靠重试。 */
-    fun reconcileRequestedRefund(orderId: Long)
+    /** 按外盒记录的退款尝试发起退款；历史任务和定期对账可省略尝试标识。 */
+    fun reconcileRequestedRefund(orderId: Long, expectedAttemptKey: String? = null)
 
     /** 在当前事务内写入支付补偿外盒事件。 */
     fun cancelOrRefund(order: OrderEntity, reasonKey: String)
@@ -74,6 +100,6 @@ interface OrderPaymentService {
     /** 由外盒消费者执行 Checkout 会话失效及必要的退款补偿。 */
     fun reconcileCancellation(orderId: Long)
 
-    /** 由外盒消费者处理本地已取消但 Stripe 已支付的冲突退款。 */
-    fun reconcileConflictRefund(orderId: Long)
+    /** 处理本地已取消但 Stripe 已支付的冲突退款；重放任务时校验其退款尝试。 */
+    fun reconcileConflictRefund(orderId: Long, expectedAttemptKey: String? = null)
 }

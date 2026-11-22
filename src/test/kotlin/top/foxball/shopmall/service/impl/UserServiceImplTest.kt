@@ -3,6 +3,8 @@ package top.foxball.shopmall.service.impl
 import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
+import org.mockito.Mockito.verifyNoMoreInteractions
 import org.mockito.Mockito.`when`
 import top.foxball.shopmall.authentication.LoginTokenAuthentication
 import top.foxball.shopmall.entity.jdbc.User
@@ -15,12 +17,7 @@ import top.foxball.shopmall.repository.AnnouncementUserStateRepository
 import top.foxball.shopmall.repository.CustomerReviewRepository
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderIdempotencyRepository
-import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
-import top.foxball.shopmall.repository.OutboxEventRepository
-import top.foxball.shopmall.repository.ShipmentItemRepository
-import top.foxball.shopmall.repository.ShipmentRepository
-import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.ShoppingCartRepository
 import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
 import top.foxball.shopmall.repository.SupportTicketMessageRepository
@@ -42,10 +39,6 @@ class UserServiceImplTest {
     private val passwordEncoder = mock(PasswordEncoder::class.java)
     private val shoppingCartRepository = mock(ShoppingCartRepository::class.java)
     private val orderRepository = mock(OrderRepository::class.java)
-    private val orderItemRepository = mock(OrderItemRepository::class.java)
-    private val shipmentRepository = mock(ShipmentRepository::class.java)
-    private val shipmentItemRepository = mock(ShipmentItemRepository::class.java)
-    private val shipmentTrackRepository = mock(ShipmentTrackRepository::class.java)
     private val logisticsIdempotencyRepository = mock(LogisticsIdempotencyRepository::class.java)
     private val orderIdempotencyRepository = mock(OrderIdempotencyRepository::class.java)
     private val customerReviewRepository = mock(CustomerReviewRepository::class.java)
@@ -54,7 +47,6 @@ class UserServiceImplTest {
     private val supportTicketMessageRepository = mock(SupportTicketMessageRepository::class.java)
     private val supportTicketMessageAttachmentRepository =
         mock(SupportTicketMessageAttachmentRepository::class.java)
-    private val outboxEventRepository = mock(OutboxEventRepository::class.java)
     private val fileService = mock(FileService::class.java)
     private val service = UserServiceImpl(
         userRepository,
@@ -62,10 +54,6 @@ class UserServiceImplTest {
         passwordEncoder,
         shoppingCartRepository,
         orderRepository,
-        orderItemRepository,
-        shipmentRepository,
-        shipmentItemRepository,
-        shipmentTrackRepository,
         logisticsIdempotencyRepository,
         orderIdempotencyRepository,
         customerReviewRepository,
@@ -73,7 +61,6 @@ class UserServiceImplTest {
         supportTicketRepository,
         supportTicketMessageRepository,
         supportTicketMessageAttachmentRepository,
-        outboxEventRepository,
         fileService,
     )
 
@@ -136,31 +123,21 @@ class UserServiceImplTest {
     }
 
     @Test
-    fun `purging a logically deleted user removes every discovered related aggregate`() {
+    fun `purging a logically deleted user without orders removes related data after the locked precheck`() {
         val user = User(id = 42, status = Status.DELETED, enabled = false)
         `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
-        `when`(orderRepository.findIdsByCustomerIdIn(listOf(42))).thenReturn(listOf(100, 101))
-        `when`(shipmentRepository.findIdsByOrderIdIn(listOf(100, 101))).thenReturn(listOf(200))
+        `when`(orderRepository.findIdsByCustomerIdIn(listOf(42))).thenReturn(emptyList())
         `when`(supportTicketRepository.findIdsByCustomerIdIn(listOf(42))).thenReturn(listOf(300))
-        `when`(supportTicketRepository.findIdsByOrderIdIn(listOf(100, 101))).thenReturn(listOf(301, 300))
-        `when`(supportTicketMessageRepository.findIdsByTicketIdIn(listOf(300, 301))).thenReturn(listOf(400))
+        `when`(supportTicketMessageRepository.findIdsByTicketIdIn(listOf(300))).thenReturn(listOf(400))
         `when`(supportTicketMessageRepository.findIdsBySenderIdIn(listOf(42))).thenReturn(listOf(401, 400))
 
         assertTrue(service.purgeUserById(42))
 
         verify(supportTicketMessageAttachmentRepository).deleteAllByMessageIdIn(listOf(400, 401))
         verify(supportTicketMessageRepository).deleteAllByIdIn(listOf(400, 401))
-        verify(supportTicketRepository).deleteAllByIdIn(listOf(300, 301))
+        verify(supportTicketRepository).deleteAllByIdIn(listOf(300))
         verify(supportTicketRepository).clearHandledByIn(listOf(42))
-        verify(outboxEventRepository).deleteAllByAggregateTypeAndAggregateIdIn("SHIPMENT", listOf(200))
-        verify(logisticsIdempotencyRepository).deleteAllByShipmentIdIn(listOf(200))
-        verify(shipmentTrackRepository).deleteAllByShipmentIdIn(listOf(200))
-        verify(shipmentItemRepository).deleteAllByShipmentIdIn(listOf(200))
-        verify(shipmentRepository).deleteAllByIdIn(listOf(200))
         verify(logisticsIdempotencyRepository).deleteAllByActorIdIn(listOf(42))
-        verify(outboxEventRepository).deleteAllByAggregateTypeAndAggregateIdIn("ORDER", listOf(100, 101))
-        verify(orderItemRepository).deleteAllByOrderIdIn(listOf(100, 101))
-        verify(orderRepository).deleteAllByIdIn(listOf(100, 101))
         verify(orderIdempotencyRepository).deleteAllByCustomerIdIn(listOf(42))
         verify(customerReviewRepository).deleteAllByCustomerIdIn(listOf(42))
         verify(announcementUserStateRepository).deleteAllByUserIdIn(listOf(42))
@@ -168,6 +145,63 @@ class UserServiceImplTest {
         verify(fileService).deleteAllByOwnerIds(listOf(42L))
         verify(userRepository).delete(user)
         verify(loginTokenAuthentication).revokeAll(42)
+        val sequence = inOrder(userRepository, orderRepository, supportTicketRepository, fileService)
+        sequence.verify(userRepository).findByIdForUpdate(42)
+        sequence.verify(orderRepository).findIdsByCustomerIdIn(listOf(42))
+        sequence.verify(supportTicketRepository).findIdsByCustomerIdIn(listOf(42))
+        sequence.verify(fileService).deleteAllByOwnerIds(listOf(42L))
+        sequence.verify(userRepository).delete(user)
+        verifyNoMoreInteractions(orderRepository)
+    }
+
+    @Test
+    fun `purging a user with historical orders rejects before touching any associated data`() {
+        val user = User(id = 42, status = Status.DELETED, enabled = false)
+        `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
+        `when`(orderRepository.findIdsByCustomerIdIn(listOf(42))).thenReturn(listOf(100))
+
+        val error = assertFailsWith<UserStatusException> { service.purgeUserById(42) }
+
+        assertTrue(error.message.orEmpty().contains("历史订单"))
+        val sequence = inOrder(userRepository, orderRepository)
+        sequence.verify(userRepository).findByIdForUpdate(42)
+        sequence.verify(orderRepository).findIdsByCustomerIdIn(listOf(42))
+        verifyNoMoreInteractions(userRepository, orderRepository)
+        assertNoRelatedDataAccess()
+    }
+
+    @Test
+    fun `mixed batch purge rejects every user before deleting any associated data`() {
+        val first = User(id = 5, status = Status.DELETED, enabled = false)
+        val second = User(id = 9, status = Status.DELETED, enabled = false)
+        `when`(userRepository.findAllByIdInForUpdate(listOf(9, 5))).thenReturn(listOf(first, second))
+        `when`(orderRepository.findIdsByCustomerIdIn(listOf(9, 5))).thenReturn(listOf(100))
+
+        assertFailsWith<UserStatusException> { service.purgeUsersByIds(listOf(9, 5, 9)) }
+
+        val sequence = inOrder(userRepository, orderRepository)
+        sequence.verify(userRepository).findAllByIdInForUpdate(listOf(9, 5))
+        sequence.verify(orderRepository).findIdsByCustomerIdIn(listOf(9, 5))
+        verifyNoMoreInteractions(userRepository, orderRepository)
+        assertNoRelatedDataAccess()
+    }
+
+    @Test
+    fun `batch purge without historical orders deletes all requested users after one precheck`() {
+        val first = User(id = 5, status = Status.DELETED, enabled = false)
+        val second = User(id = 9, status = Status.DELETED, enabled = false)
+        `when`(userRepository.findAllByIdInForUpdate(listOf(9, 5))).thenReturn(listOf(first, second))
+        `when`(orderRepository.findIdsByCustomerIdIn(listOf(9, 5))).thenReturn(emptyList())
+
+        assertTrue(service.purgeUsersByIds(listOf(9, 5, 9)))
+
+        val sequence = inOrder(userRepository, orderRepository, fileService, loginTokenAuthentication)
+        sequence.verify(userRepository).findAllByIdInForUpdate(listOf(9, 5))
+        sequence.verify(orderRepository).findIdsByCustomerIdIn(listOf(9, 5))
+        sequence.verify(fileService).deleteAllByOwnerIds(listOf(9L, 5L))
+        sequence.verify(userRepository).deleteAll(listOf(second, first))
+        sequence.verify(loginTokenAuthentication).revokeAll(9)
+        sequence.verify(loginTokenAuthentication).revokeAll(5)
     }
 
     @Test
@@ -288,5 +322,20 @@ class UserServiceImplTest {
         assertFailsWith<ForbiddenException> {
             service.getDeliveryAddress(42, addressId)
         }
+    }
+
+    private fun assertNoRelatedDataAccess() {
+        verifyNoInteractions(
+            shoppingCartRepository,
+            logisticsIdempotencyRepository,
+            orderIdempotencyRepository,
+            customerReviewRepository,
+            announcementUserStateRepository,
+            supportTicketRepository,
+            supportTicketMessageRepository,
+            supportTicketMessageAttachmentRepository,
+            fileService,
+            loginTokenAuthentication,
+        )
     }
 }

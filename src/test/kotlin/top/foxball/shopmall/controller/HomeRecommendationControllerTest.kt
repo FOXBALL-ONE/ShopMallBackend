@@ -17,7 +17,10 @@ import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.service.HomeRecommendationService
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.math.BigDecimal
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDateTime
+import java.time.ZoneOffset
 
 class HomeRecommendationControllerTest {
     private lateinit var homeRecommendationService: HomeRecommendationService
@@ -27,7 +30,12 @@ class HomeRecommendationControllerTest {
     fun setUp() {
         homeRecommendationService = mock(HomeRecommendationService::class.java)
         mockMvc = MockMvcBuilders.standaloneSetup(
-            HomeRecommendationController(homeRecommendationService, ResponseBuilder()),
+            HomeRecommendationController(
+                homeRecommendationService,
+                ResponseBuilder(),
+                Clock.fixed(Instant.parse("2026-08-12T04:30:15Z"), ZoneOffset.UTC),
+                "Asia/Shanghai",
+            ),
         ).build()
     }
 
@@ -142,7 +150,7 @@ class HomeRecommendationControllerTest {
 
         mockMvc.perform(get("/api/home/recommendations"))
             .andExpect(status().isOk)
-            .andExpect(header().string("Cache-Control", "public, max-age=30, stale-while-revalidate=60"))
+            .andExpect(header().string("Cache-Control", "public, max-age=30, must-revalidate"))
             .andExpect(jsonPath("$.data.plan_id").value(9))
             .andExpect(jsonPath("$.data.plan_version").value(2))
             .andExpect(jsonPath("$.data.generated_at").value("2026-08-12T12:30:15"))

@@ -11,6 +11,7 @@ import jakarta.persistence.Index
 import jakarta.persistence.Table
 import org.hibernate.annotations.CreationTimestamp
 import java.time.Instant
+import java.time.LocalDateTime
 
 /**
  * 事务外盒事件，用于可靠地将领域变更交给异步处理器。
@@ -66,6 +67,16 @@ class OutboxEvent(
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Instant? = null,
+
+    /** 固定的安全错误码，不保存异常消息、请求负载或凭据。 */
+    @Column(name = "last_error_code", length = 64)
+    var lastErrorCode: String? = null,
+
+    @Column(name = "last_replayed_at")
+    var lastReplayedAt: LocalDateTime? = null,
+
+    @Column(name = "last_replayed_by")
+    var lastReplayedBy: Long? = null,
 ) {
     enum class Status { PENDING, SENT, ACKNOWLEDGED, NEEDS_REPLAY, DEAD }
 }

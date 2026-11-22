@@ -190,7 +190,7 @@ class OrderMailServiceImplTest {
     }
 
     @Test
-    fun `refund emails include order and Stripe refund details`() {
+    fun `historical refund A emails use its snapshot while the order has refund B`() {
         val order = OrderEntity(
             id = 30,
             orderNo = "PS-20260824-030",
@@ -199,11 +199,11 @@ class OrderMailServiceImplTest {
             totalAmount = BigDecimal("25.00"),
             currency = "USD",
             paymentIntentId = "pi_123",
-            stripeRefundId = "re_123",
-            refundRequestedAt = LocalDateTime.parse("2026-08-24T10:20:00"),
-            refundedAt = LocalDateTime.parse("2026-08-24T10:25:00"),
-            refundReason = "Changed & mind",
-            refundReasonDetail = "Please use <secure> handling",
+            stripeRefundId = "re_current_B",
+            refundRequestedAt = LocalDateTime.parse("2026-09-01T11:30:00"),
+            refundedAt = LocalDateTime.parse("2026-09-01T11:35:00"),
+            refundReason = "Reason for current B",
+            refundReasonDetail = "Details for current B",
         )
         val customer = User(
             id = 31,
@@ -222,10 +222,19 @@ class OrderMailServiceImplTest {
             lineTotal = BigDecimal("25.00"),
         )
         val refund = PaymentRefund(
-            providerRefundId = "re_123",
+            providerRefundId = "re_historical_A",
             providerPaymentId = "pi_123",
-            amount = PaymentAmount(BigDecimal("25.00"), "USD"),
+            amount = PaymentAmount(BigDecimal("12.50"), "USD"),
             status = PaymentRefundStatus.SUCCEEDED,
+        )
+        val notice = PaymentRefundNotice(
+            orderId = 30,
+            refundAttemptKey = "attempt_A",
+            refund = refund,
+            requestedAt = LocalDateTime.parse("2026-08-24T10:20:00"),
+            confirmedAt = LocalDateTime.parse("2026-08-24T10:25:00"),
+            reason = "Changed & mind",
+            reasonDetail = "Please use <secure> handling",
         )
         val requestMessage = MimeMessage(Session.getInstance(Properties()))
         val confirmationMessage = MimeMessage(Session.getInstance(Properties()))
@@ -234,8 +243,8 @@ class OrderMailServiceImplTest {
         `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(30)).thenReturn(listOf(item))
         `when`(mailSender.createMimeMessage()).thenReturn(requestMessage, confirmationMessage)
 
-        service.sendRefundRequested(30, refund)
-        service.sendRefundConfirmation(30, refund)
+        service.sendRefundRequested(notice)
+        service.sendRefundConfirmation(notice)
         requestMessage.saveChanges()
         confirmationMessage.saveChanges()
 
@@ -244,7 +253,9 @@ class OrderMailServiceImplTest {
         val requestHtml = requestParts.first { it.contains("<html") }
         assertEquals("PELISSA | Refund request received · PS-20260824-030", requestMessage.subject)
         assertTrue(requestText.contains("Order total: USD 25.00"))
-        assertTrue(requestText.contains("Refund ID: re_123"))
+        assertTrue(requestText.contains("Refund ID: re_historical_A"))
+        assertTrue(requestText.contains("Requested at: 2026-08-24T10:20:00"))
+        assertTrue(requestText.contains("Refund amount: USD 12.50"))
         assertTrue(requestHtml.contains("Ava &amp; Refund"))
         assertTrue(requestHtml.contains("Changed &amp; mind"))
         assertTrue(requestHtml.contains("Please use &lt;secure&gt; handling"))
@@ -254,11 +265,17 @@ class OrderMailServiceImplTest {
         val confirmationText = confirmationParts.first { it.startsWith("PELISSA refund confirmed") }
         assertEquals("PELISSA | Refund confirmed · PS-20260824-030", confirmationMessage.subject)
         assertTrue(confirmationText.contains("Refund status: Succeeded"))
-        assertTrue(confirmationText.contains("Refund amount: USD 25.00"))
+        assertTrue(confirmationText.contains("Refund amount: USD 12.50"))
         assertTrue(confirmationText.contains("Confirmed at: 2026-08-24T10:25:00"))
         val confirmationHtml = confirmationParts.first { it.contains("<html") }
         assertTrue(confirmationHtml.contains("Confirmed at"))
         assertTrue(confirmationHtml.contains("2026-08-24T10:25:00"))
+        (requestParts + confirmationParts).forEach { content ->
+            assertFalse(content.contains("re_current_B"))
+            assertFalse(content.contains("2026-09-01"))
+            assertFalse(content.contains("Reason for current B"))
+            assertFalse(content.contains("Details for current B"))
+        }
         verify(mailSender, org.mockito.Mockito.times(2)).send(org.mockito.ArgumentMatchers.any(MimeMessage::class.java))
     }
 
@@ -283,9 +300,71 @@ class OrderMailServiceImplTest {
         `when`(orderRepository.findById(32)).thenReturn(Optional.of(order))
         `when`(userRepository.findById(33)).thenReturn(Optional.of(customer))
 
-        assertFailsWith<IllegalArgumentException> { service.sendRefundConfirmation(32, refund) }
+        val notice = PaymentRefundNotice(32, null, refund, null, null, null, null)
+        assertFailsWith<IllegalArgumentException> { service.sendRefundConfirmation(notice) }
+        assertFailsWith<IllegalArgumentException> { service.sendRefundRequested(notice) }
         org.mockito.Mockito.verifyNoInteractions(mailSender)
     }
+
+    @Test
+    fun `refund confirmation rejects every status except succeeded before loading the order`() {
+        PaymentRefundStatus.entries.filter { it != PaymentRefundStatus.SUCCEEDED }.forEach { status ->
+            val notice = PaymentRefundNotice(
+                orderId = 32,
+                refundAttemptKey = null,
+                refund = PaymentRefund("re_pending", "pi_expected", PaymentAmount(BigDecimal("10.00"), "USD"), status),
+                requestedAt = null,
+                confirmedAt = null,
+                reason = null,
+                reasonDetail = null,
+            )
+
+            assertFailsWith<IllegalArgumentException> { service.sendRefundConfirmation(notice) }
+        }
+
+        org.mockito.Mockito.verifyNoInteractions(orderRepository, mailSender)
+    }
+
+    @Test
+    fun `refund snapshot with unknown timestamps and reasons does not borrow current order values`() {
+        val order = OrderEntity(
+            id = 34,
+            orderNo = "REFUND-34",
+            customerId = 35,
+            paymentIntentId = null,
+            stripeRefundId = "re_new",
+            totalAmount = BigDecimal("20.00"),
+            refundRequestedAt = LocalDateTime.parse("2026-09-02T11:30:00"),
+            refundedAt = LocalDateTime.parse("2026-09-02T11:35:00"),
+            refundReason = "Current reason",
+            refundReasonDetail = "Current detail",
+        )
+        val customer = User(id = 35, email = "refund@example.com", username = "refund-user", password = "password")
+        val notice = PaymentRefundNotice(
+            34, null,
+            PaymentRefund("re_old", "pi_old", PaymentAmount(BigDecimal("3.00"), "USD"), PaymentRefundStatus.PENDING),
+            null, null, null, null,
+        )
+        val message = MimeMessage(Session.getInstance(Properties()))
+        `when`(orderRepository.findById(34)).thenReturn(Optional.of(order))
+        `when`(userRepository.findById(35)).thenReturn(Optional.of(customer))
+        `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(34)).thenReturn(emptyList())
+        `when`(mailSender.createMimeMessage()).thenReturn(message)
+
+        service.sendRefundRequested(notice)
+        message.saveChanges()
+
+        val plaintext = textParts(message.content).first { it.startsWith("PELISSA refund request received") }
+        assertTrue(plaintext.contains("Refund ID: re_old"))
+        assertTrue(plaintext.contains("Refund amount: USD 3.00"))
+        assertTrue(plaintext.contains("Requested at: Not available"))
+        assertTrue(plaintext.contains("Reason: Not provided"))
+        assertFalse(plaintext.contains("2026-09-02"))
+        assertFalse(plaintext.contains("Current reason"))
+        assertFalse(plaintext.contains("Current detail"))
+        verify(mailSender).send(message)
+    }
+
     private fun textParts(content: Any?): List<String> = when (content) {
         is String -> listOf(content)
         is Multipart -> (0 until content.count).flatMap { index -> textParts(content.getBodyPart(index).content) }

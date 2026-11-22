@@ -1,0 +1,172 @@
+package top.foxball.shopmall.service.impl
+
+import org.springframework.data.redis.core.StringRedisTemplate
+import org.springframework.http.HttpStatus
+import org.springframework.stereotype.Service
+import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
+import top.foxball.shopmall.handler.BusinessException
+import top.foxball.shopmall.service.CheckoutAmounts
+import top.foxball.shopmall.service.CheckoutCurrency
+import top.foxball.shopmall.service.CheckoutQuote
+import top.foxball.shopmall.service.CheckoutQuoteItem
+import top.foxball.shopmall.service.OrderLineCommand
+import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
+import tools.jackson.databind.ObjectMapper
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.security.MessageDigest
+import java.time.Clock
+import java.time.Duration
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.util.HexFormat
+import java.util.UUID
+
+internal class CheckoutQuoteConflictException :
+    BusinessException(HttpStatus.CONFLICT, "结账报价已失效或不再适用，请刷新报价并重新确认")
+
+internal class CheckoutAmountOutOfRangeException(currency: CheckoutCurrency) :
+    BusinessException(HttpStatus.CONFLICT, "${currency.name} 结账金额超出允许范围")
+
+internal data class CheckoutPricedLine(
+    val variantId: Long,
+    val quantity: Int,
+    val sourceUsdPrice: BigDecimal,
+    val unitPrice: BigDecimal,
+    val lineTotal: BigDecimal,
+)
+
+internal data class CheckoutPricing(
+    val currency: CheckoutCurrency,
+    val fxRate: BigDecimal?,
+    val lines: List<CheckoutPricedLine>,
+    val amounts: CheckoutAmounts,
+) {
+    companion object {
+        private val zeroMoney = BigDecimal("0.00")
+        private val minAlipayTotal = BigDecimal("0.01")
+        private val maxAlipayTotal = BigDecimal("100000000.00")
+        private val maxStoredAmount = BigDecimal("9999999999.99")
+
+        fun calculate(
+            currency: CheckoutCurrency,
+            fxRate: BigDecimal?,
+            lines: List<OrderLineCommand>,
+            sourcePrices: Map<Long, BigDecimal>,
+        ): CheckoutPricing {
+            val amountRange = when (currency) {
+                CheckoutCurrency.USD -> zeroMoney..maxStoredAmount
+                CheckoutCurrency.CNY -> minAlipayTotal..maxAlipayTotal
+            }
+            val pricedLines = lines.map { line ->
+                val sourcePrice = try {
+                    sourcePrices.getValue(line.variantId).setScale(2, RoundingMode.UNNECESSARY)
+                } catch (_: ArithmeticException) {
+                    throw CheckoutAmountOutOfRangeException(currency)
+                }
+                if (sourcePrice.signum() < 0) throw CheckoutAmountOutOfRangeException(currency)
+                val unitPrice = if (currency == CheckoutCurrency.CNY) {
+                    sourcePrice.multiply(requireNotNull(fxRate)).setScale(2, RoundingMode.HALF_UP)
+                } else {
+                    sourcePrice
+                }
+                val lineTotal = unitPrice.multiply(BigDecimal.valueOf(line.quantity.toLong()))
+                if (unitPrice !in amountRange || lineTotal !in amountRange) {
+                    throw CheckoutAmountOutOfRangeException(currency)
+                }
+                CheckoutPricedLine(line.variantId, line.quantity, sourcePrice, unitPrice, lineTotal)
+            }
+            val subtotal = pricedLines.fold(zeroMoney) { total, line -> total + line.lineTotal }
+            val amounts = CheckoutAmounts(subtotal, zeroMoney, zeroMoney, zeroMoney, subtotal)
+            if (amounts.totalAmount !in amountRange) {
+                throw CheckoutAmountOutOfRangeException(currency)
+            }
+            return CheckoutPricing(currency, fxRate, pricedLines, amounts)
+        }
+    }
+}
+
+@Service
+class CheckoutQuoteService(
+    private val redis: StringRedisTemplate,
+    private val clock: Clock,
+    private val objectMapper: ObjectMapper,
+    private val alipayProperties: AlipayProperties,
+) {
+    internal fun alipayRate(mobile: Boolean): BigDecimal? =
+        alipayProperties.usdToCnyRate?.stripTrailingZeros()?.takeIf {
+            alipayProperties.enabled && alipayProperties.checkoutEnabled &&
+                (!mobile || alipayProperties.wapEnabled) && it.signum() > 0 &&
+                it.scale() <= FX_SCALE && it < MAX_FX_RATE_EXCLUSIVE
+        }
+
+    internal fun issue(
+        customerId: Long,
+        addressId: UUID,
+        address: OrderShippingAddress,
+        mobile: Boolean,
+        pricing: CheckoutPricing,
+        availableOptions: List<CheckoutCurrency>,
+    ): CheckoutQuote {
+        val quoteId = UUID.randomUUID()
+        val expiresAt = LocalDateTime.ofInstant(clock.instant().plus(QUOTE_TTL), ZoneOffset.UTC)
+        val expiry = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(expiresAt)
+        val stored = "$expiry|$mobile|${fingerprint(addressId, address, pricing)}"
+        redis.opsForValue().set(redisKey(customerId, quoteId), stored, QUOTE_TTL)
+        return CheckoutQuote(
+            quoteId, pricing.currency, pricing.amounts, expiresAt, availableOptions,
+            pricing.lines.map { CheckoutQuoteItem(it.variantId, it.quantity, it.unitPrice, it.lineTotal) },
+        )
+    }
+
+    internal fun validate(
+        customerId: Long,
+        quoteId: UUID,
+        addressId: UUID,
+        address: OrderShippingAddress,
+        currency: CheckoutCurrency,
+        lines: List<OrderLineCommand>,
+        sourcePrices: Map<Long, BigDecimal>,
+    ): CheckoutPricing {
+        val serialized = redis.opsForValue().get(redisKey(customerId, quoteId)) ?: throw CheckoutQuoteConflictException()
+        val fields = serialized.split('|', limit = 3)
+        if (fields.size != 3) throw CheckoutQuoteConflictException()
+        val (expiry, mobile, storedFingerprint) = fields
+        val expiresAt = try {
+            LocalDateTime.parse(expiry, DateTimeFormatter.ISO_LOCAL_DATE_TIME).toInstant(ZoneOffset.UTC)
+        } catch (_: DateTimeParseException) {
+            throw CheckoutQuoteConflictException()
+        }
+        if (!clock.instant().isBefore(expiresAt)) throw CheckoutQuoteConflictException()
+        val isMobile = mobile.toBooleanStrictOrNull() ?: throw CheckoutQuoteConflictException()
+        val fxRate = if (currency == CheckoutCurrency.CNY) {
+            alipayRate(isMobile) ?: throw CheckoutQuoteConflictException()
+        } else {
+            null
+        }
+        val pricing = try {
+            CheckoutPricing.calculate(currency, fxRate, lines, sourcePrices)
+        } catch (_: CheckoutAmountOutOfRangeException) {
+            throw CheckoutQuoteConflictException()
+        }
+        if (storedFingerprint != fingerprint(addressId, address, pricing)) throw CheckoutQuoteConflictException()
+        return pricing
+    }
+
+    private fun fingerprint(addressId: UUID, address: OrderShippingAddress, pricing: CheckoutPricing): String =
+        HexFormat.of().formatHex(
+            MessageDigest.getInstance("SHA-256").digest(
+                objectMapper.writeValueAsBytes(listOf(addressId, address, pricing.currency.paymentProvider, pricing)),
+            ),
+        )
+
+    private fun redisKey(customerId: Long, quoteId: UUID): String = "order:quote:$customerId:$quoteId"
+
+    private companion object {
+        const val FX_SCALE = 8
+        val MAX_FX_RATE_EXCLUSIVE = BigDecimal("1000000000000")
+        val QUOTE_TTL: Duration = Duration.ofMinutes(5)
+    }
+}

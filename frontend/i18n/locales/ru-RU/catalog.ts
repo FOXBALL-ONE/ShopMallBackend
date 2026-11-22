@@ -1,5 +1,14 @@
+import { catalogDetailMessages } from '../../../app/i18n/catalog-detail'
+
 export default defineI18nLocale(() => ({
+  ...catalogDetailMessages['ru-RU'],
   catalogPage: {
+    pagination: {
+      label: 'Страницы каталога',
+      previous: 'Назад',
+      next: 'Далее',
+      page: 'Страница {current} из {total}',
+    },
     sort: {
       label: 'Сортировка',
       sortBy: 'Сортировать по',
@@ -18,12 +27,15 @@ export default defineI18nLocale(() => ({
       COVER_UP: 'Накидка',
     },
     search: {
+      categoriesFailed: 'Не удалось загрузить категории.',
+      loadFailed: 'Не удалось загрузить товары. Повторите попытку.',
+      loading: 'Загрузка товаров',
       seoTitle: 'Поиск | Pelissa',
       seoQueryTitle: 'Поиск: {query} | Pelissa',
       seoDescription: 'Поиск по коллекции белья, домашней одежды и купальников Pelissa.',
       eyebrow: 'НАЙДИТЕ СВОЮ PELISSA',
       title: 'Поиск по коллекции.',
-      intro: 'Введите настроение, материал, цвет или силуэт: кружево, сатин, купальники, домашняя одежда, чёрный...',
+      intro: 'Введите название товара, затем уточните категорию или цену.',
       label: 'Поиск по каталогу Pelissa',
       placeholder: 'Что вы ищете?',
       submit: 'Найти',
@@ -32,15 +44,15 @@ export default defineI18nLocale(() => ({
       resultsFor: 'Результаты для «{query}»',
       allPieces: 'Все изделия Pelissa',
       matches: '{count} совпадение | {count} совпадения | {count} совпадений',
-      coverage: 'Поиск охватывает название товара, цвет, описание, теги, заметки о посадке, ключевые особенности и детали дизайна.',
-      filterLabel: 'Фильтровать поиск по коллекции',
+      coverage: 'Поиск по названиям товаров. Категории включают подкатегории.',
+      filterLabel: 'Фильтр по категории',
       all: 'Все',
       emptyEyebrow: 'НИЧЕГО НЕ НАЙДЕНО',
       noMatch: 'Нет результатов для «{query}»',
       emptyCopy: 'Проверьте написание, попробуйте «кружево» или «купальник» либо выберите одну из подборок ниже.',
       clear: 'Очистить поиск',
       discoverEyebrow: 'НЕ ЗНАЕТЕ, С ЧЕГО НАЧАТЬ?',
-      discoverTitle: 'Покупайте по настроению.',
+      discoverTitle: 'Просмотрите категории.',
     },
     collection: {
       seoShopDescription: 'Откройте все доступные изделия из коллекции Pelissa.',
@@ -67,7 +79,7 @@ export default defineI18nLocale(() => ({
       loadingProducts: 'Загружаем товары',
       loadFailedTitle: 'Не удалось загрузить эту подборку.',
       loadFailedCopy: 'Сервис каталога сейчас недоступен. Повторите попытку позже.',
-      emptyTitle: 'В этой подборке пока нет изделий.',
+      emptyTitle: 'Товары не найдены.',
       emptyCopy: 'Попробуйте другой тип товара или откройте всю коллекцию Pelissa.',
       clearFilter: 'Сбросить фильтр',
       detailImageAlt: 'Детали кружева и ткани Pelissa',

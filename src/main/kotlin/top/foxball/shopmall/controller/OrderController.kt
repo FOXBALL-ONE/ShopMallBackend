@@ -16,17 +16,20 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.OrderPageQuery
 import top.foxball.shopmall.service.OrderService
 import top.foxball.shopmall.service.PlaceOrderCommand
+import top.foxball.shopmall.service.QuoteOrderCommand
 import top.foxball.shopmall.shared.OrderIdempotencyKeyService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 /**
@@ -61,6 +64,87 @@ class OrderController(
             .build()
     }
 
+    @PostMapping("/api/orders/quote")
+    fun quoteOrder(
+        @AuthenticationPrincipal userId: Long,
+        @RequestParam("variant_ids") @Size(min = 1, max = 10) variantIds: List<Long>,
+        @RequestParam("quantities") @Size(min = 1, max = 10) quantities: List<Int>,
+        @RequestParam("address_id") addressId: UUID,
+        @RequestParam("currency") currency: String,
+        @RequestParam("mobile", required = false, defaultValue = "false") mobile: Boolean,
+    ): ResponseEntity<Response> {
+        if (variantIds.size != quantities.size) {
+            return builder.badRequest()
+                .message("商品列表与数量列表必须一一对应")
+                .build()
+        }
+
+        data class OptionData(
+            val currency: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+        )
+
+        data class ItemData(
+            @param:JsonProperty("variant_id")
+            val variantId: Long,
+            val quantity: Int,
+            @param:JsonProperty("unit_price")
+            val unitPrice: BigDecimal,
+            @param:JsonProperty("line_total")
+            val lineTotal: BigDecimal,
+        )
+
+        data class Response(
+            @param:JsonProperty("quote_id")
+            val quoteId: UUID,
+            val currency: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            @param:JsonProperty("items_subtotal")
+            val itemsSubtotal: BigDecimal,
+            @param:JsonProperty("shipping_fee")
+            val shippingFee: BigDecimal,
+            @param:JsonProperty("tax_amount")
+            val taxAmount: BigDecimal,
+            @param:JsonProperty("discount_amount")
+            val discountAmount: BigDecimal,
+            @param:JsonProperty("total_amount")
+            val totalAmount: BigDecimal,
+            @param:JsonProperty("expires_at")
+            val expiresAt: String,
+            @param:JsonProperty("available_options")
+            val availableOptions: List<OptionData>,
+            val items: List<ItemData>,
+        )
+
+        val quote = orderService.quoteOrder(
+            customerId = userId,
+            command = QuoteOrderCommand(
+                items = variantIds.zip(quantities).map { (variantId, quantity) ->
+                    OrderLineCommand(variantId, quantity)
+                },
+                addressId = addressId,
+                currency = currency,
+                mobile = mobile,
+            ),
+        )
+        val rs = Response(
+            quoteId = quote.quoteId,
+            currency = quote.currency.name,
+            paymentProvider = quote.currency.paymentProvider,
+            itemsSubtotal = quote.amounts.itemsSubtotal,
+            shippingFee = quote.amounts.shippingFee,
+            taxAmount = quote.amounts.taxAmount,
+            discountAmount = quote.amounts.discountAmount,
+            totalAmount = quote.amounts.totalAmount,
+            expiresAt = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(quote.expiresAt),
+            availableOptions = quote.availableOptions.map { OptionData(it.name, it.paymentProvider) },
+            items = quote.items.map { ItemData(it.variantId, it.quantity, it.unitPrice, it.lineTotal) },
+        )
+        return builder.ok().data(rs).build()
+    }
+
     /**
      * @api 创建订单
      * @param idempotencyKey 服务端签发的幂等键（必须先调用申请接口）
@@ -77,6 +161,8 @@ class OrderController(
         @RequestParam("quantities") @Size(min = 1, max = 10) quantities: List<Int>,
         @RequestParam("address_id") addressId: UUID,
         @RequestParam("client_message", required = false) @Size(max = 500) clientMessage: String?,
+        @RequestParam("currency", required = false) currency: String? = null,
+        @RequestParam("quote_id", required = false) quoteId: UUID? = null,
     ): ResponseEntity<Response> {
         if (variantIds.size != quantities.size) {
             return builder.badRequest()
@@ -144,6 +230,8 @@ class OrderController(
             @param:JsonProperty("total_amount")
             val totalAmount: BigDecimal,
             val currency: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
             @param:JsonProperty("payment_intent_id")
             val paymentIntentId: String?,
             @param:JsonProperty("shipping_address")
@@ -177,6 +265,8 @@ class OrderController(
                 },
                 addressId = addressId,
                 clientMessage = clientMessage,
+                currency = currency,
+                quoteId = quoteId,
             ),
             idempotencyKey = idempotencyKey,
         )
@@ -194,6 +284,7 @@ class OrderController(
             discountAmount = order.discountAmount,
             totalAmount = order.totalAmount,
             currency = order.currency,
+            paymentProvider = order.effectivePaymentProvider,
             paymentIntentId = order.paymentIntentId,
             shippingAddress = AddressData(
                 name = address.name,
@@ -304,6 +395,10 @@ class OrderController(
             val currency: String,
             @param:JsonProperty("payment_intent_id")
             val paymentIntentId: String?,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            @param:JsonProperty("payment_cancellation_pending")
+            val paymentCancellationPending: Boolean,
             @param:JsonProperty("shipping_address")
             val shippingAddress: AddressData,
             @param:JsonProperty("client_message")
@@ -355,6 +450,8 @@ class OrderController(
                 totalAmount = order.totalAmount,
                 currency = order.currency,
                 paymentIntentId = order.paymentIntentId,
+                paymentProvider = order.paymentProvider ?: "stripe",
+                paymentCancellationPending = order.paymentCancellationPending,
                 shippingAddress = AddressData(
                     name = address.name,
                     phone = address.phone,
@@ -466,6 +563,10 @@ class OrderController(
             val currency: String,
             @param:JsonProperty("payment_intent_id")
             val paymentIntentId: String?,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            @param:JsonProperty("payment_cancellation_pending")
+            val paymentCancellationPending: Boolean,
             @param:JsonProperty("shipping_address")
             val shippingAddress: AddressData,
             @param:JsonProperty("client_message")
@@ -509,6 +610,8 @@ class OrderController(
             totalAmount = order.totalAmount,
             currency = order.currency,
             paymentIntentId = order.paymentIntentId,
+            paymentProvider = order.paymentProvider ?: "stripe",
+            paymentCancellationPending = order.paymentCancellationPending,
             shippingAddress = AddressData(
                 name = address.name,
                 phone = address.phone,
@@ -610,6 +713,7 @@ class OrderController(
     fun openCheckout(
         @AuthenticationPrincipal userId: Long,
         @PathVariable("orderNo") orderNo: String,
+        @RequestParam("mobile", required = false) mobile: Boolean? = null,
     ): ResponseEntity<Response> {
         data class Response(
             @param:JsonProperty("order_no")
@@ -619,9 +723,13 @@ class OrderController(
             val checkoutUrl: String,
             @param:JsonProperty("expires_at")
             val expiresAt: Instant,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            val currency: String,
         )
 
-        val checkout = orderCheckoutService.openCheckout(userId, orderNo)
+        val checkout = if (mobile == true) orderCheckoutService.openCheckout(userId, orderNo, true)
+        else orderCheckoutService.openCheckout(userId, orderNo)
         return builder.ok()
             .data(
                 Response(
@@ -629,6 +737,8 @@ class OrderController(
                     status = checkout.status.name,
                     checkoutUrl = checkout.checkoutUrl,
                     expiresAt = checkout.expiresAt,
+                    paymentProvider = checkout.paymentProvider,
+                    currency = checkout.currency,
                 ),
             )
             .build()
@@ -653,6 +763,13 @@ class OrderController(
             val checkoutSessionId: String?,
             @param:JsonProperty("expires_at")
             val expiresAt: Instant?,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            val currency: String,
+            @param:JsonProperty("provider_trade_no")
+            val providerTradeNo: String?,
+            @param:JsonProperty("payment_cancellation_pending")
+            val cancellationPending: Boolean,
         )
 
         val payment = orderService.getPayment(userId, orderNo)
@@ -662,6 +779,10 @@ class OrderController(
             paymentStatus = payment.paymentStatus.name,
             checkoutSessionId = payment.checkoutSessionId,
             expiresAt = payment.expiresAt,
+            paymentProvider = payment.paymentProvider,
+            currency = payment.currency,
+            providerTradeNo = payment.providerTradeNo,
+            cancellationPending = payment.cancellationPending,
         )
         return builder.ok()
             .data(rs)
@@ -807,6 +928,18 @@ class OrderController(
         @AuthenticationPrincipal userId: Long,
         @PathVariable("order_no") orderNo: String,
     ): ResponseEntity<Response> {
+        data class RefundData(
+            @param:JsonProperty("stripe_refund_id")
+            val stripeRefundId: String?,
+            @param:JsonProperty("provider_refund_id")
+            val providerRefundId: String?,
+            @param:JsonProperty("provider_refund_status")
+            val providerRefundStatus: String,
+            @param:JsonProperty("refund_amount")
+            val refundAmount: BigDecimal,
+            val currency: String,
+        )
+
         data class Response(
             @param:JsonProperty("order_no")
             val orderNo: String,
@@ -816,6 +949,10 @@ class OrderController(
             val paymentStatus: String,
             @param:JsonProperty("stripe_refund_id")
             val stripeRefundId: String?,
+            @param:JsonProperty("provider_refund_id")
+            val providerRefundId: String?,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String?,
             @param:JsonProperty("provider_refund_status")
             val providerRefundStatus: String?,
             @param:JsonProperty("refund_amount")
@@ -823,6 +960,11 @@ class OrderController(
             val currency: String?,
             @param:JsonProperty("amount_matches_order")
             val amountMatchesOrder: Boolean?,
+            @param:JsonProperty("refunded_amount")
+            val refundedAmount: BigDecimal,
+            @param:JsonProperty("remaining_refundable_amount")
+            val remainingRefundableAmount: BigDecimal,
+            val refunds: List<RefundData>,
         )
 
         val refund = orderService.queryCustomerRefund(userId, orderNo)
@@ -831,10 +973,23 @@ class OrderController(
             orderStatus = refund.orderStatus.name,
             paymentStatus = refund.paymentStatus.name,
             stripeRefundId = refund.stripeRefundId,
+            providerRefundId = refund.providerRefundId,
+            paymentProvider = refund.paymentProvider,
             providerRefundStatus = refund.providerRefundStatus,
             refundAmount = refund.refundAmount,
             currency = refund.currency,
             amountMatchesOrder = refund.amountMatchesOrder,
+            refundedAmount = refund.refundedAmount,
+            remainingRefundableAmount = refund.remainingRefundableAmount,
+            refunds = refund.refunds.map {
+                RefundData(
+                    stripeRefundId = it.stripeRefundId,
+                    providerRefundId = it.providerRefundId,
+                    providerRefundStatus = it.providerRefundStatus,
+                    refundAmount = it.refundAmount.value,
+                    currency = it.refundAmount.currency,
+                )
+            },
         )
         return builder.ok().data(rs).build()
     }

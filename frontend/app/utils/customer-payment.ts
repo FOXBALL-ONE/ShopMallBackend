@@ -1,0 +1,57 @@
+import type { CustomerOrder, CustomerOrderCheckout, CustomerOrderQuote, CustomerPaymentProvider, CustomerQuoteInput } from '~/types/customer-account'
+
+const alipayGatewayHosts = new Set(['openapi.alipay.com', 'openapi-sandbox.dl.alipaydev.com', 'openapi.alipaydev.com'])
+
+export function customerOrderPaymentProvider(order: Pick<CustomerOrder, 'payment_provider'>): CustomerPaymentProvider {
+  return order.payment_provider ?? 'stripe'
+}
+
+export function isMobilePaymentDevice() {
+  return import.meta.client && (
+    /Android|iPhone|iPod|iPad|Mobile/i.test(navigator.userAgent)
+    || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+  )
+}
+
+export function customerPaymentDeadline(value: string | null | undefined) {
+  if (!value) return Number.NaN
+  return Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`)
+}
+
+export function customerQuoteMatches(quote: CustomerOrderQuote, input: CustomerQuoteInput, now = Date.now()) {
+  const provider = input.currency === 'CNY' ? 'alipay' : 'stripe'
+  return Boolean(quote.quote_id)
+    && quote.currency === input.currency
+    && quote.payment_provider === provider
+    && customerPaymentDeadline(quote.expires_at) > now
+    && quote.available_options?.some(option => option.currency === input.currency && option.payment_provider === provider)
+    && quote.total_amount != null && Number.isFinite(Number(quote.total_amount))
+    && quote.items?.length === input.variant_ids.length
+    && input.variant_ids.every((variantId, index) => quote.items.some(item => item.variant_id === variantId
+      && item.quantity === input.quantities[index] && item.unit_price != null && item.line_total != null))
+}
+
+export function shouldRequoteOrder(status: number, message: string) {
+  return status === 409 && message === '结账报价已失效或不再适用，请刷新报价并重新确认'
+}
+
+export function customerCheckoutTarget(checkout: CustomerOrderCheckout, order: CustomerOrder, now = Date.now()) {
+  if (
+    checkout.order_no !== order.order_no
+    || checkout.status !== 'PENDING_PAYMENT'
+    || checkout.currency !== order.currency
+    || checkout.payment_provider !== customerOrderPaymentProvider(order)
+    || !(customerPaymentDeadline(checkout.expires_at) > now)
+  ) return null
+
+  try {
+    const target = new URL(checkout.checkout_url)
+    if (target.protocol !== 'https:' || target.username || target.password) return null
+    if (checkout.payment_provider === 'alipay' && (
+      !alipayGatewayHosts.has(target.hostname) || target.port || target.pathname !== '/gateway.do' || target.hash
+    )) return null
+    return target.href
+  } catch {
+    return null
+  }
+}

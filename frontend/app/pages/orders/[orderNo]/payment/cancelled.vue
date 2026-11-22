@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { CustomerOrderPayment, CustomerOrderStatus } from '~/types/customer-account'
+import type { CustomerOrderPayment } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
+import { customerCanPayOrder, customerPaymentResultState } from '~/utils/customer-display'
+import { customerPaymentDeadline } from '~/utils/customer-payment'
 
-definePageMeta({ middleware: ['customer-auth'] })
+definePageMeta({ middleware: ['customer-auth'], key: route => String(route.params.orderNo) })
 
 const route = useRoute()
 const api = useCustomerAccountApi()
@@ -16,7 +18,6 @@ useHead(() => ({
   meta: [{ name: 'robots', content: 'noindex' }]
 }))
 
-const SUCCESS_STATUSES = new Set<CustomerOrderStatus>(['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'])
 const orderNo = computed(() => String(route.params.orderNo || '').trim())
 const payment = ref<CustomerOrderPayment | null>(null)
 const state = ref<'loading' | 'pending' | 'closed' | 'error'>('loading')
@@ -28,7 +29,7 @@ let clockTimer: ReturnType<typeof setInterval> | null = null
 
 const remainingSeconds = computed(() => {
   if (!payment.value?.expires_at) return 0
-  return Math.max(0, Math.floor((new Date(payment.value.expires_at).getTime() - now.value) / 1000))
+  return Math.max(0, Math.ceil((customerPaymentDeadline(payment.value.expires_at) - now.value) / 1000))
 })
 
 const remainingLabel = computed(() => {
@@ -65,15 +66,14 @@ async function loadPayment() {
     const result = await api.getOrderPayment(orderNo.value)
     payment.value = result
 
-    if (SUCCESS_STATUSES.has(result.status)) {
-      checkoutSession.clear(orderNo.value)
-      await navigateTo(`/orders/${encodeURIComponent(orderNo.value)}/payment/result`)
+    if (result.payment_cancellation_pending || customerPaymentResultState(result) !== 'pending') {
+      await navigateTo(`/orders/${encodeURIComponent(orderNo.value)}/payment/result`, { replace: true })
       return
     }
 
-    const expiresAt = result.expires_at ? new Date(result.expires_at).getTime() : Number.NaN
-    if (result.status !== 'PENDING_PAYMENT' || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-      checkoutSession.clear(orderNo.value)
+    const expiresAt = customerPaymentDeadline(result.expires_at)
+    if (!customerCanPayOrder(result) || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      if (result.status !== 'PENDING_PAYMENT') checkoutSession.clear(orderNo.value)
       state.value = 'closed'
       messageKey.value = 'noPayment'
       return

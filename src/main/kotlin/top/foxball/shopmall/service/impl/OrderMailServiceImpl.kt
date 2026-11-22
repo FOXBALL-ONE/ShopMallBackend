@@ -12,7 +12,8 @@ import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.OrderMailService
-import top.foxball.shopmall.service.payMent.PaymentRefund
+import top.foxball.shopmall.service.PaymentRefundNotice
+import top.foxball.shopmall.service.payMent.PaymentRefundStatus
 import java.math.RoundingMode
 import java.net.URI
 import java.nio.charset.StandardCharsets
@@ -227,36 +228,35 @@ class OrderMailServiceImpl(
         }
     }
 
-    override fun sendRefundRequested(orderId: Long, refund: PaymentRefund) {
-        sendRefundMail(orderId, refund, refundRequestedTemplate, confirmation = false)
+    override fun sendRefundRequested(notice: PaymentRefundNotice) {
+        sendRefundMail(notice, refundRequestedTemplate, confirmation = false)
     }
 
-    override fun sendRefundConfirmation(orderId: Long, refund: PaymentRefund) {
-        sendRefundMail(orderId, refund, refundConfirmationTemplate, confirmation = true)
+    override fun sendRefundConfirmation(notice: PaymentRefundNotice) {
+        require(notice.refund.status == PaymentRefundStatus.SUCCEEDED) {
+            "Refund confirmation requires a succeeded refund"
+        }
+        sendRefundMail(notice, refundConfirmationTemplate, confirmation = true)
     }
 
     private fun sendRefundMail(
-        orderId: Long,
-        refund: PaymentRefund,
+        notice: PaymentRefundNotice,
         template: String,
         confirmation: Boolean,
     ) {
+        val orderId = notice.orderId
+        val refund = notice.refund
         val order = orderRepository.findById(orderId).orElseThrow {
             IllegalStateException("Cannot send refund email for missing order $orderId")
         }
-        val customer = userRepository.findById(order.customerId).orElseThrow {
-            IllegalStateException("Cannot send refund email for missing customer ${order.customerId}")
-        }
-        order.paymentIntentId?.let { expectedPaymentIntentId ->
+        order.paymentIntentId?.takeIf(String::isNotBlank)?.let { expectedPaymentIntentId ->
             require(refund.providerPaymentId == expectedPaymentIntentId) {
                 "Refund ${refund.providerRefundId} belongs to PaymentIntent ${refund.providerPaymentId}, " +
                     "expected $expectedPaymentIntentId"
             }
         }
-        order.stripeRefundId?.let { expectedRefundId ->
-            require(refund.providerRefundId == expectedRefundId) {
-                "Refund ${refund.providerRefundId} does not match order ${order.orderNo} refund $expectedRefundId"
-            }
+        val customer = userRepository.findById(order.customerId).orElseThrow {
+            IllegalStateException("Cannot send refund email for missing customer ${order.customerId}")
         }
         val customerName = listOf(customer.firstName, customer.lastName)
             .map(String::trim)
@@ -272,17 +272,17 @@ class OrderMailServiceImpl(
             .replace('_', ' ')
             .lowercase()
             .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
-        val requestedAt = order.refundRequestedAt
+        val requestedAt = notice.requestedAt
             ?.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
             ?.takeIf(String::isNotBlank)
             ?: "Not available"
-        val refundedAt = order.refundedAt
+        val refundedAt = notice.confirmedAt
             ?.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
             ?.takeIf(String::isNotBlank)
             ?: "Not available"
         val reason = listOfNotNull(
-            order.refundReason?.trim()?.takeIf { it.isNotBlank() },
-            order.refundReasonDetail?.trim()?.takeIf { it.isNotBlank() },
+            notice.reason?.trim()?.takeIf { it.isNotBlank() },
+            notice.reasonDetail?.trim()?.takeIf { it.isNotBlank() },
         ).joinToString(" - ").ifBlank { "Not provided" }
         val itemSummary = if (confirmation) "" else {
             orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).joinToString("<br>") { item ->

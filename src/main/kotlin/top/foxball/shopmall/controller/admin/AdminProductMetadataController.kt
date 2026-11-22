@@ -45,13 +45,14 @@ class AdminProductMetadataController(
             val description: String?,
             val active: Boolean,
             @param:JsonProperty("display_order") val displayOrder: Int,
+            val version: Long,
         )
         data class Response(val list: List<TypeData>)
 
         adminAccessService.requireAdmin(adminId)
         val rs = Response(
             productTypeService.listAll().map {
-                TypeData(requireNotNull(it.id), it.code, it.name, it.description, it.active, it.displayOrder)
+                TypeData(requireNotNull(it.id), it.code, it.name, it.description, it.active, it.displayOrder, it.version)
             },
         )
         return builder.ok().data(rs).build()
@@ -70,13 +71,15 @@ class AdminProductMetadataController(
 
         adminAccessService.requireAdmin(adminId)
         val type = productTypeService.create(ProductTypeMutation(code, name, description, active, displayOrder))
-        return builder.created().data(Response(requireNotNull(type.id), type.code)).build()
+        val rs = Response(requireNotNull(type.id), type.code)
+        return builder.created().data(rs).build()
     }
 
     @PutMapping("/product-types/{id}")
     fun updateType(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("id") @Min(1) id: Long,
+        @RequestParam("version") @Min(0) version: Long,
         @RequestParam("code") @Pattern(regexp = "^[A-Z][A-Z0-9_]*$") @Size(max = 64) code: String,
         @RequestParam("name") @Size(min = 1, max = 100) name: String,
         @RequestParam("description", required = false) @Size(max = 1_000) description: String?,
@@ -86,9 +89,10 @@ class AdminProductMetadataController(
         data class Response(val id: Long, val active: Boolean)
 
         adminAccessService.requireAdmin(adminId)
-        val type = productTypeService.update(id, ProductTypeMutation(code, name, description, active, displayOrder))
+        val type = productTypeService.update(id, ProductTypeMutation(code, name, description, active, displayOrder, version))
             ?: return builder.notFound().build()
-        return builder.ok().data(Response(requireNotNull(type.id), type.active)).build()
+        val rs = Response(requireNotNull(type.id), type.active)
+        return builder.ok().data(rs).build()
     }
 
     @DeleteMapping("/product-types/{id}")
@@ -100,7 +104,8 @@ class AdminProductMetadataController(
 
         adminAccessService.requireAdmin(adminId)
         if (!productTypeService.delete(id)) return builder.notFound().build()
-        return builder.ok().data(Response(id, true)).build()
+        val rs = Response(id, true)
+        return builder.ok().data(rs).build()
     }
 
     @GetMapping("/product-types/{type_id}/attributes")
@@ -121,6 +126,7 @@ class AdminProductMetadataController(
             @param:JsonProperty("display_order") val displayOrder: Int,
             val active: Boolean,
             val used: Boolean,
+            val version: Long,
         )
         data class Response(val list: List<AttributeData>)
 
@@ -141,6 +147,7 @@ class AdminProductMetadataController(
                     it.displayOrder,
                     it.active,
                     productTypeService.isDefinitionUsed(requireNotNull(it.id)),
+                    it.version,
                 )
             },
         )
@@ -169,13 +176,15 @@ class AdminProductMetadataController(
             typeId,
             AttributeDefinitionMutation(code, name, scope, valueType, required, filterable, allowedValues.orEmpty(), maxLength, displayOrder, active),
         ) ?: return builder.notFound().build()
-        return builder.created().data(Response(requireNotNull(definition.id), definition.code)).build()
+        val rs = Response(requireNotNull(definition.id), definition.code)
+        return builder.created().data(rs).build()
     }
 
     @PutMapping("/attribute-definitions/{id}")
     fun updateDefinition(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("id") @Min(1) id: Long,
+        @RequestParam("version") @Min(0) version: Long,
         @RequestParam("code") @Pattern(regexp = "^[a-z][a-z0-9_]*$") @Size(max = 64) code: String,
         @RequestParam("name") @Size(min = 1, max = 100) name: String,
         @RequestParam("scope") scope: AttributeScope,
@@ -192,9 +201,10 @@ class AdminProductMetadataController(
         adminAccessService.requireAdmin(adminId)
         val definition = productTypeService.updateDefinition(
             id,
-            AttributeDefinitionMutation(code, name, scope, valueType, required, filterable, allowedValues.orEmpty(), maxLength, displayOrder, active),
+            AttributeDefinitionMutation(code, name, scope, valueType, required, filterable, allowedValues.orEmpty(), maxLength, displayOrder, active, version),
         ) ?: return builder.notFound().build()
-        return builder.ok().data(Response(requireNotNull(definition.id), definition.active)).build()
+        val rs = Response(requireNotNull(definition.id), definition.active)
+        return builder.ok().data(rs).build()
     }
 
     @DeleteMapping("/attribute-definitions/{id}")
@@ -206,7 +216,8 @@ class AdminProductMetadataController(
 
         adminAccessService.requireAdmin(adminId)
         if (!productTypeService.deleteDefinition(id)) return builder.notFound().build()
-        return builder.ok().data(Response(id, true)).build()
+        val rs = Response(id, true)
+        return builder.ok().data(rs).build()
     }
 
     @GetMapping("/product-categories")
@@ -219,13 +230,14 @@ class AdminProductMetadataController(
             @param:JsonProperty("parent_id") val parentId: Long?,
             @param:JsonProperty("display_order") val displayOrder: Int,
             val status: String,
+            val version: Long,
         )
         data class Response(val list: List<CategoryData>)
 
         adminAccessService.requireAdmin(adminId)
         val rs = Response(
             productCategoryService.listAll().map {
-                CategoryData(requireNotNull(it.id), it.code, it.name, it.description, it.parent?.id, it.displayOrder, it.status.name)
+                CategoryData(requireNotNull(it.id), it.code, it.name, it.description, it.parent?.id, it.displayOrder, it.status.name, it.version)
             },
         )
         return builder.ok().data(rs).build()
@@ -245,13 +257,15 @@ class AdminProductMetadataController(
 
         adminAccessService.requireAdmin(adminId)
         val category = productCategoryService.create(code, name, description, parentId, displayOrder, status)
-        return builder.created().data(Response(requireNotNull(category.id), category.code)).build()
+        val rs = Response(requireNotNull(category.id), category.code)
+        return builder.created().data(rs).build()
     }
 
     @PutMapping("/product-categories/{id}")
     fun updateCategory(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("id") @Min(1) id: Long,
+        @RequestParam("version") @Min(0) version: Long,
         @RequestParam("code") @Pattern(regexp = "^[a-z][a-z0-9-]*$") @Size(max = 64) code: String,
         @RequestParam("name") @Size(min = 1, max = 100) name: String,
         @RequestParam("description", required = false) @Size(max = 1_000) description: String?,
@@ -262,9 +276,10 @@ class AdminProductMetadataController(
         data class Response(val id: Long, val status: String)
 
         adminAccessService.requireAdmin(adminId)
-        val category = productCategoryService.update(id, code, name, description, parentId, displayOrder, status)
+        val category = productCategoryService.update(id, code, name, description, parentId, displayOrder, status, version)
             ?: return builder.notFound().build()
-        return builder.ok().data(Response(requireNotNull(category.id), category.status.name)).build()
+        val rs = Response(requireNotNull(category.id), category.status.name)
+        return builder.ok().data(rs).build()
     }
 
     @DeleteMapping("/product-categories/{id}")
@@ -276,6 +291,7 @@ class AdminProductMetadataController(
 
         adminAccessService.requireAdmin(adminId)
         if (!productCategoryService.delete(id)) return builder.notFound().build()
-        return builder.ok().data(Response(id, true)).build()
+        val rs = Response(id, true)
+        return builder.ok().data(rs).build()
     }
 }

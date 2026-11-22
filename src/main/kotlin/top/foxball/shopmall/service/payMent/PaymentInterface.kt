@@ -170,6 +170,8 @@ data class PaymentTransaction(
     val failureCode: String? = null,
     val failureMessage: String? = null,
     val expiresAt: Instant? = null,
+    /** 渠道确认已收金额。收款完成后按该金额核对订单。 */
+    val amountReceived: PaymentAmount? = null,
 ) {
     init {
         require(providerPaymentId == null || providerPaymentId.isNotBlank()) {

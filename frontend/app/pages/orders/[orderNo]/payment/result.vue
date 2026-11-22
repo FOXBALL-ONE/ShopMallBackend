@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { CustomerOrder, CustomerOrderStatus } from '~/types/customer-account'
+import type { CustomerOrder, CustomerOrderPayment } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
 import {
+  customerPaymentResultState,
   formatAddressLine,
   parseProductSnapshot
 } from '~/utils/customer-display'
+import { customerOrderPaymentProvider } from '~/utils/customer-payment'
 
-definePageMeta({ middleware: ['customer-auth'] })
+definePageMeta({ middleware: ['customer-auth'], key: route => String(route.params.orderNo) })
 
 const { formatDate, formatMoney, t } = useStorefrontI18n()
 
@@ -19,9 +21,8 @@ useHead(() => ({
   ]
 }))
 
-type ResultState = 'loading' | 'verifying' | 'success' | 'pending' | 'failed' | 'error'
+type ResultState = 'loading' | 'verifying' | 'error' | ReturnType<typeof customerPaymentResultState>
 
-const SUCCESS_STATUSES = new Set<CustomerOrderStatus>(['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'])
 const MAX_VERIFICATION_ATTEMPTS = 15
 const VERIFICATION_DELAY_MS = 2000
 
@@ -35,22 +36,49 @@ const state = ref<ResultState>('loading')
 const messageKey = ref('')
 const requestMessage = ref('')
 const attempts = ref(0)
+const isPolling = ref(false)
 let verificationTimer: ReturnType<typeof setTimeout> | null = null
+let disposed = false
 
 const orderNo = computed(() => String(route.params.orderNo || '').trim())
-const stripeSessionId = computed(() => typeof route.query.session_id === 'string' ? route.query.session_id.trim() : '')
+const providerName = computed(() => order.value ? t(`customerPayment.provider.${customerOrderPaymentProvider(order.value)}`) : '')
 const itemCount = computed(() => (order.value?.items || []).reduce((total, item) => total + item.quantity, 0))
-const message = computed(() => requestMessage.value || (messageKey.value ? t(`paymentPage.result.${messageKey.value}`) : ''))
+const message = computed(() => requestMessage.value || (
+  order.value?.payment_cancellation_pending && ['verifying', 'pending'].includes(state.value)
+    ? t('customerPayment.cancellationPending')
+    : messageKey.value ? t(`paymentPage.result.${messageKey.value}`) : ''
+))
 const resultTitle = computed(() => {
   if (state.value === 'success') return t('paymentPage.result.successTitle')
   if (state.value === 'failed') return t('paymentPage.result.failedTitle')
   if (state.value === 'pending') return t('paymentPage.result.pendingTitle')
   if (state.value === 'error') return t('paymentPage.result.errorTitle')
+  if (['processing', 'refunding', 'refunded', 'refundFailed', 'partiallyRefunded'].includes(state.value)) {
+    return t(`paymentPage.result.${state.value}Title`)
+  }
   return t('paymentPage.result.checkingTitle')
 })
 const resultEyebrow = computed(() => state.value === 'success'
   ? t('paymentPage.result.successEyebrow')
   : t('paymentPage.result.statusEyebrow'))
+
+function applyPaymentState(payment: Pick<CustomerOrderPayment, 'status' | 'payment_status' | 'payment_cancellation_pending'>) {
+  if (order.value) {
+    order.value.status = payment.status
+    order.value.payment_status = payment.payment_status
+    order.value.payment_cancellation_pending = payment.payment_cancellation_pending
+  }
+  const nextState = customerPaymentResultState(payment)
+  if (nextState === 'pending') {
+    state.value = 'verifying'
+    messageKey.value = ''
+    return false
+  }
+  if (payment.status !== 'PENDING_PAYMENT') checkoutSession.clear(orderNo.value)
+  state.value = nextState
+  messageKey.value = nextState === 'success' ? 'confirmedMessage' : `${nextState}Message`
+  return nextState !== 'processing' || payment.status !== 'PENDING_PAYMENT'
+}
 
 function scheduleVerification() {
   if (verificationTimer) clearTimeout(verificationTimer)
@@ -58,40 +86,28 @@ function scheduleVerification() {
 }
 
 async function verifyPayment() {
+  if (verificationTimer) clearTimeout(verificationTimer)
+  verificationTimer = null
   if (!orderNo.value) {
     state.value = 'error'
     messageKey.value = 'missingOrder'
     return
   }
 
-  state.value = 'verifying'
+  if (disposed || !isPolling.value) return
+  if (state.value !== 'processing') state.value = 'verifying'
   attempts.value += 1
 
   try {
     const payment = await api.getOrderPayment(orderNo.value)
-    if (
-      stripeSessionId.value
-      && payment.checkout_session_id
-      && stripeSessionId.value !== payment.checkout_session_id
-    ) {
-      state.value = 'error'
-      messageKey.value = 'sessionMismatch'
-      return
-    }
-
-    if (SUCCESS_STATUSES.has(payment.status)) {
-      order.value = await api.getOrder(orderNo.value)
-      checkoutSession.clear(orderNo.value)
-      state.value = 'success'
-      messageKey.value = 'confirmedMessage'
-      return
-    }
-
-    if (['CANCELLED', 'DELETED'].includes(payment.status)) {
-      order.value = await api.getOrder(orderNo.value)
-      checkoutSession.clear(orderNo.value)
-      state.value = 'failed'
-      messageKey.value = 'failedMessage'
+    if (disposed) return
+    if (payment.order_no !== orderNo.value) throw new Error(t('paymentPage.result.loadFailed'))
+    if (applyPaymentState(payment)) {
+      isPolling.value = false
+      if (customerPaymentResultState(payment) === 'success' && order.value && !order.value.paid_at) {
+        const confirmedOrder = await api.getOrder(orderNo.value).catch(() => null)
+        if (!disposed && confirmedOrder) order.value.paid_at = confirmedOrder.paid_at
+      }
       return
     }
 
@@ -100,9 +116,14 @@ async function verifyPayment() {
       return
     }
 
-    state.value = 'pending'
-    messageKey.value = 'pendingMessage'
+    isPolling.value = false
+    if (state.value !== 'processing') {
+      state.value = 'pending'
+      messageKey.value = 'pendingMessage'
+    }
   } catch (error: unknown) {
+    if (disposed) return
+    isPolling.value = false
     state.value = 'error'
     requestMessage.value = customerRequestMessage(error, t('paymentPage.result.unavailable'))
   }
@@ -110,43 +131,47 @@ async function verifyPayment() {
 
 async function loadResult() {
   const userId = await session.requireSignIn()
-  if (!userId) return
+  if (!userId || disposed) return
+  if (!orderNo.value) {
+    state.value = 'error'
+    messageKey.value = 'missingOrder'
+    return
+  }
 
   state.value = 'loading'
   messageKey.value = ''
   requestMessage.value = ''
   try {
     const orderResult = await api.getOrder(orderNo.value)
+    if (disposed) return
     order.value = orderResult
 
-    if (SUCCESS_STATUSES.has(orderResult.status) && !stripeSessionId.value) {
-      checkoutSession.clear(orderNo.value)
-      state.value = 'success'
-      messageKey.value = 'confirmedMessage'
-      return
-    }
-    if (['CANCELLED', 'DELETED'].includes(orderResult.status)) {
-      checkoutSession.clear(orderNo.value)
-      state.value = 'failed'
-      messageKey.value = 'failedMessage'
-      return
-    }
+    if (applyPaymentState(orderResult)) return
+    isPolling.value = true
     await verifyPayment()
   } catch (error: unknown) {
+    if (disposed) return
     state.value = 'error'
     requestMessage.value = customerRequestMessage(error, t('paymentPage.result.loadFailed'))
   }
 }
 
 function retryVerification() {
+  if (isPolling.value) return
   attempts.value = 0
   messageKey.value = ''
   requestMessage.value = ''
+  if (!order.value) {
+    void loadResult()
+    return
+  }
+  isPolling.value = true
   void verifyPayment()
 }
 
 onMounted(() => { void loadResult() })
 onBeforeUnmount(() => {
+  disposed = true
   if (verificationTimer) clearTimeout(verificationTimer)
 })
 </script>
@@ -165,10 +190,10 @@ onBeforeUnmount(() => {
 
     <section class="result-hero" :class="`state-${state}`">
       <div class="store-container result-hero-inner">
-        <div class="result-copy">
+        <div class="result-copy" aria-live="polite">
           <span class="result-symbol" aria-hidden="true">
-            <UIcon v-if="state === 'success'" name="i-lucide-check" />
-            <UIcon v-else-if="state === 'failed' || state === 'error'" name="i-lucide-x" />
+            <UIcon v-if="state === 'success' || state === 'refunded' || state === 'partiallyRefunded'" name="i-lucide-check" />
+            <UIcon v-else-if="state === 'failed' || state === 'error' || state === 'refundFailed'" name="i-lucide-x" />
             <UIcon v-else name="i-lucide-loader-circle" class="spinning" />
           </span>
           <p class="store-eyebrow">{{ resultEyebrow }}</p>
@@ -176,12 +201,13 @@ onBeforeUnmount(() => {
           <p class="result-message">{{ message || t('paymentPage.result.checkingMessage') }}</p>
           <div v-if="order" class="result-reference">
             <span>{{ t('paymentPage.result.order') }}</span><strong>{{ order.order_no }}</strong>
+            <span>{{ t('customerPayment.method') }}</span><strong>{{ providerName }} · {{ order.currency }}</strong>
             <span>{{ t('paymentPage.result.total') }}</span><strong>{{ formatMoney(order.total_amount, order.currency) }}</strong>
           </div>
           <div class="result-actions">
             <NuxtLink class="primary-action" :to="`/orders/${encodeURIComponent(orderNo)}`"><UIcon name="i-lucide-receipt-text" /> {{ t('paymentPage.result.viewOrder') }}</NuxtLink>
             <NuxtLink class="secondary-action" to="/collections/shop">{{ t('paymentPage.result.continueShopping') }} <UIcon name="i-lucide-arrow-right" /></NuxtLink>
-            <button v-if="state === 'pending' || state === 'error'" type="button" @click="retryVerification"><UIcon name="i-lucide-refresh-cw" /> {{ t('paymentPage.result.checkAgain') }}</button>
+            <button v-if="!isPolling && ['pending', 'error', 'processing', 'refunding', 'refundFailed', 'partiallyRefunded'].includes(state)" type="button" @click="retryVerification"><UIcon name="i-lucide-refresh-cw" /> {{ t('paymentPage.result.checkAgain') }}</button>
           </div>
         </div>
         <div class="result-visual" aria-hidden="true">
@@ -238,12 +264,12 @@ onBeforeUnmount(() => {
           <li :class="{ active: state === 'success' }">
             <span><UIcon :name="state === 'success' ? 'i-lucide-check' : 'i-lucide-clock-3'" /></span>
             <div>
-              <strong>{{ state === 'success' ? t('paymentPage.result.paymentConfirmed') : t('paymentPage.result.paymentPending') }}</strong>
-              <small>{{ state === 'success' ? formatDate(order.paid_at, 'long') : t('paymentPage.result.waitingStripe') }}</small>
+              <strong>{{ state === 'success' ? t('paymentPage.result.paymentConfirmed') : resultTitle }}</strong>
+              <small>{{ state === 'success' ? formatDate(order.paid_at, 'long') : message || t('paymentPage.result.checkingMessage') }}</small>
             </div>
           </li>
-          <li><span><UIcon name="i-lucide-package-check" /></span><div><strong>{{ t('paymentPage.result.preparing') }}</strong><small>{{ t('paymentPage.result.preparingCopy') }}</small></div></li>
-          <li><span><UIcon name="i-lucide-truck" /></span><div><strong>{{ t('paymentPage.result.deliveryUpdates') }}</strong><small>{{ t('paymentPage.result.deliveryUpdatesCopy') }}</small></div></li>
+          <li v-if="state === 'success'"><span><UIcon name="i-lucide-package-check" /></span><div><strong>{{ t('paymentPage.result.preparing') }}</strong><small>{{ t('paymentPage.result.preparingCopy') }}</small></div></li>
+          <li v-if="state === 'success'"><span><UIcon name="i-lucide-truck" /></span><div><strong>{{ t('paymentPage.result.deliveryUpdates') }}</strong><small>{{ t('paymentPage.result.deliveryUpdatesCopy') }}</small></div></li>
         </ol>
       </div>
     </section>
@@ -266,8 +292,8 @@ onBeforeUnmount(() => {
 .result-copy { display: flex; justify-content: center; flex-direction: column; padding: 58px 0 64px; }
 .result-symbol { width: 48px; height: 48px; display: grid; place-items: center; margin-bottom: 25px; color: #fff; background: #2d5d50; }
 .result-symbol .iconify { width: 24px; height: 24px; }
-.state-failed .result-symbol, .state-error .result-symbol { background: #963f4f; }
-.state-loading .result-symbol, .state-verifying .result-symbol, .state-pending .result-symbol { background: #3e5968; }
+.state-failed .result-symbol, .state-error .result-symbol, .state-refundFailed .result-symbol { background: #963f4f; }
+.state-loading .result-symbol, .state-verifying .result-symbol, .state-pending .result-symbol, .state-processing .result-symbol, .state-refunding .result-symbol { background: #3e5968; }
 .result-copy h1 { max-width: 690px; margin: 0; font-family: 'Playfair Display', Georgia, serif; font-size: 58px; font-weight: 500; letter-spacing: 0; line-height: .98; }
 .result-message { max-width: 540px; min-height: 42px; margin: 20px 0 0; color: var(--store-muted); font-size: 13px; line-height: 1.65; }
 .result-reference { width: fit-content; display: grid; grid-template-columns: auto auto; gap: 6px 21px; margin-top: 22px; padding: 12px 15px; border-left: 3px solid var(--store-wine); background: rgba(255,255,255,.5); }

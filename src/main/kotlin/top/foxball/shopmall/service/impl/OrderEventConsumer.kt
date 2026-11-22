@@ -74,8 +74,7 @@ class OrderEventConsumer(
     private fun consume(record: MapRecord<String, String, String>) {
         val values = record.value
         val outboxId = values["outboxId"]?.toLongOrNull()
-        val aggregateId = values["aggregateId"]?.toLongOrNull()
-        if (outboxId == null || aggregateId == null) {
+        if (outboxId == null) {
             redis.opsForStream<String, String>().acknowledge(STREAM, GROUP, record.id)
             return
         }
@@ -83,15 +82,19 @@ class OrderEventConsumer(
             handler.handle(
                 outboxId,
                 values["aggregateType"].orEmpty(),
-                aggregateId,
+                values["aggregateId"]?.toLongOrNull() ?: 0,
                 values["eventType"].orEmpty(),
             )
         } catch (ex: Exception) {
-            logger.error("Failed to consume outbox event {}", outboxId, ex)
+            logger.error("Failed to consume outbox event {} ({})", outboxId, ex.javaClass.simpleName)
             val exhausted = try {
-                handler.recordFailure(outboxId)
+                handler.recordFailure(outboxId, ex.javaClass.simpleName)
             } catch (recordingFailure: Exception) {
-                logger.error("Failed to record outbox consumer failure {}", outboxId, recordingFailure)
+                logger.error(
+                    "Failed to record outbox consumer failure {} ({})",
+                    outboxId,
+                    recordingFailure.javaClass.simpleName,
+                )
                 return
             }
             if (exhausted) addDeadLetter(values)

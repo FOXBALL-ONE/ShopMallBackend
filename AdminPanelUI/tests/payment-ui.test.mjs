@@ -1,0 +1,610 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import test from 'node:test'
+
+// 使用 Vue 响应式状态和 HTTP 模拟执行页面与 API 代码。
+// 可直接通过 node --test tests/ 运行。
+const root = new URL('../app/', import.meta.url)
+const require = createRequire(import.meta.url)
+const ts = require('typescript')
+const vue = require('vue')
+const deferred = () => {
+  let resolve, reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
+function load(relative, { api = {}, http = {}, expose = '', route = { query: {} } } = {}) {
+  let source = readFileSync(new URL(relative, root), 'utf8')
+  if (relative.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
+  const code = ts.transpileModule(`${source}\n${expose ? `exports.exposed = { ${expose} };` : ''}`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const messages = [], navigations = []
+  const message = Object.fromEntries(['error', 'warning', 'success', 'info'].map(
+    key => [key, text => messages.push({ type: key, text })],
+  ))
+  const scope = vue.effectScope()
+  const exports = {}
+  const context = {
+    exports, FormData, URLSearchParams, console,
+    definePageMeta() {}, useOrderApi: () => api, usePaymentTaskApi: () => api,
+    useRuntimeConfig: () => ({ public: {} }), useHttp: () => http,
+    useRoute: () => route, navigateTo: value => navigations.push(value),
+    useDeleteConfirmation: () => ({ confirmDeleteRequest() {} }),
+    require: name => {
+      if (name === 'vue') return { ...vue, onMounted() {} }
+      if (name === 'naive-ui') return { useMessage: () => message, NButton: 'NButton', NTag: 'NTag' }
+      if (name === '@lucide/vue') return {}
+      if (name.startsWith('~/')) return load(`${name.slice(2)}.ts`).exports
+      throw new Error(`Unexpected import: ${name}`)
+    },
+  }
+  scope.run(() => vm.runInNewContext(code, context, { filename: fileURLToPath(new URL(relative, root)) }))
+  return { ...exports.exposed, exports, messages, navigations, stop: () => scope.stop() }
+}
+
+const order = (overrides = {}) => ({
+  id: 7, order_no: 'ORDER-7', customer_username: 'customer',
+  status: 'PENDING_PAYMENT', payment_status: 'PROCESSING',
+  payment_intent_id: 'pi_example', stripe_checkout_session_id: null,
+  total_amount: '12.50', currency: 'USD', ...overrides,
+})
+const payment = (overrides = {}) => ({
+  order_no: 'ORDER-7', order_status: 'PAID', payment_status: 'PAID',
+  provider: 'stripe', provider_status: 'SUCCEEDED', amount: '12.50',
+  currency: 'USD', amount_matches_order: true, ...overrides,
+})
+
+test('order API offers parameter-free reconciliation and no manual status mutation', async () => {
+  const calls = []
+  const { exports } = load('composables/useOrderApi.ts', { http: { post: async (...args) => calls.push(args) } })
+  const api = exports.useOrderApi()
+  assert.equal(api.updateStatus, undefined)
+  await api.reconcilePayment('ORDER /7')
+  assert.equal(calls[0][0], '/orders/ORDER%20%2F7/reconcile-payment')
+  assert.equal(calls[0].length, 1, 'must not send status, amount, currency, or a body')
+})
+
+test('PROCESSING can reconcile and refresh both order detail and list', async t => {
+  const calls = []
+  const page = load('pages/orders/index.vue', {
+    api: {
+      reconcilePayment: async no => { calls.push(['reconcile', no]); return payment() },
+      detail: async no => { calls.push(['detail', no]); return order({ status: 'PAID', payment_status: 'PAID' }) },
+      list: async () => { calls.push(['list']); return { list: [order({ status: 'PAID', payment_status: 'PAID' })], pagination: { count: 1 } } },
+    },
+    expose: 'selectedOrder, selectedOrderDetail, loadPaymentStatus, paymentStatus, canQueryPaymentStatus, orders',
+  })
+  t.after(page.stop)
+  page.selectedOrder.value = order()
+  page.selectedOrderDetail.value = order()
+  assert.equal(page.canQueryPaymentStatus.value, true)
+  await page.loadPaymentStatus(true)
+  assert.deepEqual(calls.map(call => call[0]).sort(), ['detail', 'list', 'reconcile'])
+  assert.equal(page.paymentStatus.value.provider, 'stripe')
+  assert.equal(page.selectedOrderDetail.value.payment_status, 'PAID')
+  assert.equal(page.orders.value[0].payment_status, 'PAID')
+})
+
+test('Alipay can query by merchant order number before a provider trade number exists', async t => {
+  const calls = []
+  const alipayOrder = order({
+    payment_provider: 'alipay', currency: 'CNY', payment_status: 'PENDING_PAYMENT',
+    payment_intent_id: null, provider_trade_no: null, merchant_trade_no: 'ORDER-7',
+  })
+  const startedOrder = { ...alipayOrder, alipay_started_at: '2026-11-22T14:00:00' }
+  const paidOrder = { ...startedOrder, status: 'PAID', payment_status: 'PAID', provider_trade_no: 'alipay-trade' }
+  const observedPayment = payment({
+    provider: 'alipay', payment_provider: 'alipay', currency: 'CNY', query_source: 'ALIPAY_TRADE',
+    merchant_trade_no: 'ORDER-7', provider_trade_no: 'alipay-trade', provider_raw_status: 'TRADE_SUCCESS',
+  })
+  const page = load('pages/orders/index.vue', {
+    api: {
+      queryPaymentStatus: async () => {
+        calls.push('query')
+        return observedPayment
+      },
+      reconcilePayment: async () => { calls.push('reconcile'); return observedPayment },
+      detail: async () => { calls.push('detail'); return paidOrder },
+      list: async () => { calls.push('list'); return { list: [paidOrder], pagination: { count: 1 } } },
+    },
+    expose: 'selectedOrder, selectedOrderDetail, loadPaymentStatus, canQueryPaymentStatus, paymentStatus, rawPaymentStatus, paymentQuerySourceLabel',
+  })
+  t.after(page.stop)
+  page.selectedOrderDetail.value = alipayOrder
+  assert.equal(page.canQueryPaymentStatus.value, false)
+  page.selectedOrder.value = { ...startedOrder }
+  page.selectedOrderDetail.value = startedOrder
+  assert.equal(page.canQueryPaymentStatus.value, true)
+
+  await page.loadPaymentStatus()
+  assert.deepEqual(calls, ['query'])
+  assert.equal(page.rawPaymentStatus(page.paymentStatus.value), 'TRADE_SUCCESS')
+  assert.equal(page.paymentQuerySourceLabel(page.paymentStatus.value.query_source), '支付宝交易查询')
+  assert.equal(page.selectedOrderDetail.value.provider_trade_no, null)
+  assert.equal(page.selectedOrderDetail.value.payment_status, 'PENDING_PAYMENT')
+  assert.equal(page.selectedOrder.value.payment_status, 'PENDING_PAYMENT')
+
+  await page.loadPaymentStatus(true)
+  assert.deepEqual(calls.slice(1).sort(), ['detail', 'list', 'reconcile'])
+  assert.equal(page.selectedOrderDetail.value.provider_trade_no, 'alipay-trade')
+  assert.equal(page.selectedOrderDetail.value.payment_status, 'PAID')
+})
+
+test('refund status supports Alipay request numbers and the legacy Stripe response', t => {
+  const page = load('pages/orders/index.vue', {
+    expose: 'selectedOrderDetail, refundStatus, refundRecords, refundAmountCheck, refundPaymentProvider, formatAmount',
+  })
+  t.after(page.stop)
+  page.selectedOrderDetail.value = order({ payment_provider: 'alipay', currency: 'CNY' })
+  page.refundStatus.value = {
+    payment_provider: 'alipay', provider_refund_id: 'alipay-request', stripe_refund_id: null,
+    refund_amount: '12.50', currency: 'CNY', amount_matches_order: true,
+  }
+  assert.equal(page.refundPaymentProvider.value, 'alipay')
+  assert.equal(page.refundRecords.value[0].provider_refund_id, 'alipay-request')
+  assert.equal(page.refundAmountCheck.value.type, 'success')
+  assert.equal(page.formatAmount('12.50', 'cny'), new Intl.NumberFormat('zh-CN', {
+    style: 'currency', currency: 'CNY',
+  }).format(12.5))
+
+  page.selectedOrderDetail.value = order()
+  page.refundStatus.value = { stripe_refund_id: 're_legacy', refund_amount: '12.50', currency: 'USD' }
+  assert.equal(page.refundPaymentProvider.value, 'stripe')
+  assert.equal(page.refundRecords.value[0].stripe_refund_id, 're_legacy')
+})
+
+test('amount mismatch displays backend verdict and never confirms payment locally', async t => {
+  const page = load('pages/orders/index.vue', {
+    api: {
+      reconcilePayment: async () => payment({ order_status: 'PENDING_PAYMENT', payment_status: 'PROCESSING', amount_matches_order: false }),
+      detail: async () => order(),
+      list: async () => ({ list: [order()], pagination: { count: 1 } }),
+    },
+    expose: 'selectedOrder, selectedOrderDetail, loadPaymentStatus, paymentStatus',
+  })
+  t.after(page.stop)
+  page.selectedOrder.value = order()
+  page.selectedOrderDetail.value = order()
+  await page.loadPaymentStatus(true)
+  assert.equal(page.selectedOrderDetail.value.payment_status, 'PROCESSING')
+  assert.equal(page.paymentStatus.value.amount_matches_order, false)
+  assert.ok(page.messages.some(item => item.type === 'warning' && item.text.includes('金额')))
+})
+
+test('Alipay trade not found does not imply closure or successful reconciliation', async t => {
+  const pendingOrder = order({ payment_provider: 'alipay', currency: 'CNY', alipay_started_at: '2026-11-22T14:00:00' })
+  const page = load('pages/orders/index.vue', {
+    api: {
+      reconcilePayment: async () => payment({ provider: 'alipay', order_status: pendingOrder.status, payment_status: pendingOrder.payment_status,
+        provider_status: 'UNKNOWN', failure_code: 'TRADE_NOT_EXIST', amount: null, currency: null, amount_matches_order: null }),
+      detail: async () => pendingOrder,
+      list: async () => ({ list: [pendingOrder], pagination: { count: 1 } }),
+    },
+    expose: 'selectedOrder, selectedOrderDetail, loadPaymentStatus',
+  })
+  t.after(page.stop)
+  page.selectedOrder.value = pendingOrder
+  page.selectedOrderDetail.value = pendingOrder
+  await page.loadPaymentStatus(true)
+  assert.equal(page.selectedOrderDetail.value.status, 'PENDING_PAYMENT')
+  assert.ok(page.messages.some(item => item.type === 'info' && item.text.includes('不代表订单已关闭')))
+  assert.equal(page.messages.some(item => item.type === 'success'), false)
+})
+
+test('pending Alipay refund exposes the attempt without inventing a refund amount', t => {
+  const page = load('pages/orders/index.vue', {
+    expose: 'selectedOrderDetail, canQueryRefundStatus, refundStatus, refundRecords, refundAmountCheck, canRefundOrder',
+  })
+  t.after(page.stop)
+  const detail = order({ payment_provider: 'alipay', currency: 'CNY', status: 'PAID', payment_status: 'REFUNDING' })
+  page.selectedOrderDetail.value = detail
+  assert.equal(page.canQueryRefundStatus.value, false)
+  page.selectedOrderDetail.value.provider_refund_id = 'refund-attempt'
+  assert.equal(page.canQueryRefundStatus.value, true)
+  page.refundStatus.value = {
+    order_no: detail.order_no, payment_provider: 'alipay', provider_refund_id: 'refund-attempt', provider_refund_status: 'PENDING',
+    refund_amount: null, currency: 'CNY', refunded_amount: '0.00', remaining_refundable_amount: '0.00', refunds: [],
+  }
+  assert.equal(page.refundRecords.value[0].provider_refund_id, 'refund-attempt')
+  assert.equal(page.refundRecords.value[0].refund_amount, null)
+  assert.equal(page.refundAmountCheck.value.label, '尚无成功退款')
+  assert.equal(page.canRefundOrder({ ...detail, payment_status: 'PARTIALLY_REFUNDED' }), false)
+  page.refundStatus.value.currency = 'USD'
+  assert.equal(page.refundAmountCheck.value.type, 'error')
+})
+
+test('REFUNDING orders cannot submit another refund, even if business status differs', t => {
+  const page = load('pages/orders/index.vue', { expose: 'canRefundOrder' })
+  t.after(page.stop)
+  for (const status of ['REFUNDING', 'PAID', 'CANCELLED', 'DELETED']) {
+    assert.equal(page.canRefundOrder(order({ status, payment_status: 'REFUNDING' })), false)
+  }
+  assert.equal(page.canRefundOrder(order({ status: 'REFUNDING', payment_status: 'PAID' })), false)
+})
+
+test('task API uses zero-based pages, omitted default status, and a reason form body', async () => {
+  const calls = []
+  const capture = method => async (...args) => { calls.push({ method, args }); return {} }
+  const { exports } = load('composables/usePaymentTaskApi.ts', { http: { get: capture('GET'), post: capture('POST') } })
+  const api = exports.usePaymentTaskApi()
+  await api.list({ page: 0, size: 20 })
+  await api.summary()
+  await api.retry(42, '已确认渠道恢复')
+  assert.equal(calls[0].args[0], '/payment-tasks')
+  assert.equal(calls[0].args[1].page, 0)
+  assert.equal(calls[0].args[1].size, 20)
+  assert.equal(Object.hasOwn(calls[0].args[1], 'status'), false)
+  assert.equal(calls[1].args[0], '/payment-tasks/summary')
+  assert.equal(calls[2].args[0], '/payment-tasks/42/retry')
+  assert.ok(calls[2].args[1] instanceof FormData)
+  assert.equal(calls[2].args[1].get('reason'), '已确认渠道恢复')
+  assert.deepEqual([...calls[2].args[1].keys()], ['reason'])
+  assert.equal(calls[2].args[2].payloadMode, 'json', 'existing HTTP helper must send FormData in the body')
+})
+
+test('only NEEDS_REPLAY and DEAD tasks can open a retry', t => {
+  const page = load('pages/payment-tasks/index.vue', { expose: 'canRetryTask, openRetry, retryOpen, retryTask' })
+  t.after(page.stop)
+  for (const status of ['PENDING', 'SENT', 'ACKNOWLEDGED', 'UNKNOWN']) {
+    const task = { id: 1, status }
+    assert.equal(page.canRetryTask(task), false)
+    page.openRetry(task)
+    assert.equal(page.retryOpen.value, false)
+  }
+  for (const status of ['NEEDS_REPLAY', 'DEAD']) {
+    const task = { id: 2, status }
+    assert.equal(page.canRetryTask(task), true)
+    page.openRetry(task)
+    assert.equal(page.retryTask.value.id, 2)
+  }
+})
+
+test('inventory review resolves through the manual endpoint and dispute stays in Stripe', async t => {
+  const calls = []
+  const page = load('pages/payment-tasks/index.vue', {
+    route: { query: { order_id: '7', order_no: 'ORDER-7' } },
+    api: {
+      list: async query => { calls.push(['list', query.order_id]); return { items: [], total: 0, page: 0, size: 20 } },
+      summary: async () => ({ pending: 0, failed: 0, needs_replay: 0, dead: 0, inventory_review: 0 }),
+      resolve: async (id, reason) => { calls.push(['resolve', id, reason]); return { id, status: 'ACKNOWLEDGED' } },
+    },
+    expose: 'canRetryTask, canResolveTask, openRetry, retryOpen, retryForm, submitRetry',
+  })
+  t.after(page.stop)
+  const dispute = { id: 1, event_type: 'PAYMENT_DISPUTE', status: 'NEEDS_REPLAY' }
+  assert.equal(page.canRetryTask(dispute), false)
+  assert.equal(page.canResolveTask(dispute), false)
+  page.openRetry(dispute)
+  assert.equal(page.retryOpen.value, false)
+  const inventory = { id: 2, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY' }
+  assert.equal(page.canRetryTask(inventory), false)
+  assert.equal(page.canResolveTask(inventory), true)
+  page.openRetry(inventory)
+  page.retryForm.reason = '  已核对库存  '
+  await page.submitRetry()
+  assert.deepEqual(calls, [['resolve', 2, '已核对库存'], ['list', '7']])
+  assert.equal(page.retryOpen.value, false)
+})
+
+test('split refund totals render as fully refunded and reversed amounts allow recovery', t => {
+  const page = load('pages/orders/index.vue', { expose: 'selectedOrderDetail, refundStatus, refundAmountCheck, canRefundOrder' })
+  t.after(page.stop)
+  const refunded = order({ status: 'REFUNDED', payment_status: 'REFUNDED' })
+  page.selectedOrderDetail.value = refunded
+  page.refundStatus.value = {
+    order_no: refunded.order_no, refunded_amount: '12.50', remaining_refundable_amount: '0',
+    refunds: [
+      { stripe_refund_id: 're_first', refund_amount: '5.00', currency: 'USD', provider_refund_status: 'SUCCEEDED' },
+      { stripe_refund_id: 're_second', refund_amount: '7.50', currency: 'USD', provider_refund_status: 'SUCCEEDED' },
+    ],
+  }
+  assert.equal(page.refundAmountCheck.value.label, '已足额退款')
+  assert.equal(page.canRefundOrder(refunded), false)
+  const reversed = { ...refunded, payment_status: 'REFUND_FAILED' }
+  page.refundStatus.value.remaining_refundable_amount = '7.50'
+  assert.equal(page.canRefundOrder(reversed), true)
+})
+
+test('retry validates trimmed 1..200 characters and refreshes list/summary after acceptance', async t => {
+  const calls = []
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      retry: async (id, reason) => { calls.push(['retry', id, reason]); return { id, status: 'PENDING', attempts: 0, replayed_at: '2026-11-21T14:00:00', replayed_by: 3 } },
+      list: async query => { calls.push(['list', query]); return { items: [], total: 0, page: 0, size: 20 } },
+      summary: async () => { calls.push(['summary']); return { pending: 1, failed: 0, needs_replay: 0, dead: 0 } },
+    },
+    expose: 'openRetry, retryForm, submitRetry, retryOpen, retryError, tasks',
+  })
+  t.after(page.stop)
+  page.openRetry({ id: 42, status: 'DEAD', attempts: 8 })
+  for (const reason of ['', '  ', 'a'.repeat(201)]) {
+    page.retryForm.reason = reason
+    await page.submitRetry()
+    assert.equal(calls.length, 0)
+    assert.match(page.retryError.value, /1.*200/)
+  }
+  page.retryForm.reason = ` ${'a'.repeat(200)} `
+  await page.submitRetry()
+  assert.equal(calls[0][0], 'retry')
+  assert.equal(calls[0][2].length, 200)
+  assert.ok(calls.some(call => call[0] === 'summary'))
+  assert.ok(calls.some(call => call[0] === 'list' && call[1].page === 0))
+  assert.equal(page.retryOpen.value, false)
+  assert.ok(page.messages.some(item => item.text.includes('已安排重试')))
+})
+
+test('failed retry keeps the reason, shows server error, and never reports success', async t => {
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      retry: async () => { throw { statusMessage: '任务正在处理，请刷新后重试' } },
+      list: async () => ({ items: [], total: 0, page: 0, size: 20 }),
+      summary: async () => ({ pending: 0, failed: 0, needs_replay: 0, dead: 0 }),
+    },
+    expose: 'openRetry, retryForm, submitRetry, retryOpen, retryError, retryLoading',
+  })
+  t.after(page.stop)
+  page.openRetry({ id: 42, status: 'NEEDS_REPLAY' })
+  page.retryForm.reason = '核对完成'
+  await page.submitRetry()
+  assert.equal(page.retryOpen.value, true)
+  assert.equal(page.retryForm.reason, '核对完成')
+  assert.match(page.retryError.value, /任务正在处理/)
+  assert.equal(page.retryLoading.value, false)
+  assert.equal(page.messages.some(item => item.type === 'success'), false)
+})
+
+test('a delayed payment lookup cannot replace a newly opened order', async t => {
+  const first = deferred()
+  const page = load('pages/orders/index.vue', {
+    api: {
+      detail: async no => order({ id: no === 'ORDER-7' ? 7 : 8, order_no: no }),
+      queryPaymentStatus: async no => no === 'ORDER-7' ? first.promise : payment({ order_no: no }),
+    },
+    expose: 'openDetail, selectedOrder, selectedOrderDetail, paymentStatus, paymentStatusLoading',
+  })
+  t.after(page.stop)
+  const original = page.openDetail(order())
+  await new Promise(resolve => setImmediate(resolve))
+  await page.openDetail(order({ id: 8, order_no: 'ORDER-8' }))
+  first.resolve(payment())
+  await original
+  assert.equal(page.selectedOrder.value.order_no, 'ORDER-8')
+  assert.equal(page.selectedOrderDetail.value.order_no, 'ORDER-8')
+  assert.equal(page.paymentStatus.value.order_no, 'ORDER-8')
+  assert.equal(page.paymentStatusLoading.value, false)
+})
+
+test('an older lookup for the same reopened order cannot overwrite its current status', async t => {
+  const first = deferred()
+  let requests = 0
+  const page = load('pages/orders/index.vue', {
+    api: {
+      detail: async () => order(),
+      queryPaymentStatus: async () => ++requests === 1 ? first.promise : payment(),
+    },
+    expose: 'openDetail, selectedOrder, selectedOrderDetail, paymentStatus',
+  })
+  t.after(page.stop)
+  const original = page.openDetail(order())
+  await new Promise(resolve => setImmediate(resolve))
+  await page.openDetail(order())
+  first.resolve(payment({ order_status: 'PENDING_PAYMENT', payment_status: 'PROCESSING' }))
+  await original
+  assert.equal(page.selectedOrderDetail.value.payment_status, 'PROCESSING')
+  assert.equal(page.selectedOrder.value.payment_status, 'PROCESSING')
+  assert.equal(page.paymentStatus.value.payment_status, 'PAID')
+})
+
+test('payment provider error remains readable and does not trigger a success refresh', async t => {
+  const page = load('pages/orders/index.vue', {
+    api: { reconcilePayment: async () => { throw { statusMessage: '支付渠道暂不可用，请稍后核验' } } },
+    expose: 'selectedOrderDetail, loadPaymentStatus, paymentStatusLoading',
+  })
+  t.after(page.stop)
+  page.selectedOrderDetail.value = order()
+  await page.loadPaymentStatus(true)
+  assert.equal(page.paymentStatusLoading.value, false)
+  assert.ok(page.messages.some(item => item.type === 'error' && item.text.includes('支付渠道暂不可用')))
+  assert.equal(page.messages.some(item => item.type === 'success'), false)
+})
+
+test('successful reconciliation distinguishes a subsequent detail refresh failure', async t => {
+  const page = load('pages/orders/index.vue', {
+    api: {
+      reconcilePayment: async () => payment(),
+      detail: async () => { throw { statusMessage: '详情暂不可用' } },
+      list: async () => ({ list: [], pagination: { count: 1 } }),
+    },
+    expose: 'selectedOrderDetail, loadPaymentStatus, paymentStatus',
+  })
+  t.after(page.stop)
+  page.selectedOrderDetail.value = order()
+  await page.loadPaymentStatus(true)
+  assert.equal(page.paymentStatus.value.payment_status, 'PAID')
+  assert.ok(page.messages.some(item => item.type === 'warning' && item.text.includes('核验已完成') && item.text.includes('刷新订单失败')))
+})
+
+test('refund validation cannot open a window for duplicate submissions', async t => {
+  const validation = deferred(), refund = deferred()
+  let requests = 0
+  const page = load('pages/orders/index.vue', {
+    api: {
+      refund: async () => { requests++; return refund.promise },
+      list: async () => ({ list: [], pagination: { count: 1 } }),
+    },
+    expose: 'selectedOrder, refundFormRef, submitRefund, refundLoading',
+  })
+  t.after(page.stop)
+  page.selectedOrder.value = order({ status: 'PAID', payment_status: 'PAID' })
+  page.refundFormRef.value = { validate: () => validation.promise }
+  const first = page.submitRefund(), second = page.submitRefund()
+  validation.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  const requestCount = requests
+  refund.resolve(order({ status: 'REFUNDING', payment_status: 'REFUNDING' }))
+  await Promise.all([first, second])
+  assert.equal(requestCount, 1)
+  assert.equal(page.refundLoading.value, false)
+})
+
+test('a rejected refund validation unlocks the form for a corrected submission', async t => {
+  const validation = deferred()
+  const calls = []
+  const page = load('pages/orders/index.vue', {
+    api: {
+      refund: async (...args) => {
+        calls.push(args)
+        return order({ status: 'REFUNDING', payment_status: 'REFUNDING' })
+      },
+      list: async () => ({ list: [], pagination: { count: 1 } }),
+    },
+    expose: 'openRefund, refundForm, refundFormRef, refundLoading, refundOpen, submitRefund',
+  })
+  t.after(page.stop)
+  page.openRefund(order({ status: 'PAID', payment_status: 'PAID' }))
+  page.refundForm.reasonDetail = 'a'.repeat(201)
+  page.refundFormRef.value = { validate: () => validation.promise }
+
+  const pending = page.submitRefund()
+  assert.equal(page.refundLoading.value, true)
+  validation.reject(new Error('补充说明不能超过 200 个字符'))
+  await pending
+  assert.equal(calls.length, 0)
+  assert.equal(page.refundLoading.value, false)
+  assert.equal(page.refundOpen.value, true)
+  assert.equal(page.refundForm.reasonDetail.length, 201)
+
+  page.refundForm.reasonDetail = '已核对订单'
+  page.refundFormRef.value = { validate: async () => {} }
+  await page.submitRefund()
+  assert.deepEqual(calls, [['ORDER-7', undefined, '已核对订单']])
+  assert.equal(page.refundLoading.value, false)
+  assert.equal(page.refundOpen.value, false)
+})
+
+test('task paging converts UI pages and resets to page zero for a status change', async t => {
+  const queries = []
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      list: async query => { queries.push(query); return { items: [], total: 90, page: query.page, size: query.size } },
+      summary: async () => ({ pending: 1, failed: 5, needs_replay: 3, dead: 2 }),
+    },
+    expose: 'changePage, changeStatus, pagination, summary',
+  })
+  t.after(page.stop)
+  await page.changePage(3)
+  assert.equal(queries[0].page, 2)
+  await page.changeStatus('DEAD')
+  assert.equal(queries[1].page, 0)
+  assert.equal(queries[1].status, 'DEAD')
+  assert.equal(page.pagination.page, 1)
+  assert.equal(page.summary.value.failed, 5)
+})
+
+test('retrying the final item on a page reloads the previous valid page', async t => {
+  const queries = []
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      list: async query => { queries.push(query); return { items: [], total: 20, page: query.page, size: query.size } },
+      summary: async () => ({ pending: 0, failed: 20, needs_replay: 20, dead: 0 }),
+    },
+    expose: 'pagination, loadTasks, loading',
+  })
+  t.after(page.stop)
+  page.pagination.page = 2
+  await page.loadTasks()
+  assert.deepEqual(queries.map(query => query.page), [1, 0])
+  assert.equal(page.pagination.page, 1)
+  assert.equal(page.loading.value, false)
+})
+
+test('out-of-order task responses cannot overwrite current status results', async t => {
+  const first = deferred()
+  let calls = 0
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      list: async () => ++calls === 1 ? first.promise : { items: [{ id: 2, status: 'DEAD' }], total: 1, page: 0, size: 20 },
+      summary: async () => ({ pending: 0, failed: 1, needs_replay: 0, dead: 1 }),
+    },
+    expose: 'loadTasks, changeStatus, tasks, loading',
+  })
+  t.after(page.stop)
+  const original = page.loadTasks()
+  await page.changeStatus('DEAD')
+  first.resolve({ items: [{ id: 1, status: 'NEEDS_REPLAY' }], total: 1, page: 0, size: 20 })
+  await original
+  assert.equal(page.tasks.value[0].id, 2)
+  assert.equal(page.loading.value, false)
+})
+
+test('list and summary failures are independent and never pretend failed loading is an empty list', async t => {
+  let failSummary = true
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      list: async () => {
+        if (!failSummary) throw { statusMessage: '任务列表暂不可用' }
+        return { items: [{ id: 7, created_at: '2026-11-21T12:30:05' }], total: 1, page: 0, size: 20 }
+      },
+      summary: async () => {
+        if (failSummary) throw { statusMessage: '汇总暂不可用' }
+        return { pending: 1, failed: 0, needs_replay: 0, dead: 0 }
+      },
+    },
+    expose: 'loadTasks, tasks, summary, listError, summaryError',
+  })
+  t.after(page.stop)
+  await page.loadTasks()
+  assert.equal(page.tasks.value[0].created_at, '2026-11-21T12:30:05')
+  assert.match(page.summaryError.value, /汇总暂不可用/)
+  assert.equal(page.listError.value, '')
+  failSummary = false
+  await page.loadTasks()
+  assert.match(page.listError.value, /任务列表暂不可用/)
+  assert.equal(page.summary.value.pending, 1)
+  assert.equal(page.summaryError.value, '')
+})
+
+test('pending retry blocks repeat submission while the form validates', async t => {
+  const validation = deferred(), response = deferred()
+  let requests = 0
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      retry: async () => { requests++; return response.promise },
+      list: async () => ({ items: [], total: 0, page: 0, size: 20 }),
+      summary: async () => ({ pending: 1, failed: 0, needs_replay: 0, dead: 0 }),
+    },
+    expose: 'openRetry, retryForm, retryFormRef, submitRetry, retryLoading',
+  })
+  t.after(page.stop)
+  page.openRetry({ id: 7, status: 'NEEDS_REPLAY' })
+  page.retryForm.reason = 'a'
+  page.retryFormRef.value = { validate: () => validation.promise }
+  const first = page.submitRetry(), second = page.submitRetry()
+  validation.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  const requestCount = requests
+  response.resolve({ id: 7, status: 'PENDING', attempts: 0 })
+  await Promise.all([first, second])
+  assert.equal(requestCount, 1)
+  assert.equal(page.retryLoading.value, false)
+})
+
+test('templates expose reconciliation and refund-task guidance without manual controls or payload', () => {
+  const orderPage = readFileSync(new URL('pages/orders/index.vue', root), 'utf8')
+  const taskPage = readFileSync(new URL('pages/payment-tasks/index.vue', root), 'utf8')
+  const layout = readFileSync(new URL('layouts/default.vue', root), 'utf8')
+  assert.doesNotMatch(orderPage, /manualOrderStatus|updateManualOrderStatus|保存最终状态/)
+  assert.match(orderPage, /核验并同步收款结果/)
+  assert.match(orderPage, /paymentStatus\.provider/)
+  assert.match(orderPage, /paymentStatus\.amount_matches_order/)
+  assert.match(orderPage, /退款申请已提交，请勿重复申请/)
+  assert.match(orderPage, /openPaymentTasks\(selectedOrder\)/)
+  assert.doesNotMatch(taskPage, /\bpayload\b/)
+  assert.match(taskPage, /必填，去除首尾空白后为 1–200 个字符/)
+  assert.match(layout, /key: 'payment-tasks'/)
+})

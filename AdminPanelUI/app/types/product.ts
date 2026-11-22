@@ -6,6 +6,7 @@ export type ProductSortBy = 'CREATED_AT' | 'UPDATED_AT' | 'NAME' | 'PRICE' | 'ST
 
 export interface ProductType {
   id: number
+  version: number
   code: string
   name: string
   description?: string | null
@@ -15,6 +16,7 @@ export interface ProductType {
 
 export interface AttributeDefinition {
   id: number
+  version: number
   code: string
   name: string
   scope: AttributeScope
@@ -30,6 +32,7 @@ export interface AttributeDefinition {
 
 export interface ProductCategory {
   id: number
+  version: number
   code: string
   name: string
   description?: string | null
@@ -72,6 +75,7 @@ export interface ProductVariant {
 
 export interface Product {
   id: number
+  version: number
   productType: string
   productTypeId: number
   categoryId?: number | null
@@ -99,13 +103,14 @@ export interface ProductVariantMutation {
   size?: string | null
   color: string
   price: string
-  warehouseVolume: number
+  warehouseVolume: string
   status: VariantStatus
-  displayOrder: number
+  displayOrder: string
   attributes: ProductAttribute[]
 }
 
 export interface ProductMutation {
+  version?: number
   productTypeId: number
   categoryId?: number | null
   name: string
@@ -142,14 +147,16 @@ export interface ProductPage {
 }
 
 export interface ProductTypeMutation {
+  version?: number
   code: string
   name: string
   description?: string | null
   active: boolean
-  displayOrder: number
+  displayOrder: string
 }
 
 export interface AttributeDefinitionMutation {
+  version?: number
   code: string
   name: string
   scope: AttributeScope
@@ -157,17 +164,18 @@ export interface AttributeDefinitionMutation {
   required: boolean
   filterable: boolean
   allowedValues: string[]
-  maxLength?: number | null
-  displayOrder: number
+  maxLength?: string | null
+  displayOrder: string
   active: boolean
 }
 
 export interface ProductCategoryMutation {
+  version?: number
   code: string
   name: string
   description?: string | null
   parentId?: number | null
-  displayOrder: number
+  displayOrder: string
   status: ProductStatus
 }
 
@@ -194,4 +202,20 @@ export interface StockAdjustmentResponse {
   variantId: number
   adjustment: number
   warehouseVolume: number
+}
+
+export interface StockAdjustment {
+  id: number
+  variantId: number
+  operatorId: number
+  reason: string
+  adjustment: number
+  stockBefore: number
+  stockAfter: number
+  createdAt: string
+}
+
+export interface StockAdjustmentPage {
+  list: StockAdjustment[]
+  pagination: ProductPage['pagination']
 }

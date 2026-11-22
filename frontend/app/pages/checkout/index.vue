@@ -1,19 +1,23 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
+  CheckoutCurrency,
   CustomerAddress,
-  CustomerCart,
   CustomerOrder,
   CustomerOrderCheckout,
-  CustomerOrderStatus,
-  CustomerPlaceOrderInput
+  CustomerOrderQuote,
+  CustomerPaymentOption,
+  CustomerPlaceOrderInput,
+  CustomerQuoteInput
 } from '~/types/customer-account'
+import type { OrderCheckoutSessionContext } from '~/composables/useOrderCheckoutSession'
 import {
   customerRequestDetails,
   customerRequestMessage,
   useCustomerAccountApi
 } from '~/composables/useCustomerAccountApi'
-import { formatAddressLine, parseProductSnapshot } from '~/utils/customer-display'
+import { customerCanPayOrder, customerPaymentResultState, formatAddressLine, parseProductSnapshot } from '~/utils/customer-display'
+import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteMatches, isMobilePaymentDevice, shouldRequoteOrder } from '~/utils/customer-payment'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -24,10 +28,13 @@ type CheckoutLine = {
   image: string | null
   quantity: number
   lineTotal: number | string | null
+  unitPrice: number | string | null
 }
 
-const SUCCESS_STATUSES = new Set<CustomerOrderStatus>(['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'])
-const CONSUMED_KEY_STATUSES = new Set([403, 409, 429])
+const paymentOptions = [
+  { currency: 'USD', payment_provider: 'stripe' },
+  { currency: 'CNY', payment_provider: 'alipay' }
+] as const satisfies readonly CustomerPaymentOption[]
 
 const api = useCustomerAccountApi()
 const session = useCustomerSession()
@@ -40,26 +47,62 @@ useHead(() => ({
   meta: [{ name: 'description', content: t('checkoutPage.seoDescription') }]
 }))
 
-const cart = ref<CustomerCart | null>(null)
+const customerCart = useCustomerCart()
 const addresses = ref<CustomerAddress[]>([])
 const selectedAddressId = ref('')
 const clientMessage = ref('')
 const pendingOrder = ref<CustomerOrder | null>(null)
+const pendingSubmission = ref<OrderCheckoutSessionContext | null>(null)
+const selectedCurrency = ref<CheckoutCurrency>('USD')
+const mobile = ref(false)
+const quote = ref<CustomerOrderQuote | null>(null)
+const quoteKey = ref('')
+const availableOptions = ref<CustomerPaymentOption[]>([])
+const isQuoting = ref(false)
+const quoteError = ref('')
+const quoteNeedsReview = ref(false)
 const isLoading = ref(true)
+const preparationFailed = ref(false)
 const isSubmitting = ref(false)
 const requestError = ref('')
-const lastCheckoutUrl = ref('')
+const hasOpenedPayment = ref(false)
 const retryAvailableAt = ref<number | null>(null)
 const now = ref(Date.now())
 let clockTimer: ReturnType<typeof setInterval> | null = null
+let quoteRequest = 0
 
-const currency = computed(() => pendingOrder.value?.currency || 'USD')
-const cartItems = computed(() => cart.value?.items || [])
+const cartItems = computed(() => customerCart.selectedItems.value)
 const hasUnavailableItems = computed(() => cartItems.value.some(item => !item.purchasable || item.stock <= 0 || item.quantity > item.stock))
 const exceedsOrderLineLimit = computed(() => !pendingOrder.value && cartItems.value.length > 10)
 const selectedAddress = computed(() => addresses.value.find(address => address.id === selectedAddressId.value) || null)
+const quoteInput = computed<CustomerQuoteInput | null>(() => {
+  if (isLoading.value || preparationFailed.value || pendingOrder.value || pendingSubmission.value || !selectedAddress.value
+    || !cartItems.value.length || hasUnavailableItems.value || exceedsOrderLineLimit.value) return null
+  return {
+    variant_ids: cartItems.value.map(item => item.variant_id),
+    quantities: cartItems.value.map(item => item.quantity),
+    address_id: selectedAddress.value.id,
+    currency: selectedCurrency.value,
+    mobile: mobile.value
+  }
+})
+const quoteInputKey = computed(() => quoteInput.value ? JSON.stringify(quoteInput.value) : '')
+const currentQuote = computed(() => pendingSubmission.value?.submission?.quote
+  ?? (quoteInputKey.value && quoteKey.value === quoteInputKey.value ? quote.value : null))
+const quoteExpiry = computed(() => !pendingSubmission.value && currentQuote.value
+  ? customerPaymentDeadline(currentQuote.value.expires_at)
+  : null)
+const pricedOrder = computed(() => pendingOrder.value ?? currentQuote.value)
+const currency = computed(() => pricedOrder.value?.currency ?? selectedCurrency.value)
+const provider = computed(() => pendingOrder.value
+  ? customerOrderPaymentProvider(pendingOrder.value)
+  : currentQuote.value?.payment_provider ?? (selectedCurrency.value === 'CNY' ? 'alipay' : 'stripe'))
+const providerName = computed(() => t(`customerPayment.provider.${provider.value}`))
+const isOrderLocked = computed(() => Boolean(pendingOrder.value || pendingSubmission.value || isSubmitting.value))
 const paymentDeadline = computed(() => pendingOrder.value?.expires_at || null)
-const isExpired = computed(() => Boolean(paymentDeadline.value && new Date(paymentDeadline.value).getTime() <= now.value))
+const isPaymentProcessing = computed(() => pendingOrder.value?.payment_status === 'PROCESSING')
+const isCancellationPending = computed(() => Boolean(pendingOrder.value?.payment_cancellation_pending))
+const isExpired = computed(() => Boolean(customerCanPayOrder(pendingOrder.value) && customerPaymentDeadline(paymentDeadline.value) <= now.value))
 const retrySeconds = computed(() => retryAvailableAt.value
   ? Math.max(0, Math.ceil((retryAvailableAt.value - now.value) / 1000))
   : 0)
@@ -74,32 +117,36 @@ const lines = computed<CheckoutLine[]>(() => {
         detail: snapshot.color || t('checkoutPage.pieceFallback'),
         image: snapshot.image,
         quantity: item.quantity,
-        lineTotal: item.line_total
+        lineTotal: item.line_total,
+        unitPrice: item.unit_price
       }
     })
   }
 
-  return cartItems.value.map(item => ({
-    key: `cart-${item.id}`,
-    name: item.name,
-    detail: [item.color, item.size || item.top_size, item.bottom_size].filter(Boolean).join(' / ') || t('checkoutPage.pieceFallback'),
-    image: item.primary_image,
-    quantity: item.quantity,
-    lineTotal: item.line_total
-  }))
+  return cartItems.value.map(item => {
+    const quotedItem = currentQuote.value?.items?.find(quoted => quoted.variant_id === item.variant_id && quoted.quantity === item.quantity)
+    return {
+      key: `cart-${item.id}`,
+      name: item.name,
+      detail: [item.color, item.size || item.top_size, item.bottom_size].filter(Boolean).join(' / ') || t('checkoutPage.pieceFallback'),
+      image: item.primary_image,
+      quantity: item.quantity,
+      lineTotal: quotedItem?.line_total ?? null,
+      unitPrice: quotedItem?.unit_price ?? null
+    }
+  })
 })
 
-const subtotal = computed(() => pendingOrder.value?.items_subtotal ?? cart.value?.subtotal ?? 0)
-const shippingFee = computed(() => pendingOrder.value?.shipping_fee ?? 0)
-const taxAmount = computed(() => pendingOrder.value?.tax_amount ?? 0)
-const total = computed(() => pendingOrder.value?.total_amount ?? cart.value?.subtotal ?? 0)
 const canPay = computed(() => Boolean(
   !isLoading.value
+  && !preparationFailed.value
   && !isSubmitting.value
+  && !customerCart.isBusy.value
   && retrySeconds.value === 0
-  && lines.value.length
   && !isExpired.value
-  && (pendingOrder.value || (selectedAddress.value && !hasUnavailableItems.value && !exceedsOrderLineLimit.value))
+  && (pendingOrder.value
+    ? customerCanPayOrder(pendingOrder.value)
+    : pendingSubmission.value?.submission || (quoteExpiry.value !== null && quoteExpiry.value > now.value && !isQuoting.value))
 ))
 
 const retryLabel = computed(() => {
@@ -109,14 +156,20 @@ const retryLabel = computed(() => {
 })
 
 const payButtonLabel = computed(() => {
-  if (isSubmitting.value) return t('checkoutPage.preparingStripe')
+  if (isCancellationPending.value) return t('customerPayment.cancelling')
+  if (isPaymentProcessing.value) return t('orderStatus.PROCESSING')
+  if (isSubmitting.value) return t('customerPayment.opening', { provider: providerName.value })
   if (retrySeconds.value > 0) return t('checkoutPage.retryIn', { time: retryLabel.value })
-  return pendingOrder.value ? t('checkoutPage.continueStripe') : t('checkoutPage.placeOrder')
+  if (pendingOrder.value) return t('customerPayment.continue', { provider: providerName.value })
+  if (pendingSubmission.value) return t('customerPayment.retryOrder')
+  return currentQuote.value
+    ? t('customerPayment.confirmAmount', { amount: `${formatMoney(currentQuote.value.total_amount, currency.value)} ${currency.value}` })
+    : t('customerPayment.confirm')
 })
 
 const deadlineLabel = computed(() => {
   if (!paymentDeadline.value) return ''
-  const remainingSeconds = Math.max(0, Math.floor((new Date(paymentDeadline.value).getTime() - now.value) / 1000))
+  const remainingSeconds = Math.max(0, Math.floor((customerPaymentDeadline(paymentDeadline.value) - now.value) / 1000))
   const minutes = Math.floor(remainingSeconds / 60)
   const seconds = remainingSeconds % 60
   return `${minutes}:${seconds.toString().padStart(2, '0')}`
@@ -126,6 +179,51 @@ function addressLabel(address: CustomerAddress) {
   return address.label?.trim() || (address.is_default ? t('checkoutPage.defaultAddress') : t('checkoutPage.deliveryAddress'))
 }
 
+function optionAvailable(option: CustomerPaymentOption) {
+  return availableOptions.value.some(available => available.currency === option.currency
+    && available.payment_provider === option.payment_provider)
+}
+
+async function refreshQuote() {
+  const input = quoteInput.value
+  const key = quoteInputKey.value
+  const request = ++quoteRequest
+  quote.value = null
+  quoteError.value = ''
+  isQuoting.value = Boolean(input)
+  if (!input) return
+
+  try {
+    const result = await api.quoteOrder(input)
+    if (request !== quoteRequest || key !== quoteInputKey.value) return
+    availableOptions.value = result.available_options ?? []
+    if (!customerQuoteMatches(result, input)) {
+      quoteError.value = t('customerPayment.quoteUnavailable')
+      return
+    }
+    quote.value = result
+    quoteKey.value = key
+  } catch (error: unknown) {
+    if (request !== quoteRequest || key !== quoteInputKey.value) return
+    const failure = customerRequestDetails(error, t('customerPayment.quoteUnavailable'))
+    if (input.currency === 'CNY' && failure.status === 409) {
+      availableOptions.value = availableOptions.value.filter(option => option.currency !== 'CNY')
+      quoteError.value = failure.message
+    } else {
+      quoteError.value = failure.message
+    }
+  } finally {
+    if (request === quoteRequest) isQuoting.value = false
+  }
+}
+
+watch(quoteInputKey, () => { void refreshQuote() })
+watch(now, (time) => {
+  if (quoteExpiry.value === null || quoteExpiry.value > time || isSubmitting.value) return
+  quoteNeedsReview.value = true
+  void refreshQuote()
+})
+
 async function loadCheckout() {
   const userId = await session.requireSignIn()
   if (!userId) {
@@ -134,125 +232,170 @@ async function loadCheckout() {
   }
 
   isLoading.value = true
+  preparationFailed.value = false
   requestError.value = ''
   try {
-    const [cartResult, addressResult] = await Promise.all([
-      api.getCart(),
+    const [, addressResult] = await Promise.all([
+      customerCart.refresh(true),
       api.getAddresses()
     ])
-    cart.value = cartResult
     addresses.value = addressResult.list
     selectedAddressId.value = addressResult.list.find(address => address.is_default)?.id || addressResult.list[0]?.id || ''
 
     const storedContext = checkoutSession.read()
     if (storedContext?.orderNo) {
       const order = await api.getOrder(storedContext.orderNo)
-      if (order.status === 'PENDING_PAYMENT') {
+      if (order.payment_cancellation_pending) {
         pendingOrder.value = order
-      } else if (SUCCESS_STATUSES.has(order.status)) {
+      } else if (order.status === 'CANCELLED' || order.status === 'DELETED') {
+        checkoutSession.clear(order.order_no)
+      } else if (order.status === 'PENDING_PAYMENT') {
+        pendingOrder.value = order
+      } else if (customerPaymentResultState(order) !== 'pending') {
+        checkoutSession.clear(order.order_no)
         await navigateTo(`/orders/${encodeURIComponent(order.order_no)}/payment/result`)
       } else {
         checkoutSession.clear(order.order_no)
       }
+    } else if (storedContext?.submission) {
+      pendingSubmission.value = storedContext
+      const input = storedContext.submission.input
+      selectedCurrency.value = storedContext.submission.quote.currency
+      selectedAddressId.value = input.address_id
+      clientMessage.value = input.client_message ?? ''
     }
   } catch (error: unknown) {
+    preparationFailed.value = true
     requestError.value = customerRequestMessage(error, t('checkoutPage.errors.prepare'))
   } finally {
     isLoading.value = false
   }
 }
 
-async function openStripeCheckout() {
+async function openPaymentCheckout() {
+  now.value = Date.now()
   if (!canPay.value || import.meta.server) return
 
-  const paymentWindow = window.open('/checkout/redirecting', '_blank')
-  if (!paymentWindow) {
+  const sameTab = mobile.value && provider.value === 'alipay'
+  const paymentWindow = sameTab ? null : window.open('/checkout/redirecting', '_blank')
+  if (!sameTab && !paymentWindow) {
     requestError.value = t('checkoutPage.errors.popup')
     toast.add({ title: t('checkoutPage.errors.popupTitle'), description: requestError.value, color: 'warning' })
     return
   }
   try {
-    paymentWindow.opener = null
-  } catch {
-    // The tab can still be redirected even when the browser prevents changing opener.
-  }
+    if (paymentWindow) paymentWindow.opener = null
+  } catch {}
 
   isSubmitting.value = true
   requestError.value = ''
-  lastCheckoutUrl.value = ''
+  hasOpenedPayment.value = false
+  let checkoutSelection: ReturnType<typeof customerCart.beginCheckout> | null = null
 
   try {
-    let context = checkoutSession.read()
     let order = pendingOrder.value
 
     if (!order) {
-      if (!selectedAddress.value) throw new Error(t('checkoutPage.errors.selectAddress'))
-      const orderInput: CustomerPlaceOrderInput = {
-        variant_ids: cartItems.value.map(item => item.variant_id),
-        quantities: cartItems.value.map(item => item.quantity),
-        address_id: selectedAddress.value.id,
-        client_message: clientMessage.value.trim() || undefined
-      }
-      let ambiguousRetries = 0
-      let invalidKeyRetries = 0
-
-      while (!order) {
-        if (!context?.idempotencyKey || context.orderNo) {
-          const issued = await api.issueOrderIdempotencyKey()
-          context = {
-            customerId: session.userId.value!,
-            idempotencyKey: issued.idempotency_key,
-            orderNo: null,
-            startedAt: new Date().toISOString()
-          }
-          checkoutSession.write(context)
+      let context = pendingSubmission.value
+      if (!context?.submission) {
+        const purchaseQuote = currentQuote.value
+        const selection = quoteInput.value
+        if (!purchaseQuote || !selection) return
+        checkoutSelection = customerCart.beginCheckout()
+        const input: CustomerPlaceOrderInput = {
+          variant_ids: selection.variant_ids,
+          quantities: selection.quantities,
+          address_id: selection.address_id,
+          client_message: clientMessage.value.trim() || undefined,
+          currency: purchaseQuote.currency,
+          quote_id: purchaseQuote.quote_id
         }
+          const issued = await api.issueOrderIdempotencyKey()
+        if (!customerCart.isCurrent(checkoutSelection)) return
+          if (!customerQuoteMatches(purchaseQuote, selection)) {
+            quoteNeedsReview.value = true
+            void refreshQuote()
+            return
+          }
+        context = {
+          customerId: checkoutSelection.customerId!,
+          idempotencyKey: issued.idempotency_key,
+          orderNo: null,
+          startedAt: new Date().toISOString(),
+          submission: { input, quote: purchaseQuote }
+        }
+        checkoutSession.write(context)
+      }
 
-        const orderContext = context
+      if (!context.submission || session.userId.value !== context.customerId) return
+      const orderInput = context.submission.input
+      let uncertain = Boolean(pendingSubmission.value)
+      pendingSubmission.value = context
+
+      for (let attempt = 0; ; attempt += 1) {
         try {
-          order = await api.placeOrder(orderInput, orderContext.idempotencyKey)
+          order = await api.placeOrder(orderInput, context.idempotencyKey)
+          break
         } catch (error: unknown) {
+          if (session.userId.value !== context.customerId) return
           const failure = customerRequestDetails(error)
-          if ((failure.transportFailure || failure.status >= 500) && ambiguousRetries < 1) {
-            ambiguousRetries += 1
-            continue
+          if (failure.transportFailure || failure.status >= 500) {
+            uncertain = true
+            if (attempt === 0 && session.userId.value === context.customerId) continue
           }
 
-          if (CONSUMED_KEY_STATUSES.has(failure.status)) {
-            checkoutSession.clear()
-            context = null
+          if (failure.status === 409 && failure.retryAfterSeconds) {
+            throw error
           }
-          if (failure.status === 403 && failure.message.includes('幂等键') && invalidKeyRetries < 1) {
-            ambiguousRetries = 0
-            invalidKeyRetries += 1
-            continue
+          if (shouldRequoteOrder(failure.status, failure.message)) {
+            pendingSubmission.value = null
+            checkoutSession.clear()
+            quote.value = null
+            quoteNeedsReview.value = true
+            return
+          }
+          if (!uncertain && failure.status !== 409) {
+            pendingSubmission.value = null
+            checkoutSession.clear()
           }
           throw error
         }
       }
 
-      if (!context) throw new Error(t('checkoutPage.errors.sessionUnavailable'))
-      context = { ...context, orderNo: order.order_no }
-      checkoutSession.write(context)
+      if (session.userId.value !== context.customerId) return
+      checkoutSession.write({ ...context, orderNo: order.order_no, submission: undefined })
       pendingOrder.value = order
+      pendingSubmission.value = null
+      quoteNeedsReview.value = false
 
-      if (SUCCESS_STATUSES.has(order.status)) {
-        if (!paymentWindow.closed) paymentWindow.close()
-        checkoutSession.clear(order.order_no)
+      if (customerPaymentResultState(order) !== 'pending') {
+        if (order.status !== 'PENDING_PAYMENT') checkoutSession.clear(order.order_no)
         await navigateTo(`/orders/${encodeURIComponent(order.order_no)}/payment/result`)
         return
       }
-      if (order.status !== 'PENDING_PAYMENT') {
-        checkoutSession.clear(order.order_no)
+      if (!customerCanPayOrder(order)) {
         throw new Error(t('checkoutPage.errors.orderState', { orderNo: order.order_no }))
       }
     }
 
+    // Refresh an existing order before reopening checkout; an async payment may have
+    // started in another tab while this page was left open.
+    const payment = await api.getOrderPayment(order.order_no)
+    order.status = payment.status
+    order.payment_status = payment.payment_status
+    order.expires_at = payment.expires_at
+    order.payment_cancellation_pending = payment.payment_cancellation_pending
+    if (!customerCanPayOrder(payment) || !(customerPaymentDeadline(payment.expires_at) > Date.now())) {
+      if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(order.order_no)
+      await navigateTo(`/orders/${encodeURIComponent(order.order_no)}/payment/result`)
+      return
+    }
+
     let checkout: CustomerOrderCheckout | null = null
-    let checkoutError: unknown = new Error(t('checkoutPage.errors.stripeUnavailable'))
+    let checkoutError: unknown = new Error(t('checkoutPage.errors.open'))
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        checkout = await api.openOrderCheckout(order.order_no)
+        checkout = await api.openOrderCheckout(order.order_no, mobile.value)
         break
       } catch (error: unknown) {
         checkoutError = error
@@ -265,35 +408,31 @@ async function openStripeCheckout() {
     if (!checkout) {
       try {
         const payment = await api.getOrderPayment(order.order_no)
-        if (SUCCESS_STATUSES.has(payment.status)) {
-          if (!paymentWindow.closed) paymentWindow.close()
-          checkoutSession.clear(order.order_no)
+        if (!customerCanPayOrder(payment)) {
+          if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(order.order_no)
           await navigateTo(`/orders/${encodeURIComponent(order.order_no)}/payment/result`)
           return
-        }
-        if (payment.status === 'CANCELLED' || payment.status === 'DELETED') {
-          checkoutSession.clear(order.order_no)
         }
       } catch {
         // Preserve the checkout error when the status fallback is also unavailable.
       }
       throw checkoutError
     }
-    if (checkout.order_no !== order.order_no || checkout.status !== 'PENDING_PAYMENT') {
-      throw new Error(t('checkoutPage.errors.unexpectedState'))
+    const target = customerCheckoutTarget(checkout, order)
+    if (!target) throw new Error(t('checkoutPage.errors.invalidLink'))
+    if (sameTab) {
+      window.location.assign(target)
+      return
     }
-    const target = new URL(checkout.checkout_url)
-    if (target.protocol !== 'https:') throw new Error(t('checkoutPage.errors.invalidLink'))
-
-    lastCheckoutUrl.value = target.toString()
-    paymentWindow.location.replace(target.toString())
+    if (!paymentWindow || paymentWindow.closed) throw new Error(t('checkoutPage.errors.popup'))
+    paymentWindow.location.replace(target)
+    hasOpenedPayment.value = true
     toast.add({
-      title: t('checkoutPage.notices.openedTitle'),
-      description: t('checkoutPage.notices.openedDescription', { orderNo: order.order_no }),
-      color: 'success'
+      title: t('customerPayment.opened', { provider: providerName.value }),
+      description: t('customerPayment.openedOrder', { orderNo: order.order_no }),
+      color: 'info'
     })
   } catch (error: unknown) {
-    if (!paymentWindow.closed) paymentWindow.close()
     const failure = customerRequestDetails(error, t('checkoutPage.errors.open'))
     const retryDelay = failure.retryAfterSeconds ?? 0
     const hasRetryDelay = retryDelay > 0
@@ -308,16 +447,20 @@ async function openStripeCheckout() {
       color: hasRetryDelay ? 'warning' : 'error'
     })
   } finally {
+    if (!hasOpenedPayment.value && paymentWindow && !paymentWindow.closed) paymentWindow.close()
+    if (checkoutSelection) customerCart.endCheckout(checkoutSelection)
     isSubmitting.value = false
   }
 }
 
 onMounted(() => {
+  mobile.value = isMobilePaymentDevice()
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   void loadCheckout()
 })
 
 onBeforeUnmount(() => {
+  quoteRequest += 1
   if (clockTimer) clearInterval(clockTimer)
 })
 </script>
@@ -356,7 +499,8 @@ onBeforeUnmount(() => {
         <div v-if="requestError" class="checkout-notice error" role="alert">
           <UIcon name="i-lucide-circle-alert" />
           <span>{{ requestError }}</span>
-          <button type="button" :aria-label="t('checkoutPage.dismiss')" @click="requestError = ''"><UIcon name="i-lucide-x" /></button>
+          <button v-if="preparationFailed" type="button" @click="loadCheckout">{{ t('paymentPage.result.checkAgain') }}</button>
+          <button v-else type="button" :aria-label="t('checkoutPage.dismiss')" @click="requestError = ''"><UIcon name="i-lucide-x" /></button>
         </div>
 
         <div v-if="retrySeconds > 0" class="checkout-notice waiting" role="status">
@@ -364,9 +508,20 @@ onBeforeUnmount(() => {
           <span><strong>{{ t('checkoutPage.rateLimitedTitle') }}</strong> {{ t('checkoutPage.rateLimitedCopy', { time: retryLabel }) }}</span>
         </div>
 
-        <div v-if="pendingOrder" class="checkout-notice reserved" role="status">
+        <div v-if="pendingOrder && (isPaymentProcessing || isCancellationPending)" class="checkout-notice waiting" role="status">
+          <UIcon name="i-lucide-hourglass" />
+          <span v-if="isCancellationPending">{{ t('customerPayment.cancellationPending') }}</span>
+          <span v-else><strong>{{ t('orderStatus.PROCESSING') }}</strong> {{ t('paymentPage.result.processingMessage') }}</span>
+          <NuxtLink :to="`/orders/${encodeURIComponent(pendingOrder.order_no)}/payment/result`">{{ t('paymentPage.result.checkAgain') }}</NuxtLink>
+        </div>
+        <div v-else-if="pendingOrder" class="checkout-notice reserved" role="status">
           <UIcon name="i-lucide-timer" />
-          <span><strong>Order {{ pendingOrder.order_no }} is reserved.</strong> Complete payment within {{ deadlineLabel }}.</span>
+          <span>{{ t('customerPayment.reserved', { orderNo: pendingOrder.order_no, time: deadlineLabel }) }}</span>
+        </div>
+        <div v-else-if="pendingSubmission && !isSubmitting" class="checkout-notice waiting" role="status">
+          <UIcon name="i-lucide-hourglass" />
+          <span>{{ t('customerPayment.retryExisting') }}</span>
+          <NuxtLink to="/account/orders">{{ t('customerPayment.viewOrders') }}</NuxtLink>
         </div>
 
         <section class="checkout-section">
@@ -401,7 +556,7 @@ onBeforeUnmount(() => {
               class="address-option"
               :class="{ selected: selectedAddressId === address.id }"
             >
-              <input v-model="selectedAddressId" type="radio" name="delivery-address" :value="address.id">
+              <input v-model="selectedAddressId" type="radio" name="delivery-address" :value="address.id" :disabled="isOrderLocked">
               <span class="radio-mark"><UIcon name="i-lucide-check" /></span>
               <span class="address-copy">
                 <span class="address-title"><strong>{{ addressLabel(address) }}</strong><small v-if="address.is_default">{{ t('checkoutPage.default') }}</small></span>
@@ -430,7 +585,7 @@ onBeforeUnmount(() => {
               v-model="clientMessage"
               maxlength="500"
               rows="4"
-              :disabled="Boolean(pendingOrder)"
+              :disabled="isOrderLocked"
               :placeholder="t('checkoutPage.notePlaceholder')"
             />
           </label>
@@ -440,7 +595,29 @@ onBeforeUnmount(() => {
       <aside class="order-summary">
         <div class="summary-heading">
           <div><p>{{ t('checkoutPage.orderSection') }}</p><h2>{{ t('checkoutPage.orderSummary') }}</h2></div>
-          <NuxtLink v-if="!pendingOrder" to="/cart">{{ t('checkoutPage.editCart') }}</NuxtLink>
+          <NuxtLink v-if="!isOrderLocked" to="/cart">{{ t('checkoutPage.editCart') }}</NuxtLink>
+        </div>
+
+        <fieldset v-if="!pendingOrder && !pendingSubmission" class="payment-options" :disabled="isSubmitting">
+          <legend>{{ t('customerPayment.method') }}</legend>
+          <label v-for="option in paymentOptions" :key="option.currency" class="payment-option"
+                 :class="{ selected: selectedCurrency === option.currency }">
+            <input v-model="selectedCurrency" type="radio" name="payment-currency" :value="option.currency"
+                   :disabled="!optionAvailable(option) && option.currency !== selectedCurrency && option.currency !== 'USD'">
+            <span>{{ t(`customerPayment.provider.${option.payment_provider}`) }}</span>
+            <small>{{ option.currency }}</small>
+          </label>
+          <small v-if="availableOptions.length && !optionAvailable(paymentOptions[1])" class="payment-option-hint">
+            {{ t('customerPayment.alipayUnavailable') }}
+          </small>
+        </fieldset>
+        <div v-else class="fixed-payment">
+          <span>{{ t('customerPayment.method') }}</span>
+          <strong>{{ providerName }} · {{ currency }}</strong>
+          <template v-if="pendingOrder && customerCanPayOrder(pendingOrder)">
+            <small>{{ t('customerPayment.currencyLocked') }}</small>
+            <NuxtLink :to="`/orders/${encodeURIComponent(pendingOrder.order_no)}`">{{ t('paymentPage.result.viewOrder') }}</NuxtLink>
+          </template>
         </div>
 
         <div v-if="lines.length" class="checkout-lines">
@@ -450,21 +627,32 @@ onBeforeUnmount(() => {
               <span v-else>P°</span>
               <b>{{ line.quantity }}</b>
             </div>
-            <div class="line-copy"><strong>{{ line.name }}</strong><span>{{ line.detail }}</span></div>
-            <strong class="line-price">{{ formatMoney(line.lineTotal, currency) }}</strong>
+            <div class="line-copy">
+              <strong>{{ line.name }}</strong><span>{{ line.detail }}</span>
+              <span v-if="line.unitPrice != null">{{ t('orderDetail.each', { price: formatMoney(line.unitPrice, currency) }) }}</span>
+            </div>
+            <strong v-if="line.lineTotal != null" class="line-price">{{ formatMoney(line.lineTotal, currency) }}</strong>
           </article>
         </div>
-        <div v-else class="summary-empty">
+        <div v-else-if="!pricedOrder" class="summary-empty">
           <UIcon name="i-lucide-shopping-cart" />
           <strong>{{ t('checkoutPage.emptyTitle') }}</strong>
           <NuxtLink to="/collections/shop">{{ t('checkoutPage.returnToShop') }}</NuxtLink>
         </div>
 
-        <div v-if="lines.length" class="summary-totals">
-          <div><span>{{ t('checkoutPage.subtotal') }}</span><strong>{{ formatMoney(subtotal, currency) }}</strong></div>
-          <div><span>{{ t('checkoutPage.delivery') }}</span><strong>{{ Number(shippingFee) ? formatMoney(shippingFee, currency) : t('checkoutPage.complimentary') }}</strong></div>
-          <div v-if="Number(taxAmount)"><span>{{ t('checkoutPage.tax') }}</span><strong>{{ formatMoney(taxAmount, currency) }}</strong></div>
-          <div class="total-line"><span>{{ t('checkoutPage.total') }}</span><strong>{{ formatMoney(total, currency) }}</strong></div>
+        <div v-if="pricedOrder" class="summary-totals" aria-live="polite">
+          <div><span>{{ t('checkoutPage.subtotal') }}</span><strong>{{ formatMoney(pricedOrder.items_subtotal, currency) }}</strong></div>
+          <div><span>{{ t('checkoutPage.delivery') }}</span><strong>{{ formatMoney(pricedOrder.shipping_fee, currency) }}</strong></div>
+          <div><span>{{ t('checkoutPage.tax') }}</span><strong>{{ formatMoney(pricedOrder.tax_amount, currency) }}</strong></div>
+          <div v-if="Number(pricedOrder.discount_amount)"><span>{{ t('orderDetail.discount') }}</span><strong>−{{ formatMoney(pricedOrder.discount_amount, currency) }}</strong></div>
+          <div class="total-line"><span>{{ t('checkoutPage.total') }} ({{ currency }})</span><strong>{{ formatMoney(pricedOrder.total_amount, currency) }}</strong></div>
+        </div>
+        <div v-if="!isOrderLocked && (isQuoting || quoteNeedsReview)" class="quote-feedback" role="status">
+          {{ isQuoting ? t('customerPayment.quoting') : t('customerPayment.quoteChanged') }}
+        </div>
+        <div v-if="quoteError" class="summary-warning" role="alert">
+          <UIcon name="i-lucide-circle-alert" />
+          <div>{{ quoteError }} <button class="retry-quote" type="button" :disabled="isQuoting" @click="refreshQuote">{{ t('customerPayment.retryQuote') }}</button></div>
         </div>
 
         <div v-if="hasUnavailableItems && !pendingOrder" class="summary-warning">
@@ -477,18 +665,18 @@ onBeforeUnmount(() => {
           <UIcon name="i-lucide-clock-alert" /> {{ t('checkoutPage.expired') }}
         </div>
 
-        <button class="pay-button" type="button" :disabled="!canPay" @click="openStripeCheckout">
+        <button class="pay-button" type="button" :disabled="!canPay" @click="openPaymentCheckout">
           <UIcon :name="isSubmitting ? 'i-lucide-loader-circle' : 'i-lucide-lock-keyhole'" :class="{ spinning: isSubmitting }" />
           {{ payButtonLabel }}
           <UIcon v-if="!isSubmitting" name="i-lucide-arrow-up-right" />
         </button>
-        <a v-if="lastCheckoutUrl" class="payment-fallback" :href="lastCheckoutUrl" target="_blank" rel="noopener noreferrer">
-          {{ t('checkoutPage.openAgain') }} <UIcon name="i-lucide-external-link" />
-        </a>
+        <NuxtLink v-if="hasOpenedPayment && pendingOrder" class="payment-fallback" :to="`/orders/${encodeURIComponent(pendingOrder.order_no)}/payment/result`">
+          {{ t('customerPayment.awaitingConfirmation') }} · {{ t('paymentPage.result.checkAgain') }} <UIcon name="i-lucide-arrow-right" />
+        </NuxtLink>
 
         <div class="payment-trust">
           <span><UIcon name="i-lucide-shield-check" /> {{ t('checkoutPage.securePayment') }}</span>
-          <span><UIcon name="i-lucide-credit-card" /> {{ t('checkoutPage.stripeCheckout') }}</span>
+          <span><UIcon name="i-lucide-credit-card" /> {{ providerName }}</span>
         </div>
       </aside>
     </div>
@@ -583,6 +771,21 @@ onBeforeUnmount(() => {
 
 .order-summary { position: sticky; top: 18px; min-width: 0; }
 .summary-heading { justify-content: space-between; }
+.payment-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 16px; padding: 0; border: 0; }
+.payment-options legend { margin-bottom: 7px; padding: 0; color: var(--store-ink); font-size: 11px; font-weight: 600; }
+.payment-option { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 44px; padding: 7px 9px; border: 1px solid var(--store-line); color: var(--store-ink); cursor: pointer; font-size: 12px; }
+.payment-option small { margin-inline-start: auto; color: var(--store-muted); font-family: 'DM Mono', monospace; }
+.payment-option input { margin: 0; accent-color: var(--store-wine); }
+.payment-option.selected { border-color: var(--store-wine); background: #fff8f8; }
+.payment-option:focus-within { outline: 2px solid var(--store-wine); outline-offset: 2px; }
+.payment-option:has(input:disabled) { color: var(--store-muted); cursor: not-allowed; }
+.payment-option-hint { grid-column: 1 / -1; color: var(--store-muted); font-size: 11px; }
+.fixed-payment { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; padding: 12px 16px; color: var(--store-muted); font-size: 11px; }
+.fixed-payment strong { color: var(--store-ink); }
+.fixed-payment small { flex-basis: 100%; font-size: inherit; }
+.fixed-payment a, .retry-quote { color: var(--store-wine); text-decoration: underline; text-underline-offset: 2px; }
+.quote-feedback { margin: 8px 17px; color: var(--store-wine); font-size: 11px; }
+.retry-quote { border: 0; background: transparent; font: inherit; cursor: pointer; }
 .checkout-lines { max-height: 370px; overflow-y: auto; }
 .checkout-line { min-height: 83px; display: grid; grid-template-columns: 58px minmax(0, 1fr) auto; align-items: center; gap: 11px; padding: 11px 16px; border-bottom: 1px solid rgba(36,29,33,.1); box-sizing: border-box; }
 .line-image { position: relative; width: 58px; height: 66px; display: grid; place-items: center; color: var(--store-wine); background: var(--store-linen); font-family: 'Playfair Display', Georgia, serif; }

@@ -10,7 +10,9 @@ import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.security.core.context.SecurityContextHolder
 import top.foxball.shopmall.config.DevTokenManager
+import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.handler.AccessTokenExpiredException
+import top.foxball.shopmall.repository.UserRepository
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -21,7 +23,8 @@ import kotlin.test.assertTrue
 class JwtAuthenticationFilterTest {
     private val jwtService = JwtService("test-secret-with-at-least-thirty-two-bytes")
     private val devTokenManager = mock(DevTokenManager::class.java)
-    private val filter = JwtAuthenticationFilter(jwtService, devTokenManager)
+    private val userRepository = mock(UserRepository::class.java)
+    private val filter = JwtAuthenticationFilter(jwtService, devTokenManager, userRepository)
 
     @AfterTest
     fun clearSecurityContext() {
@@ -31,6 +34,7 @@ class JwtAuthenticationFilterTest {
     @Test
     fun `async dispatch restores administrator authentication from bearer token`() {
         `when`(devTokenManager.fixedTokenUserId(any(JwtService.Claims::class.java))).thenReturn(null)
+        `when`(userRepository.existsByIdAndEnabledTrueAndStatus(42L, Status.ACTIVE)).thenReturn(true)
         val accessToken = jwtService.issue(
             userId = 42,
             type = TokenType.ACCESS,

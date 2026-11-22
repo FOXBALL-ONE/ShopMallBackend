@@ -33,6 +33,13 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
     @Query("select s from Shipment s where s.id = :id")
     fun findByIdForUpdate(@Param("id") id: Long): Shipment?
 
+    @Query("select s.orderId from Shipment s where s.id = :id")
+    fun findOrderIdById(@Param("id") id: Long): Long?
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select s from Shipment s where s.orderId = :orderId order by s.id")
+    fun lockAllByOrderId(@Param("orderId") orderId: Long): List<Shipment>
+
     fun findAllByOrderIdOrderByCreatedAtAsc(orderId: Long): List<Shipment>
 
     fun findAllByOrderIdAndStatusNotOrderByCreatedAtAsc(

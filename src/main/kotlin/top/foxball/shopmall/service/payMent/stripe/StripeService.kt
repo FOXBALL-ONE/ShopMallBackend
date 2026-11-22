@@ -20,6 +20,7 @@ import com.stripe.net.RequestOptions
 import com.stripe.param.PaymentIntentCancelParams
 import com.stripe.param.PaymentIntentRetrieveParams
 import com.stripe.param.RefundCreateParams
+import com.stripe.param.RefundListParams
 import com.stripe.param.checkout.SessionCreateParams
 import org.springframework.stereotype.Service
 import top.foxball.shopmall.service.payMent.PaymentAmount
@@ -160,6 +161,19 @@ class StripeService(
         return stripeCall { stripeClient.v1().refunds().retrieve(providerRefundId) }.toPaymentRefund()
     }
 
+    /** 读取当前全部退款，而非用可能乱序的事件快照覆盖本地状态。 */
+    fun listPaymentRefunds(paymentIntentId: String): List<StripeRefundDetails> = stripeCall {
+        stripeClient.v1().refunds().list(
+            RefundListParams.builder().setPaymentIntent(paymentIntentId).setLimit(100L).build(),
+        ).autoPagingIterable().map { refund ->
+            check(refund.paymentIntent == paymentIntentId) { "Stripe refund belongs to a different payment" }
+            StripeRefundDetails(
+                refund = refund.toPaymentRefund(),
+                attemptKey = refund.metadata?.get("refundAttemptKey"),
+            )
+        }
+    }
+
     override fun parseWebhook(request: PaymentWebhookRequest): PaymentWebhookEvent {
         val signature = request.header("Stripe-Signature").singleOrNull()
             ?: throw PaymentProviderException(
@@ -221,6 +235,7 @@ class StripeService(
         rawStatus = status,
         failureCode = lastPaymentError?.code,
         failureMessage = lastPaymentError?.message,
+        amountReceived = amountReceived?.let { paymentAmount(it, currency) },
     )
 
     private fun Refund.toPaymentRefund(): PaymentRefund = PaymentRefund(
@@ -395,4 +410,9 @@ data class StripeCheckoutSession(
     val paymentStatus: String? = null,
     val amount: PaymentAmount? = null,
     val collectionStatus: PaymentStatus = PaymentStatus.UNKNOWN,
+)
+
+data class StripeRefundDetails(
+    val refund: PaymentRefund,
+    val attemptKey: String? = null,
 )

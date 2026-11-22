@@ -1,27 +1,29 @@
 <script setup lang="ts">
 import { Copy, Plus, Trash2 } from '@lucide/vue'
 import type { AttributeDefinition, ProductVariantMutation } from '~/types/product'
+import { attributeHint, MAX_VARIANTS } from '~/utils/product-input'
 
 const variants = defineModel<ProductVariantMutation[]>({ required: true })
 const props = defineProps<{ definitions: AttributeDefinition[] }>()
 
 function addVariant(source?: ProductVariantMutation) {
+  if (variants.value.length >= MAX_VARIANTS) return
   variants.value.push(source
     ? {
         ...source,
         id: undefined,
         sku: '',
-        warehouseVolume: 0,
-        attributes: source.attributes.map(attribute => ({ ...attribute })),
+        warehouseVolume: '0',
+        attributes: source.attributes.filter(attribute => props.definitions.some(definition => definition.active && definition.code === attribute.code)).map(attribute => ({ ...attribute })),
       }
     : {
         sku: '',
         size: null,
         color: '',
         price: '0.00',
-        warehouseVolume: 0,
+        warehouseVolume: '0',
         status: 'INACTIVE',
-        displayOrder: variants.value.length,
+        displayOrder: String(variants.value.length),
         attributes: [],
       })
 }
@@ -45,22 +47,18 @@ function setAttributeValue(variant: ProductVariantMutation, code: string, value:
   else variant.attributes.push({ code, value: normalized })
 }
 
-function numericValue(value: string): number | null {
-  if (!value.trim()) return null
-  const result = Number(value)
-  return Number.isFinite(result) ? result : null
-}
 </script>
 
 <template>
   <section class="variant-editor">
     <div class="variant-toolbar">
       <h3>SKU</h3>
-      <NButton size="small" type="primary" secondary @click="addVariant()">
+      <NButton size="small" type="primary" secondary :disabled="variants.length >= MAX_VARIANTS" @click="addVariant()">
         <template #icon><Plus :size="15" /></template>
         新增 SKU
       </NButton>
     </div>
+    <small class="field-hint">每个商品须有 1 至 200 个 SKU；SKU 编码不可重复，创建后不可修改。</small>
 
     <div class="variant-table-wrap">
       <table class="variant-table">
@@ -87,7 +85,7 @@ function numericValue(value: string): number | null {
                 <small class="field-hint">1–64 个字符；只允许字母、数字、点、下划线和连字符，首字符须为字母或数字。</small>
               </div>
             </td>
-            <td><NInput v-model:value="variant.size" maxlength="30" clearable placeholder="可空" /></td>
+            <td><div class="field-with-hint"><NInput v-model:value="variant.size" maxlength="30" clearable placeholder="可空" /><small class="field-hint">可空，最多 30 个字符。</small></div></td>
             <td>
               <div class="color-input">
                 <span class="color-swatch" :style="{ backgroundColor: variant.color }" />
@@ -105,8 +103,8 @@ function numericValue(value: string): number | null {
             </td>
             <td>
               <div class="field-with-hint">
-                <NInputNumber v-model:value="variant.warehouseVolume" :min="0" :precision="0" />
-                <small class="field-hint">必须为非负整数。</small>
+                <NInput v-model:value="variant.warehouseVolume" :readonly="variant.id != null" />
+                <small class="field-hint">{{ variant.id != null ? '已存 SKU 库存只读；请在商品列表的库存入口调账。' : '初始库存为 0 至 2147483647 的整数。' }}</small>
               </div>
             </td>
             <td>
@@ -114,8 +112,9 @@ function numericValue(value: string): number | null {
                 v-model:value="variant.status"
                 :options="[{ label: '启用', value: 'ACTIVE' }, { label: '停用', value: 'INACTIVE' }]"
               />
+              <small class="field-hint">选择启用或停用；上架商品至少有一个启用 SKU。</small>
             </td>
-            <td><NInputNumber v-model:value="variant.displayOrder" :min="0" :precision="0" /></td>
+            <td><div class="field-with-hint"><NInput v-model:value="variant.displayOrder" /><small class="field-hint">0 至 2147483647 的整数，数值越小越靠前。</small></div></td>
             <td v-for="definition in props.definitions" :key="definition.id">
               <NSelect
                 v-if="definition.valueType === 'ENUM'"
@@ -124,29 +123,32 @@ function numericValue(value: string): number | null {
                 clearable
                 @update:value="value => setAttributeValue(variant, definition.code, value)"
               />
-              <NSwitch
+              <NSelect
                 v-else-if="definition.valueType === 'BOOLEAN'"
-                :value="attributeValue(variant, definition.code) === 'true'"
+                :value="attributeValue(variant, definition.code) || null"
+                :options="[{ label: '是 (true)', value: 'true' }, { label: '否 (false)', value: 'false' }]"
+                placeholder="请选择是或否"
+                clearable
                 @update:value="value => setAttributeValue(variant, definition.code, value)"
               />
-              <NInputNumber
+              <NInput
                 v-else-if="definition.valueType === 'INTEGER' || definition.valueType === 'DECIMAL'"
-                :value="numericValue(attributeValue(variant, definition.code))"
-                :precision="definition.valueType === 'INTEGER' ? 0 : undefined"
+                :value="attributeValue(variant, definition.code)"
                 @update:value="value => setAttributeValue(variant, definition.code, value)"
               />
               <NInput
                 v-else
                 :value="attributeValue(variant, definition.code)"
-                :maxlength="definition.maxLength ?? 1000"
+                :maxlength="definition.maxLength ?? undefined"
                 @update:value="value => setAttributeValue(variant, definition.code, value)"
               />
+              <small class="field-hint">{{ attributeHint(definition) }}</small>
             </td>
             <td>
               <div class="variant-actions">
                 <NTooltip>
                   <template #trigger>
-                    <NButton quaternary circle aria-label="复制 SKU" @click="addVariant(variant)"><Copy :size="15" /></NButton>
+                    <NButton quaternary circle aria-label="复制 SKU" :disabled="variants.length >= MAX_VARIANTS" @click="addVariant(variant)"><Copy :size="15" /></NButton>
                   </template>
                   复制 SKU
                 </NTooltip>
@@ -157,6 +159,9 @@ function numericValue(value: string): number | null {
                   删除 SKU
                 </NTooltip>
               </div>
+              <small v-for="attribute in variant.attributes.filter(item => !props.definitions.some(definition => definition.code === item.code))" :key="attribute.code" class="field-hint">
+                历史属性（只读）：{{ attribute.code }} = {{ attribute.value }}
+              </small>
             </td>
           </tr>
         </tbody>

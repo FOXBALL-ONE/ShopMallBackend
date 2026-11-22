@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { CatalogProduct } from '~/data/catalog'
+import { catalogImages } from '~/utils/catalog-images'
 
 const props = withDefaults(defineProps<{
   product: CatalogProduct
@@ -15,13 +16,11 @@ const { formatMoney, t } = useStorefrontI18n()
 const isFavorite = ref(false)
 const videoRef = ref<HTMLVideoElement | null>(null)
 const videoPlaybackFailed = ref(false)
-const primaryImage = computed(() => props.product.images[0] || '/lingerie/hero-corset.jpg')
-const alternateImage = computed(() => props.product.images[1] || primaryImage.value)
+const images = computed(() => catalogImages(props.product))
+const primaryImage = computed(() => images.value[0] ?? { url: '/lingerie/hero-corset.jpg', alt_text: props.product.name })
+const alternateImage = computed(() => images.value[1] ?? primaryImage.value)
 const hoverVideoUrl = computed(() => props.enableHoverVideo ? props.product.video_url?.trim() || '' : '')
 const hasHoverVideo = computed(() => Boolean(hoverVideoUrl.value) && !videoPlaybackFailed.value)
-const primaryImageAlt = computed(() =>
-  props.product.image_details?.find(image => image.is_primary)?.alt_text || props.product.name
-)
 const displayColor = computed(() => props.product.color
   .split(/\s*\/\s*/)
   .map(value => value.trim().toLocaleLowerCase().replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toLocaleUpperCase()))
@@ -57,14 +56,14 @@ function handleVideoError() {
       <NuxtLink :to="`/product/${product.id}`" :aria-label="t('productCard.viewProduct', { name: product.name })">
         <img
           class="catalog-product-image catalog-primary-image"
-          :src="primaryImage"
-          :alt="primaryImageAlt"
+          :src="primaryImage.url"
+          :alt="primaryImage.alt_text || product.name"
           :loading="eager ? 'eager' : 'lazy'"
           :style="{ objectPosition: product.image_positions?.[0] || 'center' }"
         >
         <img
           class="catalog-product-image catalog-alternate-image"
-          :src="alternateImage"
+          :src="alternateImage.url"
           alt=""
           loading="lazy"
           :style="{ objectPosition: product.image_positions?.[1] || 'center' }"
@@ -74,7 +73,7 @@ function handleVideoError() {
           ref="videoRef"
           class="catalog-product-video"
           :src="hoverVideoUrl"
-          :poster="primaryImage"
+          :poster="primaryImage.url"
           muted
           loop
           playsinline
@@ -82,7 +81,7 @@ function handleVideoError() {
           aria-hidden="true"
           @error="handleVideoError"
         />
-        <span v-if="product.badge" class="catalog-product-badge" :class="{ sale: product.is_sale }">{{ product.badge }}</span>
+        <span v-if="product.badge" class="catalog-product-badge" :class="{ sale: product.is_sale }">{{ product.is_sale ? t('productCard.sale') : product.is_new ? t('productCard.new') : product.badge }}</span>
         <span class="catalog-quick-add">{{ t('productCard.viewDetails') }} <UIcon name="i-lucide-arrow-up-right" /></span>
       </NuxtLink>
 

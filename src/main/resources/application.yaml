@@ -236,3 +236,24 @@ stripe:
     endpoint-url: "${STRIPE_WEBHOOK_URL:${WEBHOOK_SECRET_SNAPSHOT_URL:}}"
   checkout:
     storefront-base-url: "${STOREFRONT_BASE_URL:http://localhost:8088}"
+
+alipay:
+  enabled: "${ALIPAY_ENABLED:false}"
+  checkout-enabled: "${ALIPAY_CHECKOUT_ENABLED:false}"
+  wap-enabled: "${ALIPAY_WAP_ENABLED:false}"
+  gateway-expiry-verified: "${ALIPAY_GATEWAY_EXPIRY_VERIFIED:false}"
+  app-id: "${ALIPAY_APP_ID:}"
+  seller-id: "${ALIPAY_SELLER_ID:}"
+  app-private-key: "${ALIPAY_APP_PRIVATE_KEY:}"
+  public-key: "${ALIPAY_PUBLIC_KEY:}"
+  gateway-url: "${ALIPAY_GATEWAY_URL:https://openapi.alipay.com/gateway.do}"
+  notify-url: "${ALIPAY_NOTIFY_URL:}"
+  storefront-base-url: "${STOREFRONT_BASE_URL:http://localhost:8088}"
+  usd-to-cny-rate-text: "${CHECKOUT_USD_TO_CNY_RATE:}"
+  connect-timeout-ms: "${ALIPAY_CONNECT_TIMEOUT_MS:3000}"
+  read-timeout-ms: "${ALIPAY_READ_TIMEOUT_MS:5000}"
+
+logging.level:
+  sdk.comm.err: "OFF"
+  sdk.biz.err: "OFF"
+  sdk.biz.info: "OFF"

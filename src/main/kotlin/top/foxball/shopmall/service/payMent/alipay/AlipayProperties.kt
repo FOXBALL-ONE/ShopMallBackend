@@ -1,0 +1,110 @@
+package top.foxball.shopmall.service.payMent.alipay
+
+import com.alipay.api.AlipayConfig
+import com.alipay.api.DefaultAlipayClient
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
+import org.springframework.boot.context.properties.ConfigurationProperties
+import org.springframework.boot.context.properties.EnableConfigurationProperties
+import org.springframework.context.annotation.Bean
+import org.springframework.context.annotation.Configuration
+import java.math.BigDecimal
+import java.net.URI
+import java.security.KeyFactory
+import java.security.interfaces.RSAKey
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
+import java.time.Clock
+import java.util.Base64
+
+@ConfigurationProperties("alipay")
+class AlipayProperties {
+    var enabled = false
+    var checkoutEnabled = false
+    var wapEnabled = false
+    var gatewayExpiryVerified = false
+    var appId = ""
+    var sellerId = ""
+    var storefrontBaseUrl: URI = URI.create("http://localhost:8088")
+    var usdToCnyRateText = ""
+    val usdToCnyRate: BigDecimal?
+        get() = usdToCnyRateText.trim().takeIf(DECIMAL_RATE::matches)
+            ?.toBigDecimalOrNull()?.takeIf { it.signum() > 0 && it < MAX_RATE_EXCLUSIVE }
+    var appPrivateKey = ""
+    var publicKey = ""
+    var gatewayUrl: URI = URI.create("https://openapi.alipay.com/gateway.do")
+    var notifyUrl: URI? = null
+    var connectTimeoutMs = 3000
+    var readTimeoutMs = 5000
+
+    companion object {
+        const val WEBHOOK_PATH = "/api/payments/alipay/webhook"
+        private val DECIMAL_RATE = Regex("[0-9]+(?:\\.[0-9]{1,8})?")
+        private val MAX_RATE_EXCLUSIVE = BigDecimal("1000000000000")
+    }
+}
+
+@Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(AlipayProperties::class)
+class AlipaySdkConfiguration {
+    @Bean
+    @ConditionalOnProperty(prefix = "alipay", name = ["enabled"], havingValue = "true")
+    fun alipayGateway(properties: AlipayProperties, clock: Clock): AlipayGateway {
+        require(properties.appId.matches(Regex("[0-9]{16}"))) { "ALIPAY_APP_ID must contain 16 digits" }
+        require(properties.sellerId.matches(Regex("2088[0-9]{12}"))) { "ALIPAY_SELLER_ID must be a 16-digit merchant PID starting with 2088" }
+        val gateway = properties.gatewayUrl
+        require(
+            gateway.isCleanHttps() && gateway.port == -1 && gateway.host in OFFICIAL_HOSTS &&
+                gateway.rawPath == "/gateway.do",
+        ) { "ALIPAY_GATEWAY_URL must be an official Alipay HTTPS gateway ending in /gateway.do" }
+        val notify = properties.notifyUrl
+        require(notify != null && notify.isCleanHttps() && notify.rawPath == AlipayProperties.WEBHOOK_PATH) {
+            "ALIPAY_NOTIFY_URL must be an HTTPS URL ending in ${AlipayProperties.WEBHOOK_PATH} with no query or fragment"
+        }
+        val storefront = properties.storefrontBaseUrl
+        val localStorefront = storefront.scheme == "http" && storefront.host in setOf("localhost", "127.0.0.1", "[::1]")
+        require(
+            (storefront.isCleanHttps() || localStorefront && storefront.hasCleanAuthority()) &&
+                storefront.normalize() == storefront,
+        ) { "STOREFRONT_BASE_URL must be a trusted HTTPS URL or a loopback HTTP URL with no query or fragment" }
+        require(properties.connectTimeoutMs > 0 && properties.readTimeoutMs > 0) {
+            "ALIPAY_CONNECT_TIMEOUT_MS and ALIPAY_READ_TIMEOUT_MS must be positive"
+        }
+        val privateKey = properties.appPrivateKey.filterNot(Char::isWhitespace)
+        val publicKey = properties.publicKey.filterNot(Char::isWhitespace)
+        val keyFactory = KeyFactory.getInstance("RSA")
+        require(runCatching {
+            val key = keyFactory.generatePrivate(PKCS8EncodedKeySpec(Base64.getDecoder().decode(privateKey))) as RSAKey
+            key.modulus.bitLength() >= 2048
+        }.getOrDefault(false)) { "ALIPAY_APP_PRIVATE_KEY must be a Base64 PKCS#8 RSA private key of at least 2048 bits" }
+        require(runCatching {
+            val key = keyFactory.generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(publicKey))) as RSAKey
+            key.modulus.bitLength() >= 2048
+        }.getOrDefault(false)) { "ALIPAY_PUBLIC_KEY must be a Base64 X.509 RSA public key of at least 2048 bits" }
+
+        val client = DefaultAlipayClient(AlipayConfig().apply {
+            serverUrl = gateway.toASCIIString()
+            appId = properties.appId
+            format = "json"
+            charset = ALIPAY_CHARSET
+            signType = ALIPAY_SIGN_TYPE
+            this.privateKey = privateKey
+            alipayPublicKey = publicKey
+            connectTimeout = properties.connectTimeoutMs
+            readTimeout = properties.readTimeoutMs
+            customizedHttpClient = AlipayHttpsTransport(gateway)
+        })
+        return AlipayGateway(client, properties, publicKey, clock)
+    }
+
+    private fun URI.isCleanHttps() = scheme == "https" && hasCleanAuthority()
+
+    private fun URI.hasCleanAuthority() =
+        host != null && rawUserInfo == null && rawQuery == null && rawFragment == null
+
+    private companion object {
+        val OFFICIAL_HOSTS = setOf("openapi.alipay.com", "openapi-sandbox.dl.alipaydev.com", "openapi.alipaydev.com")
+    }
+}
+
+internal const val ALIPAY_CHARSET = "UTF-8"
+internal const val ALIPAY_SIGN_TYPE = "RSA2"

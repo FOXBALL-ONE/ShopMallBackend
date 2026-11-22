@@ -9,6 +9,10 @@ import top.foxball.shopmall.entity.jdbc.OrderItem
 interface OrderItemRepository : JpaRepository<OrderItem, Long> {
     fun existsByVariantId(variantId: Long): Boolean
 
+    fun existsByVariantIdIn(variantIds: Collection<Long>): Boolean
+
+    fun existsByProductIdIn(productIds: Collection<Long>): Boolean
+
     @Query("select i from OrderItem i where i.order.id = :orderId and i.id in :ids")
     fun findAllByIdForOrder(
         @Param("ids") ids: Collection<Long>,

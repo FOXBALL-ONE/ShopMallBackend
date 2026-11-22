@@ -72,9 +72,12 @@ class ShipmentOutboxProcessorTest {
             quantity = 2,
         )
         `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
         `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
         `when`(shipmentItemRepository.findAllByShipment_IdOrderById(10)).thenReturn(listOf(item))
-        `when`(orderRepository.lockById(5)).thenReturn(OrderEntity(id = 5, customerId = 1))
+        `when`(orderRepository.lockById(5)).thenReturn(
+            OrderEntity(id = 5, customerId = 1, status = top.foxball.shopmall.entity.jdbc.OrderStatus.PAID),
+        )
         // 条件 UPDATE 命中（DB 层 LABEL_PENDING → LABEL_CREATED）；mock 返回 1 表示推进成功。
         `when`(
             shipmentRepository.markLabelCreated(
@@ -106,6 +109,7 @@ class ShipmentOutboxProcessorTest {
     fun `retryable remote cancellation remains pending and throws`() {
         val shipment = shipment(ShipmentStatus.CANCEL_PENDING)
         `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
         carrier.cancelResult = CancelLabelResult.RETRYABLE_FAILURE
 
         assertFailsWith<CarrierException> {
@@ -116,11 +120,30 @@ class ShipmentOutboxProcessorTest {
     }
 
     @Test
+    fun `remote label job skips a refunded order`() {
+        val shipment = shipment(ShipmentStatus.LABEL_PENDING)
+        `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(orderRepository.lockById(5)).thenReturn(
+            OrderEntity(id = 5, customerId = 1, status = top.foxball.shopmall.entity.jdbc.OrderStatus.REFUNDED),
+        )
+
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+
+        assertEquals(ShipmentStatus.LABEL_PENDING, shipment.status)
+        assertEquals(null, carrier.lastLabelRequest)
+    }
+
+    @Test
     fun `successful remote cancellation releases allocation and publishes event`() {
         val shipment = shipment(ShipmentStatus.CANCEL_PENDING).apply { cancelReason = "CUSTOMER_REQUEST" }
         `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
         `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
-        `when`(orderRepository.lockById(5)).thenReturn(OrderEntity(id = 5, customerId = 1))
+        `when`(orderRepository.lockById(5)).thenReturn(
+            OrderEntity(id = 5, customerId = 1, status = top.foxball.shopmall.entity.jdbc.OrderStatus.PAID),
+        )
         `when`(
             shipmentRepository.markCancelledFromPending(
                 10,

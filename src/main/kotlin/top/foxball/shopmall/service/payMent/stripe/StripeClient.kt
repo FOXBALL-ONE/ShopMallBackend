@@ -79,5 +79,10 @@ data class StripeProperties(
 class StripeConfig {
     @Bean
     fun stripeClient(properties: StripeProperties): StripeClient =
-        StripeClient(properties.secretKey)
+        StripeClient.builder()
+            .setApiKey(properties.secretKey)
+            .setConnectTimeout(5_000)
+            .setReadTimeout(20_000)
+            .setMaxNetworkRetries(0)
+            .build()
 }

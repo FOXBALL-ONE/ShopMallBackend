@@ -1,505 +1,767 @@
 package top.foxball.shopmall.service.impl
 
+import com.stripe.model.Dispute
 import com.stripe.model.Event
 import com.stripe.model.Refund
 import com.stripe.model.checkout.Session
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
+import top.foxball.shopmall.entity.jdbc.StripeWebhookEvent
+import top.foxball.shopmall.entity.jdbc.ShipmentStatus
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
-import top.foxball.shopmall.repository.ProductVariantRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
 import top.foxball.shopmall.service.AdminOrderPaymentView
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.OrderPaymentService
+import top.foxball.shopmall.service.OrderRefundDetailView
 import top.foxball.shopmall.service.OrderRefundStatusView
+import top.foxball.shopmall.service.PaymentDisputeCase
+import top.foxball.shopmall.service.PaymentInventoryOperation
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentQueryRequest
-import top.foxball.shopmall.service.payMent.PaymentRefundQueryRequest
 import top.foxball.shopmall.service.payMent.PaymentRefundStatus
+import top.foxball.shopmall.service.payMent.stripe.StripeRefundDetails
 import top.foxball.shopmall.service.payMent.stripe.StripeService
+import top.foxball.shopmall.service.payMent.stripe.StripeDisputeService
 import top.foxball.shopmall.shared.PaymentIntentCoordinator
 import java.math.BigDecimal
 import java.time.Clock
 import java.time.LocalDateTime
 
-/** 处理 Stripe Checkout 回调及订单取消后的异步支付补偿。 */
+import top.foxball.shopmall.service.PaymentRefundNotice
+import top.foxball.shopmall.service.PaymentRefundNoticeCodec
+import top.foxball.shopmall.service.payMent.PaymentRefund
+import top.foxball.shopmall.service.payMent.PaymentStatus
+import top.foxball.shopmall.service.payMent.PaymentTransaction
+import top.foxball.shopmall.service.payMent.stripe.StripeCheckoutSession
+import top.foxball.shopmall.shared.PaymentOperationBusyException
+import tools.jackson.databind.json.JsonMapper
+
+/** 网络调用不占用数据库事务；每次提交前以订单行锁和支付版本校验查询快照。 */
 @Service
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
 class OrderPaymentServiceImpl(
     private val orderRepository: OrderRepository,
     private val orderItemRepository: OrderItemRepository,
-    private val productVariantRepository: ProductVariantRepository,
     private val webhookEventRepository: StripeWebhookEventRepository,
+    private val outboxEventRepository: OutboxEventRepository,
     private val eventPublisher: DomainEventPublisher,
     private val paymentIntentCoordinator: PaymentIntentCoordinator,
     private val adminAccessService: AdminAccessService,
     private val stripeService: StripeService,
+    private val stripeDisputeService: StripeDisputeService,
+    private val paymentInventoryService: PaymentInventoryService,
     private val clock: Clock,
+    transactionManager: PlatformTransactionManager,
+    private val alipayOrders: AlipayOrderPaymentService? = null,
 ) : OrderPaymentService {
-    /** 先声明回调事件的幂等归属，再推进本地付款与订单状态。 */
+    private val transactions = TransactionTemplate(transactionManager)
+
+    /** 验签在控制器完成；资源标识和待处理任务在同一短事务可靠落库。 */
     @Transactional
     override fun handleWebhookEvent(event: Event) {
         if (webhookEventRepository.claim(event.id, event.type) == 0) return
-        if (event.type !in SUPPORTED_EVENTS) return
-        val eventObject = event.dataObjectDeserializer.getObject().orElse(null)
-            ?: throw IllegalStateException(
-                "Stripe webhook ${event.id} could not be deserialized; API version=${event.apiVersion}",
-            )
-        when (eventObject) {
-            is Session -> handleCheckoutEvent(event, eventObject)
-            is Refund -> handleRefundEvent(event, eventObject)
-            else -> throw IllegalStateException("Stripe webhook ${event.id} contained an unsupported object")
+        val record = webhookEventRepository.findById(event.id).orElseThrow()
+        if (event.type !in SUPPORTED_EVENTS) {
+            record.processedAt = LocalDateTime.now(clock)
+            return
         }
+        val resource = event.dataObjectDeserializer.getObject().orElse(null)
+            ?: throw IllegalStateException("Stripe event cannot be deserialized with the configured API version")
+        when (resource) {
+            is Session -> {
+                record.resourceId = requireNotNull(resource.id)
+                record.paymentIntentId = resource.paymentIntent
+            }
+            is Refund -> {
+                record.resourceId = requireNotNull(resource.id)
+                record.paymentIntentId = requireNotNull(resource.paymentIntent)
+            }
+            is Dispute -> {
+                record.resourceId = requireNotNull(resource.id)
+                record.paymentIntentId = resource.paymentIntent
+                if (record.paymentIntentId == null) {
+                    // 旧争议资源可能仅带 Charge，交由异步任务解析。
+                    val chargeId = requireNotNull(resource.charge)
+                    record.paymentIntentId = chargeId
+                }
+            }
+            else -> throw IllegalStateException("Unsupported Stripe event resource")
+        }
+        eventPublisher.publishInTx("PAYMENT", 0, "STRIPE_WEBHOOK", "{\"stripeEventId\":\"${event.id}\"}")
     }
 
-    private fun handleCheckoutEvent(event: Event, session: Session) {
-        val sessionId = requireNotNull(session.id) { "Stripe Checkout webhook did not contain a session id" }
-        val order = orderRepository.findByStripeCheckoutSessionId(sessionId)
-            ?: throw IllegalStateException("Checkout session $sessionId is not attached to an order")
-        session.paymentIntent?.let {
-            orderRepository.attachPaymentIntentToStripeCheckoutSession(sessionId, it)
+    override fun processWebhookEvent(eventId: String) {
+        val event = transactions.execute {
+            webhookEventRepository.findById(eventId).orElse(null)?.takeIf { it.processedAt == null }
+        } ?: return
+        if (event.eventType in PaymentDisputeCase.webhookEventTypes) {
+            processDispute(event)
+            return
         }
-
-        when (event.type) {
-            "checkout.session.completed" -> {
-                if (session.paymentStatus == "paid") markPaid(order, session.paymentIntent)
+        if (event.eventType.startsWith("checkout.session.")) {
+            val snapshot = transactions.execute {
+                orderRepository.findByStripeCheckoutSessionId(requireNotNull(event.resourceId))?.let(::snapshot)
+            } ?: throw IllegalStateException("Checkout event has not yet been bound to an order")
+            val observation = observePayment(snapshot)
+            transactions.executeWithoutResult {
+                val record = webhookEventRepository.lockByEventId(eventId) ?: error("Missing Stripe event")
+                if (record.processedAt != null) return@executeWithoutResult
+                val order = lockCurrent(snapshot)
+                applyPayment(order, observation, event.eventType)
+                finishObservation(order)
+                record.processedAt = LocalDateTime.now(clock)
+                // SKU accounting may clear the persistence context.
+                webhookEventRepository.save(record)
             }
-            "checkout.session.async_payment_succeeded" -> markPaid(order, session.paymentIntent)
-            "checkout.session.async_payment_failed" -> logger.warn(
-                "Stripe Checkout session {} reported asynchronous payment failure",
-                sessionId,
-            )
-            "checkout.session.expired" -> cancelExpiredPendingOrder(order)
-        }
-    }
-
-    private fun handleRefundEvent(event: Event, refund: Refund) {
-        val paymentIntentId = requireNotNull(refund.paymentIntent) {
-            "Stripe refund webhook ${event.id} did not contain a PaymentIntent"
-        }
-        val refundId = requireNotNull(refund.id) { "Stripe refund webhook ${event.id} did not contain a refund id" }
-        val order = orderRepository.findByPaymentIntentId(paymentIntentId)
-            ?: throw IllegalStateException("Stripe refund $refundId is not attached to an order")
-        val orderId = requireNotNull(order.id)
-        val cancelledOrderCompensation = order.status == OrderStatus.CANCELLED &&
-            order.paymentStatus == OrderPaymentStatus.CANCELLED
-        if (!order.isRefunding() && !cancelledOrderCompensation) {
-            logger.info("Ignoring Stripe refund {} for order {} in {}/{}", refundId, order.orderNo, order.status, order.paymentStatus)
-            return
-        }
-        if (order.stripeRefundId != null && order.stripeRefundId != refundId) {
-            logger.warn("Ignoring Stripe refund {} because order {} is tracking refund {}", refundId, order.orderNo, order.stripeRefundId)
-            return
-        }
-        if (cancelledOrderCompensation) {
-            orderRepository.markCancelledOrderRefunding(
-                orderId,
-                OrderStatus.CANCELLED,
-                OrderPaymentStatus.CANCELLED,
-                OrderPaymentStatus.REFUNDING,
-                LocalDateTime.now(clock),
-            )
-        }
-        val expectedStatus = if (cancelledOrderCompensation) OrderStatus.CANCELLED else order.status
-        if (orderRepository.recordStripeRefund(orderId, expectedStatus, OrderPaymentStatus.REFUNDING, refundId) == 0) {
-            return
-        }
-        when (refund.status) {
-            "succeeded" -> {
-                if (refund.amountMatchesOrder(order)) completeRefund(order, refundId, notify = true)
-                else markPartiallyRefunded(order, refundId, notify = true)
+        } else {
+            val snapshot = transactions.execute {
+                orderRepository.findByPaymentIntentId(requireNotNull(event.paymentIntentId))?.let(::snapshot)
+            } ?: throw IllegalStateException("Refund event has not yet been bound to an order")
+            val paymentIntentId = requireNotNull(snapshot.paymentIntentId)
+            if (snapshot.status == OrderStatus.PENDING_PAYMENT) {
+                val payment = stripeService.queryPayment(PaymentQueryRequest(paymentIntentId))
+                check(payment.providerPaymentId == paymentIntentId) { "PaymentIntent mismatch" }
+                requireCapturedAmount(payment, snapshot.totalAmount, snapshot.currency)
             }
-            "failed", "canceled" -> revertRefunding(order)
+            val refunds = stripeService.listPaymentRefunds(paymentIntentId)
+            check(refunds.any { it.refund.providerRefundId == event.resourceId }) { "Stripe refund is not yet queryable" }
+            transactions.executeWithoutResult {
+                val record = webhookEventRepository.lockByEventId(eventId) ?: error("Missing Stripe event")
+                if (record.processedAt != null) return@executeWithoutResult
+                val order = lockCurrent(snapshot)
+                synchronizeRefunds(order, refunds)
+                finishObservation(order)
+                record.processedAt = LocalDateTime.now(clock)
+                webhookEventRepository.save(record)
+            }
         }
     }
 
     override fun queryAdminPaymentStatus(adminId: Long, orderNo: String): AdminOrderPaymentView {
         adminAccessService.requireAdmin(adminId)
         val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
-        val checkoutSession = if (order.paymentIntentId == null) {
-            order.stripeCheckoutSessionId?.let(stripeService::retrieveCheckoutSession)
-        } else {
-            null
-        }
-        val paymentIntentId = order.paymentIntentId ?: checkoutSession?.paymentIntentId
-
-        if (paymentIntentId != null) {
-            val payment = stripeService.queryPayment(PaymentQueryRequest(paymentIntentId))
-            val amount = payment.amount
-            return AdminOrderPaymentView(
-                orderNo = order.orderNo,
-                orderStatus = order.status,
-                paymentStatus = order.paymentStatus,
-                provider = stripeService.provider,
-                providerStatus = payment.status,
-                querySource = AdminOrderPaymentQuerySource.PAYMENT_INTENT,
-                paymentIntentId = payment.providerPaymentId ?: paymentIntentId,
-                checkoutSessionId = order.stripeCheckoutSessionId,
-                paymentIntentStatus = payment.rawStatus,
-                checkoutSessionStatus = checkoutSession?.status,
-                checkoutPaymentStatus = checkoutSession?.paymentStatus,
-                amount = amount,
-                amountMatchesOrder = amount.currency == order.currency && amount.value.compareTo(order.totalAmount) == 0,
-                failureCode = payment.failureCode,
-                failureMessage = payment.failureMessage,
-            )
-        }
-
-        if (checkoutSession != null) {
-            val amount = checkoutSession.amount
-            return AdminOrderPaymentView(
-                orderNo = order.orderNo,
-                orderStatus = order.status,
-                paymentStatus = order.paymentStatus,
-                provider = stripeService.provider,
-                providerStatus = checkoutSession.collectionStatus,
-                querySource = AdminOrderPaymentQuerySource.CHECKOUT_SESSION,
-                paymentIntentId = null,
-                checkoutSessionId = checkoutSession.id,
-                paymentIntentStatus = null,
-                checkoutSessionStatus = checkoutSession.status,
-                checkoutPaymentStatus = checkoutSession.paymentStatus,
-                amount = amount,
-                amountMatchesOrder = amount?.let {
-                    it.currency == order.currency && it.value.compareTo(order.totalAmount) == 0
-                },
-                failureCode = null,
-                failureMessage = null,
-            )
-        }
-
-        throw OrderStatusException("订单尚未创建 Stripe 支付记录")
+        if (order.effectivePaymentProvider == "alipay") return requireNotNull(alipayOrders).queryPayment(order, synchronize = false)
+        val snapshot = snapshot(order)
+        val observation = observePayment(snapshot)
+        return paymentView(snapshot, observation)
     }
 
-    @Transactional
+    override fun reconcileAdminPayment(adminId: Long, orderNo: String): AdminOrderPaymentView {
+        adminAccessService.requireAdmin(adminId)
+        val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
+        if (order.effectivePaymentProvider == "alipay") return requireNotNull(alipayOrders).queryPayment(order, synchronize = true)
+        val snapshot = snapshot(order)
+        val observation = observePayment(snapshot)
+        val updated = requireNotNull(transactions.execute {
+            val order = lockCurrent(snapshot)
+            applyPayment(order, observation)
+            finishObservation(order)
+            snapshot(order)
+        })
+        return paymentView(updated, observation)
+    }
+
+    override fun reconcilePayment(orderId: Long) {
+        val candidate = transactions.execute { orderRepository.findById(orderId).orElse(null)?.let(::snapshot) } ?: return
+        if (candidate.provider == "alipay") {
+            requireNotNull(alipayOrders).reconcile(orderId)
+            return
+        }
+        when {
+            candidate.paymentStatus == OrderPaymentStatus.REFUNDING -> {
+                if (candidate.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)) reconcileConflictRefund(orderId)
+                else reconcileRequestedRefund(orderId)
+            }
+            candidate.cancellationPending && candidate.paymentStatus != OrderPaymentStatus.REFUND_FAILED ->
+                reconcileCancellation(orderId)
+            candidate.status == OrderStatus.PENDING_PAYMENT -> {
+                val observation = observePayment(candidate)
+                transactions.executeWithoutResult {
+                    val order = lockCurrent(candidate)
+                    applyPayment(order, observation)
+                    finishObservation(order)
+                }
+            }
+            candidate.paymentIntentId != null && candidate.paymentStatus in COLLECTED_RECONCILIATION_STATUSES -> {
+                val refunds = stripeService.listPaymentRefunds(candidate.paymentIntentId)
+                if (refunds.isEmpty()) return
+                transactions.executeWithoutResult {
+                    val order = lockCurrent(candidate)
+                    synchronizeRefunds(order, refunds)
+                    finishObservation(order)
+                }
+            }
+        }
+    }
+
+    override fun cancelAlipayUnpaid(orderId: Long, reason: String?, timeout: Boolean): Boolean =
+        requireNotNull(alipayOrders).cancelUnpaid(orderId, reason, timeout)
+
+    private fun processDispute(event: StripeWebhookEvent) {
+        val reference = requireNotNull(event.paymentIntentId)
+        val paymentIntentId = if (reference.startsWith("ch_")) {
+            stripeDisputeService.resolvePaymentIntent(reference)
+                ?: error("Stripe dispute charge has no PaymentIntent")
+        } else reference
+        val candidate = transactions.execute {
+            orderRepository.findByPaymentIntentId(paymentIntentId)?.let(::snapshot)
+        } ?: error("Stripe dispute payment has not been bound to an order")
+        val dispute = stripeDisputeService.retrieve(requireNotNull(event.resourceId), paymentIntentId)
+        check(dispute.currency == candidate.currency) { "Stripe dispute currency does not match the order" }
+        transactions.executeWithoutResult {
+            val record = webhookEventRepository.lockByEventId(event.eventId) ?: error("Missing Stripe event")
+            if (record.processedAt != null) return@executeWithoutResult
+            val order = lockCurrent(candidate)
+            val existing = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+                "ORDER", candidate.id, PaymentDisputeCase.EVENT_TYPE,
+            ).firstOrNull { PaymentDisputeCase.decodeOrNull(it.payload)?.disputeId == dispute.disputeId }
+            val task = existing ?: OutboxEvent(
+                aggregateType = "ORDER", aggregateId = candidate.id, eventType = PaymentDisputeCase.EVENT_TYPE,
+            )
+            val settled = dispute.providerStatus in setOf("won", "warning_closed", "charge_refunded")
+            task.payload = dispute.encode()
+            task.status = if (settled) OutboxEvent.Status.ACKNOWLEDGED else OutboxEvent.Status.NEEDS_REPLAY
+            task.acknowledgedAt = if (settled) task.acknowledgedAt ?: clock.instant() else null
+            task.lastErrorCode = if (settled) null else "PAYMENT_DISPUTE_REVIEW_REQUIRED"
+            outboxEventRepository.save(task)
+            finishObservation(order)
+            record.paymentIntentId = paymentIntentId
+            record.processedAt = LocalDateTime.now(clock)
+            webhookEventRepository.save(record)
+        }
+    }
+
     override fun queryAdminRefundStatus(adminId: Long, orderNo: String): OrderRefundStatusView {
         adminAccessService.requireAdmin(adminId)
         val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
-        return queryRefundStatus(order)
+        return if (order.effectivePaymentProvider == "alipay") requireNotNull(alipayOrders).queryRefund(order)
+        else queryRefundStatus(snapshot(order))
+    }
+
+    override fun queryCustomerRefundStatus(customerId: Long, orderNo: String): OrderRefundStatusView {
+        val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
+        if (order.status == OrderStatus.DELETED) throw OrderNotFoundException()
+        if (order.customerId != customerId) throw ForbiddenException("只能查询自己的订单退款")
+        return if (order.effectivePaymentProvider == "alipay") requireNotNull(alipayOrders).queryRefund(order)
+        else queryRefundStatus(snapshot(order))
     }
 
     @Transactional
-    override fun queryCustomerRefundStatus(customerId: Long, orderNo: String): OrderRefundStatusView {
-        val order = orderRepository.findByOrderNoAndCustomerId(orderNo, customerId)
-            ?: orderRepository.findByOrderNo(orderNo)
-                ?.takeIf { it.status != OrderStatus.DELETED }
-                ?.also {
-                    if (it.customerId != customerId) throw ForbiddenException("只能查询自己的订单退款")
-                }
-            ?: throw OrderNotFoundException()
-        return queryRefundStatus(order)
-    }
-
-    /** 将已在本地进入退款中的订单写入外盒，提交后再调用 Stripe。 */
     override fun requestRefund(order: OrderEntity) {
         val orderId = requireNotNull(order.id)
-        eventPublisher.publishInTx(
-            "ORDER",
-            orderId,
-            PAYMENT_REFUND_REQUESTED_EVENT,
-            "{\"orderId\":$orderId}",
-        )
+        val cancelled = order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
+        val eventType = if (cancelled) PAYMENT_CONFLICT_REFUND_EVENT else PAYMENT_REFUND_REQUESTED_EVENT
+        val attemptKey = requireNotNull(order.currentRefundAttemptKey(cancelled)) { "Missing refund attempt key" }
+        val payload = mapper.writeValueAsString(mapOf("orderId" to orderId, "refundAttemptKey" to attemptKey))
+        eventPublisher.publishInTx("ORDER", orderId, eventType, payload)
     }
 
     @Transactional
-    override fun reconcileRequestedRefund(orderId: Long) {
-        val order = orderRepository.findById(orderId).orElse(null) ?: return
-        if (order.status != OrderStatus.REFUNDING || order.paymentStatus != OrderPaymentStatus.REFUNDING) return
-        if (order.stripeRefundId != null) return
-        val paymentIntentId = resolvePaymentIntentId(order)
-        val refund = paymentIntentCoordinator.refund(paymentIntentId, requestedRefundIdempotencyKey(order))
-        val refundId = requireNotNull(refund.id) { "Stripe refund did not contain an id" }
-        orderRepository.recordStripeRefund(orderId, OrderStatus.REFUNDING, OrderPaymentStatus.REFUNDING, refundId)
-    }
-
-    /** 将远端操作登记为订单外盒事件，确保失败时可由现有外盒机制重试。 */
     override fun cancelOrRefund(order: OrderEntity, reasonKey: String) {
         val orderId = requireNotNull(order.id)
-        eventPublisher.publishInTx(
-            "ORDER",
-            orderId,
-            PAYMENT_CANCEL_OR_REFUND_EVENT,
-            "{\"reasonKey\":\"$reasonKey\"}",
-        )
+        eventPublisher.publishInTx("ORDER", orderId, PAYMENT_CANCEL_OR_REFUND_EVENT, "{\"reasonKey\":\"$reasonKey\"}")
     }
 
-    /** 外盒消费者调用：使 Checkout 会话失效，并在已支付时创建幂等退款。 */
+    override fun reconcileRequestedRefund(orderId: Long, expectedAttemptKey: String?) =
+        submitRefund(orderId, cancelled = false, expectedAttemptKey = expectedAttemptKey)
+
+    override fun reconcileConflictRefund(orderId: Long, expectedAttemptKey: String?) =
+        submitRefund(orderId, cancelled = true, expectedAttemptKey = expectedAttemptKey)
+
     override fun reconcileCancellation(orderId: Long) {
-        val order = orderRepository.findById(orderId).orElse(null) ?: return
-        val refund = paymentIntentCoordinator.cancelOrRefund(
-            checkoutSessionId = order.stripeCheckoutSessionId,
-            paymentIntentId = order.paymentIntentId,
-            idempotencyKey = refundIdempotencyKey(order.orderNo),
-        ) ?: return
-        val refundId = requireNotNull(refund.id) { "Stripe refund did not contain an id" }
-        orderRepository.markCancelledOrderRefunding(
-            orderId,
-            OrderStatus.CANCELLED,
-            OrderPaymentStatus.CANCELLED,
-            OrderPaymentStatus.REFUNDING,
-            LocalDateTime.now(clock),
-        )
-        orderRepository.recordStripeRefund(orderId, OrderStatus.CANCELLED, OrderPaymentStatus.REFUNDING, refundId)
-    }
-
-    /** 外盒消费者调用：处理订单已取消但 Checkout 支付随后成功的冲突退款。 */
-    override fun reconcileConflictRefund(orderId: Long) {
-        val order = orderRepository.findById(orderId).orElse(null) ?: return
-        if (order.status != OrderStatus.CANCELLED || order.paymentStatus != OrderPaymentStatus.REFUNDING) return
-        if (order.stripeRefundId != null) return
-        val paymentIntentId = resolvePaymentIntentId(order)
-        val refund = paymentIntentCoordinator.refund(paymentIntentId, refundIdempotencyKey(order.orderNo))
-        val refundId = requireNotNull(refund.id) { "Stripe refund did not contain an id" }
-        orderRepository.recordStripeRefund(orderId, OrderStatus.CANCELLED, OrderPaymentStatus.REFUNDING, refundId)
-    }
-
-    private fun resolvePaymentIntentId(order: OrderEntity): String =
-        order.paymentIntentId ?: order.stripeCheckoutSessionId?.let { sessionId ->
-            stripeService.retrieveCheckoutSession(sessionId).paymentIntentId?.also { resolvedPaymentIntentId ->
-                orderRepository.attachPaymentIntentToStripeCheckoutSession(sessionId, resolvedPaymentIntentId)
+        val candidate = transactions.execute {
+            val order = orderRepository.lockById(orderId) ?: return@execute null
+            if (order.effectivePaymentProvider == "alipay") return@execute snapshot(order)
+            if (!order.requiresCancellationCompensation() || order.paymentStatus in setOf(
+                    OrderPaymentStatus.REFUNDED, OrderPaymentStatus.REFUND_FAILED,
+                )) return@execute null
+            if (order.paymentStatus != OrderPaymentStatus.REFUNDING) {
+                order.refundAttemptKey = order.refundAttemptKey ?: refundIdempotencyKey(order.orderNo)
+                order.refundPreviousStatus = order.status
+                order.refundPreviousPaymentStatus = order.paymentStatus
+                order.paymentCancellationPending = true
             }
-        } ?: throw IllegalStateException(
-            "Refunding order ${order.orderNo} has neither a Stripe PaymentIntent nor a resolvable Checkout Session",
-        )
-
-    private fun queryRefundStatus(order: OrderEntity): OrderRefundStatusView {
-        if (order.paymentStatus !in setOf(
-                OrderPaymentStatus.REFUNDING,
-                OrderPaymentStatus.PARTIALLY_REFUNDED,
-                OrderPaymentStatus.REFUNDED,
-            )
-        ) {
-            throw OrderStatusException("当前订单没有可查询的退款")
+            snapshot(order)
+        } ?: return
+        if (candidate.provider == "alipay") {
+            requireNotNull(alipayOrders).reconcile(orderId)
+            return
         }
-        val refundId = order.stripeRefundId
-        if (refundId == null) {
-            return OrderRefundStatusView(
+        if (candidate.paymentStatus == OrderPaymentStatus.REFUNDING) {
+            submitRefund(orderId, cancelled = true)
+            return
+        }
+        val observation = observePayment(candidate, allowNoReference = true)
+        val afterQuery = requireNotNull(transactions.execute {
+            val order = lockCurrent(candidate)
+            bindPayment(order, observation.paymentIntentId)
+            if (observation.refunds.isNotEmpty()) synchronizeRefunds(order, observation.refunds)
+            finishObservation(order)
+            snapshot(order)
+        })
+        if (afterQuery.paymentStatus in setOf(OrderPaymentStatus.REFUNDED, OrderPaymentStatus.REFUND_FAILED)) return
+        if (afterQuery.paymentStatus == OrderPaymentStatus.REFUNDING) {
+            submitRefund(orderId, cancelled = true)
+            return
+        }
+        val refund = paymentIntentCoordinator.cancelOrRefund(
+            afterQuery.sessionId, afterQuery.paymentIntentId, requireNotNull(afterQuery.attemptKey),
+        )
+        val refunds = refund?.let {
+            stripeService.listPaymentRefunds(requireNotNull(it.paymentIntent ?: afterQuery.paymentIntentId))
+        }.orEmpty()
+        transactions.executeWithoutResult {
+            val order = lockCurrent(afterQuery)
+            if (refund == null) {
+                order.paymentCancellationPending = false
+            } else {
+                bindPayment(order, refund.paymentIntent)
+                order.stripeRefundId = requireNotNull(refund.id)
+                order.paymentStatus = OrderPaymentStatus.REFUNDING
+                order.refundRequestedAt = order.refundRequestedAt ?: LocalDateTime.now(clock)
+                synchronizeRefunds(order, refunds)
+            }
+            finishObservation(order)
+        }
+    }
+
+    private fun submitRefund(orderId: Long, cancelled: Boolean, expectedAttemptKey: String? = null) {
+        val candidate = transactions.execute {
+            val order = orderRepository.lockById(orderId) ?: return@execute null
+            if (order.effectivePaymentProvider == "alipay") return@execute snapshot(order)
+            val allowed = if (cancelled) order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
+                 else order.status in setOf(OrderStatus.REFUNDING, OrderStatus.REFUNDED)
+            if (!allowed || order.paymentStatus != OrderPaymentStatus.REFUNDING) return@execute null
+            val attemptKey = order.currentRefundAttemptKey(cancelled)
+            if (expectedAttemptKey != null && attemptKey != expectedAttemptKey) return@execute null
+            order.refundAttemptKey = requireNotNull(attemptKey) { "Missing refund attempt key" }
+            snapshot(order)
+        } ?: return
+        if (candidate.provider == "alipay") {
+            requireNotNull(alipayOrders).reconcileRefund(orderId, expectedAttemptKey)
+            return
+        }
+        val paymentIntentId = resolvePaymentIntent(candidate)
+        val existing = stripeService.listPaymentRefunds(paymentIntentId)
+        val afterQuery = requireNotNull(transactions.execute {
+            val order = lockCurrent(candidate)
+            bindPayment(order, paymentIntentId)
+            synchronizeRefunds(order, existing)
+            finishObservation(order)
+            snapshot(order)
+        })
+        if (afterQuery.paymentStatus != OrderPaymentStatus.REFUNDING || afterQuery.refundId != null) return
+        if (existing.any { it.refund.status in PENDING_REFUND_STATUSES }) throw PaymentOperationBusyException(paymentIntentId)
+        val refund = paymentIntentCoordinator.refund(paymentIntentId, requireNotNull(afterQuery.attemptKey))
+        val latest = stripeService.listPaymentRefunds(paymentIntentId)
+        val created = latest.firstOrNull { it.refund.providerRefundId == refund.id }
+            ?: throw IllegalStateException("Created refund is not yet queryable")
+        transactions.executeWithoutResult {
+            val order = lockCurrent(afterQuery)
+            check(created.attemptKey == order.refundAttemptKey) { "Refund belongs to another attempt" }
+            val newBinding = order.stripeRefundId == null
+            order.stripeRefundId = created.refund.providerRefundId
+            if (newBinding) publishRefundNotice(order, created, "REFUND_REQUESTED_NOTICE", matchesLocalAttempt = true)
+            synchronizeRefunds(order, latest)
+            finishObservation(order)
+        }
+    }
+
+    private fun queryRefundStatus(candidate: PaymentSnapshot): OrderRefundStatusView {
+        if (candidate.paymentStatus !in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUND_FAILED,
+                OrderPaymentStatus.PARTIALLY_REFUNDED, OrderPaymentStatus.REFUNDED) && candidate.refundId == null
+        ) throw OrderStatusException("当前订单没有可查询的退款")
+        val paymentIntentId = resolvePaymentIntent(candidate)
+        val refunds = stripeService.listPaymentRefunds(paymentIntentId)
+        return requireNotNull(transactions.execute {
+            val order = lockCurrent(candidate)
+            bindPayment(order, paymentIntentId)
+            synchronizeRefunds(order, refunds)
+            finishObservation(order)
+            val refund = refunds.singleOrNull()?.refund
+            val pendingAmount = refunds.sumOf {
+                if (it.refund.status in PENDING_REFUND_STATUSES) it.refund.amount.value else BigDecimal.ZERO
+            }
+            OrderRefundStatusView(
                 orderNo = order.orderNo,
                 orderStatus = order.status,
                 paymentStatus = order.paymentStatus,
-                stripeRefundId = null,
-                providerRefundStatus = null,
-                refundAmount = null,
-                amountMatchesOrder = null,
+                stripeRefundId = refund?.providerRefundId,
+                providerRefundStatus = refund?.status?.name,
+                refundAmount = refund?.amount,
+                amountMatchesOrder = refund?.let { it.amount.value.compareTo(order.totalAmount) == 0 },
+                refundedAmount = order.refundedAmount,
+                remainingRefundableAmount = (order.totalAmount - order.refundedAmount - pendingAmount)
+                    .coerceAtLeast(BigDecimal.ZERO),
+                refunds = refunds.map {
+                    OrderRefundDetailView(it.refund.providerRefundId, it.refund.status.name, it.refund.amount)
+                },
             )
+        })
+    }
+
+    private fun observePayment(candidate: PaymentSnapshot, allowNoReference: Boolean = false): PaymentObservation {
+        val session = candidate.sessionId?.let(stripeService::retrieveCheckoutSession)
+        check(session == null || session.id == candidate.sessionId) { "Checkout Session mismatch" }
+        check(candidate.paymentIntentId == null || session?.paymentIntentId == null ||
+            candidate.paymentIntentId == session.paymentIntentId) { "Checkout PaymentIntent mismatch" }
+        val paymentIntentId = candidate.paymentIntentId ?: session?.paymentIntentId
+        val payment = paymentIntentId?.let { stripeService.queryPayment(PaymentQueryRequest(it)) }
+        check(payment == null || payment.providerPaymentId == paymentIntentId) { "PaymentIntent mismatch" }
+        if (session == null && payment == null && !allowNoReference) throw OrderStatusException("订单尚未创建 Stripe 支付记录")
+        val refunds = if (paymentIntentId != null && (payment?.status == PaymentStatus.SUCCEEDED ||
+                candidate.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.PARTIALLY_REFUNDED,
+                    OrderPaymentStatus.REFUNDED, OrderPaymentStatus.REFUND_FAILED))) {
+            stripeService.listPaymentRefunds(paymentIntentId)
+        } else emptyList()
+        return PaymentObservation(session, payment, paymentIntentId, refunds)
+    }
+
+    private fun applyPayment(order: OrderEntity, observation: PaymentObservation, eventType: String? = null) {
+        val session = observation.session
+        val payment = observation.payment
+        val collectionReported = payment?.status == PaymentStatus.SUCCEEDED || session?.paymentStatus == "paid"
+        if (collectionReported) requireCapturedAmount(payment, order.totalAmount, order.currency)
+        val amount = payment?.amount ?: session?.amount
+        if (amount == null || amount.currency != order.currency || amount.value.compareTo(order.totalAmount) != 0) {
+            throw OrderStatusException("Stripe 收款金额或币种与订单不一致，未更新订单")
         }
-        val paymentIntentId = order.paymentIntentId
-            ?: throw IllegalStateException("Refunding order ${order.orderNo} has no Stripe PaymentIntent")
-        val refund = stripeService.queryRefund(PaymentRefundQueryRequest(paymentIntentId, providerRefundId = refundId))
-        when (refund.status) {
-            PaymentRefundStatus.SUCCEEDED -> {
-                if (refund.amountMatchesOrder(order)) {
-                    completeRefund(order, refund.providerRefundId)
-                } else {
-                    markPartiallyRefunded(order, refund.providerRefundId)
+        session?.amount?.let {
+            if (it.currency != order.currency || it.value.compareTo(order.totalAmount) != 0) {
+                throw OrderStatusException("Stripe Checkout 金额或币种与订单不一致，未更新订单")
+            }
+        }
+        bindPayment(order, observation.paymentIntentId)
+        when {
+            collectionReported -> {
+                markPaid(order, observation.paymentIntentId)
+                if (observation.refunds.isNotEmpty()) synchronizeRefunds(order, observation.refunds)
+            }
+            payment?.status == PaymentStatus.PROCESSING || payment?.rawStatus == "requires_action" -> {
+                if (order.status == OrderStatus.PENDING_PAYMENT && order.paymentStatus == OrderPaymentStatus.PENDING_PAYMENT) {
+                    order.paymentStatus = OrderPaymentStatus.PROCESSING
                 }
             }
-            PaymentRefundStatus.FAILED, PaymentRefundStatus.CANCELLED -> revertRefunding(order)
-            else -> Unit
+            (session?.status == "expired" && session.paymentStatus == "unpaid" &&
+                (payment == null || payment.status == PaymentStatus.CANCELLED ||
+                    payment.rawStatus in setOf("requires_payment_method", "requires_confirmation"))) ||
+                payment?.status == PaymentStatus.CANCELLED ||
+                (session?.status == "complete" && payment?.rawStatus == "requires_payment_method" &&
+                    (payment.failureCode != null || eventType == "checkout.session.async_payment_failed")) -> {
+                if (order.status == OrderStatus.PENDING_PAYMENT && order.paymentStatus in setOf(
+                        OrderPaymentStatus.PENDING_PAYMENT, OrderPaymentStatus.PROCESSING,
+                    )) {
+                    order.paymentStatus = OrderPaymentStatus.PENDING_PAYMENT
+                    cancelExpiredPendingOrder(order, "PROVIDER_PAYMENT_FAILED_OR_EXPIRED")
+                } else if (order.requiresCancellationCompensation() && order.paymentStatus == OrderPaymentStatus.CANCELLED) {
+                    order.paymentCancellationPending = false
+                }
+            }
+            session?.status == "complete" -> {
+                if (order.status == OrderStatus.PENDING_PAYMENT && order.paymentStatus == OrderPaymentStatus.PENDING_PAYMENT) {
+                    order.paymentStatus = OrderPaymentStatus.PROCESSING
+                }
+            }
         }
-        val latest = orderRepository.findById(requireNotNull(order.id)).orElse(order)
-        return OrderRefundStatusView(
-            orderNo = latest.orderNo,
-            orderStatus = latest.status,
-            paymentStatus = latest.paymentStatus,
-            stripeRefundId = refund.providerRefundId,
-            providerRefundStatus = refund.status.name,
-            refundAmount = refund.amount,
-            amountMatchesOrder = refund.amount.currency == latest.currency &&
-                refund.amount.value.compareTo(latest.totalAmount) == 0,
+    }
+
+    private fun requireCapturedAmount(payment: PaymentTransaction?, total: BigDecimal, currency: String) {
+        val received = payment?.amountReceived
+        if (payment?.status != PaymentStatus.SUCCEEDED || received == null ||
+            received.currency != currency || received.value.compareTo(total) != 0
+        ) {
+            throw OrderStatusException("Stripe 实收金额或币种与订单不一致，未更新订单")
+        }
+    }
+
+    private fun paymentView(candidate: PaymentSnapshot, observation: PaymentObservation): AdminOrderPaymentView {
+        val payment = observation.payment
+        val session = observation.session
+        val collectionReported = payment?.status == PaymentStatus.SUCCEEDED || session?.paymentStatus == "paid"
+        val amount = if (collectionReported) {
+            payment?.amountReceived?.takeIf { payment.status == PaymentStatus.SUCCEEDED }
+        } else payment?.amount ?: session?.amount
+        return AdminOrderPaymentView(
+            orderNo = candidate.orderNo, orderStatus = candidate.status, paymentStatus = candidate.paymentStatus,
+            provider = stripeService.provider, providerStatus = payment?.status ?: session?.collectionStatus ?: PaymentStatus.UNKNOWN,
+            querySource = if (payment != null) AdminOrderPaymentQuerySource.PAYMENT_INTENT else AdminOrderPaymentQuerySource.CHECKOUT_SESSION,
+            paymentIntentId = observation.paymentIntentId, checkoutSessionId = candidate.sessionId,
+            paymentIntentStatus = payment?.rawStatus, checkoutSessionStatus = session?.status,
+            checkoutPaymentStatus = session?.paymentStatus, amount = amount,
+            amountMatchesOrder = amount?.let { it.currency == candidate.currency && it.value.compareTo(candidate.totalAmount) == 0 }
+                ?: false.takeIf { collectionReported },
+            failureCode = payment?.failureCode, failureMessage = payment?.failureMessage,
         )
     }
 
-    /** 仅由 Stripe 退款成功回调或主动查询调用，条件更新保证副作用最多执行一次。 */
-    private fun completeRefund(order: OrderEntity, refundId: String, notify: Boolean = false) {
+    private fun resolvePaymentIntent(candidate: PaymentSnapshot): String = candidate.paymentIntentId
+        ?: candidate.sessionId?.let(stripeService::retrieveCheckoutSession)?.paymentIntentId
+        ?: throw OrderStatusException("订单缺少可查询的 Stripe 支付记录")
+
+    private fun bindPayment(order: OrderEntity, paymentIntentId: String?) {
+        if (paymentIntentId == null) return
+        check(order.paymentIntentId == null || order.paymentIntentId == paymentIntentId) { "PaymentIntent mismatch" }
+        order.paymentIntentId = paymentIntentId
+    }
+
+    private fun lockCurrent(expected: PaymentSnapshot): OrderEntity {
+        val order = orderRepository.lockById(expected.id) ?: throw OrderNotFoundException()
+        if (snapshot(order) != expected) throw PaymentObservationChangedException()
+        return order
+    }
+
+    private fun finishObservation(order: OrderEntity) {
+        order.paymentRevision += 1
+        order.paymentReconciledAt = LocalDateTime.now(clock)
+        order.paymentReconcileError = null
+        orderRepository.saveAndFlush(order)
+    }
+
+    private fun snapshot(order: OrderEntity) = PaymentSnapshot(
+        requireNotNull(order.id), order.orderNo, order.customerId, order.status, order.paymentStatus,
+        order.paymentIntentId, order.stripeCheckoutSessionId, order.refundAttemptKey, order.stripeRefundId,
+        order.paymentRevision, order.totalAmount, order.currency, order.paymentCancellationPending, order.effectivePaymentProvider,
+    )
+
+    private fun publishRefundNotice(
+        order: OrderEntity,
+        details: StripeRefundDetails,
+        eventType: String,
+        matchesLocalAttempt: Boolean,
+    ) {
         val orderId = requireNotNull(order.id)
-        if (order.status == OrderStatus.CANCELLED) {
-            val changed = orderRepository.markRefunded(
-                orderId,
-                OrderStatus.CANCELLED,
-                OrderPaymentStatus.REFUNDING,
-                OrderStatus.CANCELLED,
-                OrderPaymentStatus.REFUNDED,
-                refundId,
-                LocalDateTime.now(clock),
-            )
-            if (notify && changed == 1) {
-                eventPublisher.publishInTx("ORDER", orderId, REFUND_CONFIRMED_EVENT, "{\"orderId\":$orderId}")
+        val notice = PaymentRefundNotice(
+            orderId = orderId,
+            refundAttemptKey = details.attemptKey ?: order.refundAttemptKey.takeIf { matchesLocalAttempt },
+            refund = details.refund,
+            requestedAt = order.refundRequestedAt.takeIf { matchesLocalAttempt },
+            confirmedAt = LocalDateTime.now(clock).takeIf { details.refund.status == PaymentRefundStatus.SUCCEEDED },
+            reason = order.refundReason.takeIf { matchesLocalAttempt },
+            reasonDetail = order.refundReasonDetail.takeIf { matchesLocalAttempt },
+        )
+        eventPublisher.publishInTx("ORDER", orderId, eventType, PaymentRefundNoticeCodec.encode(notice))
+    }
+
+    /** 调用方持有订单行锁；所有入口使用同一份远端退款现状与累计金额。 */
+    private fun synchronizeRefunds(order: OrderEntity, refunds: List<StripeRefundDetails>) {
+        if (refunds.isEmpty()) return
+        check(refunds.all {
+            it.refund.providerPaymentId == order.paymentIntentId && it.refund.amount.currency == order.currency
+        }) { "Stripe refunds do not match the order payment or currency" }
+        val successful = refunds.filter { it.refund.status == PaymentRefundStatus.SUCCEEDED }
+        val refunded = successful.sumOf { it.refund.amount.value }
+        check(refunded <= order.totalAmount) { "Stripe refund total exceeds the order amount" }
+        val closed = order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
+        // 一个旧事件不能绑定到新申请；旧申请的失败也不能清掉新申请。
+        val activeLocalAttempt = order.paymentStatus == OrderPaymentStatus.REFUNDING &&
+            (order.refundAttemptKey != null || order.stripeRefundId == null)
+        val attemptKey = if (activeLocalAttempt) order.currentRefundAttemptKey(closed) else order.refundAttemptKey
+        val current = refunds.firstOrNull {
+            it.refund.providerRefundId == order.stripeRefundId
+        } ?: refunds.firstOrNull {
+            attemptKey != null && it.attemptKey == attemptKey
+        }
+        val pending = refunds.firstOrNull { it.refund.status in PENDING_REFUND_STATUSES }
+        val previousStatus = if (order.status == OrderStatus.REFUNDING) {
+            order.refundPreviousStatus ?: when {
+                order.deliveredAt != null -> OrderStatus.DELIVERED
+                order.shippedAt != null -> OrderStatus.SHIPPED
+                else -> OrderStatus.PAID
+            }
+        } else if (order.status == OrderStatus.PENDING_PAYMENT) OrderStatus.PAID else order.status
+        val previouslyFullyRefunded = previousStatus == OrderStatus.REFUNDED ||
+            order.deletedPreviousStatus == OrderStatus.REFUNDED || order.paymentStatus == OrderPaymentStatus.REFUNDED
+        val previousRefundedAmount = order.refundedAmount
+        order.refundedAmount = refunded
+
+        if (successful.isNotEmpty()) {
+            val confirmedIds = outboxEventRepository.findRefundConfirmationPayloads(requireNotNull(order.id))
+                .mapNotNull { mapper.readTree(it).path("refund").path("providerRefundId").asString(null) }
+                .toSet()
+            successful.filter { it.refund.providerRefundId !in confirmedIds }.forEach { details ->
+                val matchesLocalAttempt = current == details &&
+                    (attemptKey == null || details.attemptKey == null || details.attemptKey == attemptKey)
+                publishRefundNotice(order, details, REFUND_CONFIRMED_EVENT, matchesLocalAttempt)
+            }
+        }
+
+        if (successful.isNotEmpty() && refunded.compareTo(order.totalAmount) == 0) {
+            val wasCollected = order.paidAt != null || (order.status != OrderStatus.PENDING_PAYMENT && previousStatus in setOf(
+                OrderStatus.PAID, OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED,
+            ))
+            order.stripeRefundId = current?.takeIf { it.refund.status == PaymentRefundStatus.SUCCEEDED }
+                ?.refund?.providerRefundId ?: successful.first().refund.providerRefundId
+            order.paymentStatus = OrderPaymentStatus.REFUNDED
+            if (!closed) order.status = OrderStatus.REFUNDED
+            order.paymentCancellationPending = false
+            order.refundedAt = order.refundedAt ?: LocalDateTime.now(clock)
+            orderRepository.saveAndFlush(order)
+            if (!previouslyFullyRefunded && !closed) {
+                val orderId = requireNotNull(order.id)
+                paymentInventoryService.applyFullRefund(order, wasCollected)
+                eventPublisher.publishInTx("ORDER", orderId, "REFUNDED", "{\"orderId\":$orderId}")
             }
             return
         }
-        if (orderRepository.markRefunded(
-                orderId,
-                OrderStatus.REFUNDING,
-                OrderPaymentStatus.REFUNDING,
-                OrderStatus.REFUNDED,
-                OrderPaymentStatus.REFUNDED,
-                refundId,
-                LocalDateTime.now(clock),
-            ) == 0
-        ) return
-        orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
-            check(productVariantRepository.restock(it.variantId, it.quantity) == 1) {
-                "Unable to restock refunded order SKU: ${it.variantId}"
-            }
-            check(productVariantRepository.decrementSales(it.variantId, it.quantity) == 1) {
-                "Unable to decrement refunded order SKU sales: ${it.variantId}"
-            }
-        }
-        eventPublisher.publishInTx("ORDER", orderId, "REFUNDED", "{\"orderId\":$orderId}")
-        if (notify) {
-            eventPublisher.publishInTx("ORDER", orderId, REFUND_CONFIRMED_EVENT, "{\"orderId\":$orderId}")
-        }
-    }
 
-    private fun markPartiallyRefunded(order: OrderEntity, refundId: String, notify: Boolean = false) {
-        val nextStatus = if (order.status == OrderStatus.CANCELLED) OrderStatus.CANCELLED else OrderStatus.PAID
-        val changed = orderRepository.markPartiallyRefunded(
-            requireNotNull(order.id),
-            order.status,
-            OrderPaymentStatus.REFUNDING,
-            nextStatus,
-            OrderPaymentStatus.PARTIALLY_REFUNDED,
-            refundId,
-            LocalDateTime.now(clock),
-        )
-        if (notify && changed == 1) {
-            eventPublisher.publishInTx(
-                "ORDER",
-                requireNotNull(order.id),
-                REFUND_CONFIRMED_EVENT,
-                "{\"orderId\":${requireNotNull(order.id)}}",
-            )
+        if (activeLocalAttempt && current == null) {
+            // 外部部分退款计入累计金额，但不能取代尚待提交的新申请。
+            orderRepository.save(order)
+            return
         }
-    }
-
-    private fun revertRefunding(order: OrderEntity) {
-        val nextStatus = if (order.status == OrderStatus.CANCELLED) OrderStatus.CANCELLED else OrderStatus.PAID
-        orderRepository.revertRefunding(
-            requireNotNull(order.id),
-            order.status,
-            OrderPaymentStatus.REFUNDING,
-            nextStatus,
-            OrderPaymentStatus.PAID,
-        )
+        // 退款事件先到时，已核对的实收补记销量。
+        if (order.status == OrderStatus.PENDING_PAYMENT &&
+            (refunded.signum() > 0 || pending != null)
+        ) {
+            val orderId = requireNotNull(order.id)
+            order.status = OrderStatus.PAID
+            order.paymentStatus = OrderPaymentStatus.PAID
+            order.paidAt = clock.instant()
+            orderRepository.saveAndFlush(order)
+            orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
+                paymentInventoryService.account(order, it, PaymentInventoryOperation.INCREMENT_SALES)
+            }
+            // SKU 更新会清空持久化上下文，各退款分支会显式保存最终订单。
+            eventPublisher.publishInTx("ORDER", orderId, "PAID", "{\"orderId\":$orderId}")
+        }
+        val tracked = current?.takeIf { it.refund.status in PENDING_REFUND_STATUSES } ?: pending
+        if (tracked != null) {
+            if (order.paymentStatus != OrderPaymentStatus.REFUNDING || tracked != current) {
+                order.refundPreviousStatus = previousStatus
+                if (order.paymentStatus != OrderPaymentStatus.REFUNDING) {
+                    order.refundPreviousPaymentStatus = order.paymentStatus
+                    order.refundRequestedAt = LocalDateTime.now(clock)
+                }
+                order.refundAttemptKey = tracked.attemptKey
+            }
+            if (!closed && !previouslyFullyRefunded) order.status = OrderStatus.REFUNDING
+            order.paymentStatus = OrderPaymentStatus.REFUNDING
+            order.stripeRefundId = tracked.refund.providerRefundId
+            if (closed) order.paymentCancellationPending = true
+            orderRepository.save(order)
+            return
+        }
+        if (previouslyFullyRefunded || (closed && (
+                order.paymentStatus == OrderPaymentStatus.REFUND_FAILED || refunded < previousRefundedAmount
+            ))
+        ) {
+            // 全退后的冲正保留履约终态，补退成功时不再回库或冲减销量。
+            if (!closed) order.status = OrderStatus.REFUNDED
+            order.paymentStatus = OrderPaymentStatus.REFUND_FAILED
+            if (closed) order.paymentCancellationPending = true
+            orderRepository.save(order)
+            return
+        }
+        if (current?.refund?.status in setOf(PaymentRefundStatus.FAILED, PaymentRefundStatus.CANCELLED)) {
+            order.stripeRefundId = current?.refund?.providerRefundId
+            order.status = previousStatus
+            order.paymentStatus = when {
+                closed -> OrderPaymentStatus.REFUND_FAILED
+                refunded.signum() > 0 -> OrderPaymentStatus.PARTIALLY_REFUNDED
+                else -> OrderPaymentStatus.PAID
+            }
+            if (closed) order.paymentCancellationPending = true
+            orderRepository.save(order)
+            return
+        }
+        if (refunded.signum() > 0) {
+            order.status = previousStatus
+            order.paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED
+            order.stripeRefundId = successful.first().refund.providerRefundId
+            if (refunded > previousRefundedAmount) order.refundedAt = LocalDateTime.now(clock)
+            if (closed) order.paymentCancellationPending = true
+        }
+        orderRepository.save(order)
     }
 
     private fun markPaid(order: OrderEntity, paymentIntentId: String?) {
-        val orderId = requireNotNull(order.id)
-        if (
-            orderRepository.markPaid(
-                orderId,
-                OrderStatus.PENDING_PAYMENT,
-                OrderStatus.PAID,
-                clock.instant(),
-            ) == 1
+        if (recordOrderCollection(order, clock.instant(), orderRepository, orderItemRepository, paymentInventoryService, eventPublisher)) return
+        if (order.requiresCancellationCompensation() &&
+            order.paymentStatus !in setOf(OrderPaymentStatus.REFUNDED, OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUND_FAILED)
         ) {
-            orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
-                check(productVariantRepository.incrementSales(it.variantId, it.quantity) == 1) {
-                    "Unable to increment SKU sales: ${it.variantId}"
-                }
-            }
-            eventPublisher.publishInTx("ORDER", orderId, "PAID", "{\"orderId\":$orderId}")
-            return
-        }
-
-        when (orderRepository.findStatusById(orderId)) {
-            OrderStatus.PAID -> Unit
-            OrderStatus.CANCELLED -> {
-                if (paymentIntentId != null && orderRepository.markCancelledOrderRefunding(
-                        orderId,
-                        OrderStatus.CANCELLED,
-                        OrderPaymentStatus.CANCELLED,
-                        OrderPaymentStatus.REFUNDING,
-                        LocalDateTime.now(clock),
-                    ) == 1
-                ) {
-                    eventPublisher.publishInTx(
-                        "ORDER",
-                        orderId,
-                        PAYMENT_CONFLICT_REFUND_EVENT,
-                        "{\"orderId\":$orderId}",
-                    )
-                } else {
-                    logger.error("Paid Checkout session for cancelled order {} did not include a PaymentIntent", order.orderNo)
-                }
-            }
-            OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED -> logger.error(
-                "Paid Checkout session conflicts with fulfilled order {}",
-                order.orderNo,
-            )
-            else -> logger.error("Paid Checkout session could not advance order {}", order.orderNo)
+            requireNotNull(paymentIntentId) { "Paid Checkout session did not include a PaymentIntent" }
+            order.refundPreviousStatus = order.status
+            order.refundPreviousPaymentStatus = order.paymentStatus
+            order.refundAttemptKey = order.refundAttemptKey ?: refundIdempotencyKey(order.orderNo)
+            order.refundRequestedAt = LocalDateTime.now(clock)
+            order.paymentStatus = OrderPaymentStatus.REFUNDING
+            order.paymentCancellationPending = true
+            requestRefund(order)
         }
     }
 
-    private fun cancelExpiredPendingOrder(order: OrderEntity) {
+    private fun OrderEntity.currentRefundAttemptKey(cancelled: Boolean): String? =
+        refundAttemptKey ?: if (cancelled) refundIdempotencyKey(orderNo)
+        else refundRequestedAt?.let { "$orderNo:requested-refund:$it" }
+
+    private fun cancelExpiredPendingOrder(order: OrderEntity, reason: String = "CHECKOUT_SESSION_EXPIRED") {
+        if (order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT) return
         val orderId = requireNotNull(order.id)
-        if (
-            orderRepository.markCancelled(
-                orderId,
-                OrderStatus.PENDING_PAYMENT,
-                OrderStatus.CANCELLED,
-                clock.instant(),
-                "CHECKOUT_SESSION_EXPIRED",
-            ) == 0
-        ) {
-            return
-        }
+        order.status = OrderStatus.CANCELLED
+        order.paymentStatus = OrderPaymentStatus.CANCELLED
+        order.cancelledAt = clock.instant()
+        order.cancelReason = reason
+        order.paymentCancellationPending = false
+        orderRepository.saveAndFlush(order)
         orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
-            check(productVariantRepository.restock(it.variantId, it.quantity) == 1) {
-                "Unable to restock expired order SKU: ${it.variantId}"
-            }
+            paymentInventoryService.account(order, it, PaymentInventoryOperation.RESTOCK)
         }
         eventPublisher.publishInTx("ORDER", orderId, "TIMEOUT", "{\"orderId\":$orderId}")
         eventPublisher.publishInTx("ORDER", orderId, "CANCELLED", "{\"orderId\":$orderId}")
     }
 
+    private fun OrderEntity.requiresCancellationCompensation(): Boolean =
+        status == OrderStatus.CANCELLED || (status == OrderStatus.DELETED &&
+            deletedPreviousStatus !in setOf(OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED) &&
+            (paymentCancellationPending || paymentStatus in setOf(
+                OrderPaymentStatus.PENDING_PAYMENT, OrderPaymentStatus.PROCESSING,
+                OrderPaymentStatus.CANCELLED, OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUND_FAILED,
+            )))
+
+    private data class PaymentSnapshot(
+        val id: Long, val orderNo: String, val customerId: Long, val status: OrderStatus,
+        val paymentStatus: OrderPaymentStatus, val paymentIntentId: String?, val sessionId: String?,
+        val attemptKey: String?, val refundId: String?, val revision: Long,
+        val totalAmount: BigDecimal, val currency: String, val cancellationPending: Boolean, val provider: String,
+    )
+    private data class PaymentObservation(
+        val session: StripeCheckoutSession?, val payment: PaymentTransaction?, val paymentIntentId: String?,
+        val refunds: List<StripeRefundDetails>,
+    )
     private companion object {
         const val PAYMENT_CANCEL_OR_REFUND_EVENT = "PAYMENT_CANCEL_OR_REFUND"
         const val PAYMENT_CONFLICT_REFUND_EVENT = "PAYMENT_CONFLICT_REFUND"
         const val PAYMENT_REFUND_REQUESTED_EVENT = "PAYMENT_REFUND_REQUESTED"
         const val REFUND_CONFIRMED_EVENT = "REFUND_CONFIRMED"
-        const val CANCELLED_ORDER_REFUND_SUFFIX = ":cancelled-order-refund"
-        const val REQUESTED_REFUND_SUFFIX = ":requested-refund"
-        val SUPPORTED_EVENTS = setOf(
-            "checkout.session.completed",
-            "checkout.session.async_payment_succeeded",
-            "checkout.session.async_payment_failed",
-            "checkout.session.expired",
-            "refund.created",
-            "refund.failed",
-            "refund.updated",
+        val SUPPORTED_EVENTS = setOf("checkout.session.completed", "checkout.session.async_payment_succeeded",
+            "checkout.session.async_payment_failed", "checkout.session.expired", "refund.created", "refund.failed", "refund.updated") +
+            PaymentDisputeCase.webhookEventTypes
+        val COLLECTED_RECONCILIATION_STATUSES = setOf(
+            OrderPaymentStatus.PAID, OrderPaymentStatus.PARTIALLY_REFUNDED, OrderPaymentStatus.REFUNDED,
         )
+        val PENDING_REFUND_STATUSES = setOf(PaymentRefundStatus.PENDING, PaymentRefundStatus.PROCESSING, PaymentRefundStatus.UNKNOWN)
+        val mapper = JsonMapper()
         val logger = LoggerFactory.getLogger(OrderPaymentServiceImpl::class.java)
-
-        fun refundIdempotencyKey(orderNo: String): String = orderNo + CANCELLED_ORDER_REFUND_SUFFIX
-
-        fun requestedRefundIdempotencyKey(order: OrderEntity): String =
-            order.orderNo + REQUESTED_REFUND_SUFFIX + ":" + requireNotNull(order.refundRequestedAt)
-
+        fun refundIdempotencyKey(orderNo: String): String = "$orderNo:cancelled-order-refund"
     }
-
-    private fun OrderEntity.isRefunding(): Boolean =
-        paymentStatus == OrderPaymentStatus.REFUNDING && status in setOf(OrderStatus.REFUNDING, OrderStatus.CANCELLED)
-
-    private fun Refund.amountMatchesOrder(order: OrderEntity): Boolean {
-        val amount = amount ?: return false
-        val currency = currency?.uppercase() ?: return false
-        return PaymentAmount(BigDecimal.valueOf(amount).movePointLeft(2), currency).amountMatchesOrder(order)
-    }
-
-    private fun PaymentAmount.amountMatchesOrder(order: OrderEntity): Boolean =
-        currency == order.currency && value.compareTo(order.totalAmount) == 0
-
-    private fun top.foxball.shopmall.service.payMent.PaymentRefund.amountMatchesOrder(order: OrderEntity): Boolean =
-        amount.amountMatchesOrder(order)
 }
+
+/** 查询期间本地状态已推进，丢弃旧快照，由任务重试或下一轮对账重新查询。 */
+class PaymentObservationChangedException : RuntimeException("Payment changed while querying Stripe; retry reconciliation")

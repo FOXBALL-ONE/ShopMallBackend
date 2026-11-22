@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.service.AdminOrderQuery
 import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.OrderService
@@ -24,6 +25,7 @@ import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.math.BigDecimal
 import java.time.Instant
+import java.time.LocalDateTime
 
 /**
  * @folder 管理端/订单
@@ -67,6 +69,8 @@ class AdminOrderController(
             val status: String,
             @param:JsonProperty("payment_status")
             val paymentStatus: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
             @param:JsonProperty("total_amount")
             val totalAmount: BigDecimal,
             val currency: String,
@@ -103,6 +107,7 @@ class AdminOrderController(
                 customerUsername = requireNotNull(customerUsernames[order.customerId]) { "订单客户不存在" },
                 status = order.status.name,
                 paymentStatus = order.paymentStatus.name,
+                paymentProvider = order.effectivePaymentProvider,
                 totalAmount = order.totalAmount,
                 currency = order.currency,
                 createdAt = order.createdAt,
@@ -186,12 +191,26 @@ class AdminOrderController(
             @param:JsonProperty("total_amount")
             val totalAmount: BigDecimal,
             val currency: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            @param:JsonProperty("provider_trade_no")
+            val providerTradeNo: String?,
+            @param:JsonProperty("merchant_trade_no")
+            val merchantTradeNo: String?,
+            @param:JsonProperty("alipay_seller_id")
+            val alipaySellerId: String?,
+            @param:JsonProperty("alipay_started_at")
+            val alipayStartedAt: LocalDateTime?,
+            @param:JsonProperty("payment_reconciled_at")
+            val paymentReconciledAt: LocalDateTime?,
             @param:JsonProperty("payment_intent_id")
             val paymentIntentId: String?,
             @param:JsonProperty("stripe_checkout_session_id")
             val stripeCheckoutSessionId: String?,
             @param:JsonProperty("stripe_refund_id")
             val stripeRefundId: String?,
+            @param:JsonProperty("provider_refund_id")
+            val providerRefundId: String?,
             @param:JsonProperty("shipping_address")
             val shippingAddress: AddressData,
             @param:JsonProperty("client_message")
@@ -225,6 +244,7 @@ class AdminOrderController(
 
         val details = orderService.getAdmin(adminId, orderNo)
         val order = details.order
+        val paymentProvider = order.effectivePaymentProvider
         val customerUsername = requireNotNull(userService.getUsernameById(order.customerId)) { "订单客户不存在" }
         val address = order.shippingAddress
         val items = details.items.map { item ->
@@ -258,9 +278,24 @@ class AdminOrderController(
             discountAmount = order.discountAmount,
             totalAmount = order.totalAmount,
             currency = order.currency,
+            paymentProvider = paymentProvider,
+            providerTradeNo = when (paymentProvider) {
+                "alipay" -> order.alipayTradeNo
+                "stripe" -> order.paymentIntentId
+                else -> null
+            },
+            merchantTradeNo = order.orderNo.takeIf { paymentProvider == "alipay" },
+            alipaySellerId = order.alipaySellerId.takeIf { paymentProvider == "alipay" },
+            alipayStartedAt = order.alipayStartedAt,
+            paymentReconciledAt = order.paymentReconciledAt,
             paymentIntentId = order.paymentIntentId,
             stripeCheckoutSessionId = order.stripeCheckoutSessionId,
             stripeRefundId = order.stripeRefundId,
+            providerRefundId = when (paymentProvider) {
+                "alipay" -> order.refundAttemptKey
+                "stripe" -> order.stripeRefundId
+                else -> null
+            },
             shippingAddress = AddressData(
                 name = address.name,
                 phone = address.phone,
@@ -293,7 +328,7 @@ class AdminOrderController(
     }
 
     /**
-     * @api 手动查询订单的 Stripe 收款状态
+     * @api 手动查询订单的渠道收款状态
      * @param orderNo 订单编号
      */
     @PostMapping("/{order_no}/payment-status")
@@ -309,6 +344,14 @@ class AdminOrderController(
             @param:JsonProperty("payment_status")
             val paymentStatus: String,
             val provider: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            @param:JsonProperty("provider_trade_no")
+            val providerTradeNo: String?,
+            @param:JsonProperty("merchant_trade_no")
+            val merchantTradeNo: String?,
+            @param:JsonProperty("provider_raw_status")
+            val providerRawStatus: String?,
             @param:JsonProperty("provider_status")
             val providerStatus: String,
             @param:JsonProperty("query_source")
@@ -339,6 +382,86 @@ class AdminOrderController(
             orderStatus = payment.orderStatus.name,
             paymentStatus = payment.paymentStatus.name,
             provider = payment.provider.value,
+            paymentProvider = payment.provider.value,
+            providerTradeNo = payment.providerTradeNo ?: payment.paymentIntentId,
+            merchantTradeNo = payment.merchantTradeNo,
+            providerRawStatus = payment.rawStatus ?: payment.paymentIntentStatus
+                ?: payment.checkoutPaymentStatus ?: payment.checkoutSessionStatus,
+            providerStatus = payment.providerStatus.name,
+            querySource = payment.querySource.name,
+            paymentIntentId = payment.paymentIntentId,
+            stripeCheckoutSessionId = payment.checkoutSessionId,
+            paymentIntentStatus = payment.paymentIntentStatus,
+            checkoutSessionStatus = payment.checkoutSessionStatus,
+            checkoutPaymentStatus = payment.checkoutPaymentStatus,
+            amount = payment.amount?.value,
+            currency = payment.amount?.currency,
+            amountMatchesOrder = payment.amountMatchesOrder,
+            failureCode = payment.failureCode,
+            failureMessage = payment.failureMessage,
+        )
+        return builder.ok()
+            .data(rs)
+            .build()
+    }
+
+    /** 核验渠道收款金额、币种及交易状态后同步本地订单。 */
+    @PostMapping("/{order_no}/reconcile-payment")
+    fun reconcilePayment(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("order_no") orderNo: String,
+    ): ResponseEntity<Response> {
+        data class Response(
+            @param:JsonProperty("order_no")
+            val orderNo: String,
+            @param:JsonProperty("order_status")
+            val orderStatus: String,
+            @param:JsonProperty("payment_status")
+            val paymentStatus: String,
+            val provider: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
+            @param:JsonProperty("provider_trade_no")
+            val providerTradeNo: String?,
+            @param:JsonProperty("merchant_trade_no")
+            val merchantTradeNo: String?,
+            @param:JsonProperty("provider_raw_status")
+            val providerRawStatus: String?,
+            @param:JsonProperty("provider_status")
+            val providerStatus: String,
+            @param:JsonProperty("query_source")
+            val querySource: String,
+            @param:JsonProperty("payment_intent_id")
+            val paymentIntentId: String?,
+            @param:JsonProperty("stripe_checkout_session_id")
+            val stripeCheckoutSessionId: String?,
+            @param:JsonProperty("payment_intent_status")
+            val paymentIntentStatus: String?,
+            @param:JsonProperty("checkout_session_status")
+            val checkoutSessionStatus: String?,
+            @param:JsonProperty("checkout_payment_status")
+            val checkoutPaymentStatus: String?,
+            val amount: BigDecimal?,
+            val currency: String?,
+            @param:JsonProperty("amount_matches_order")
+            val amountMatchesOrder: Boolean?,
+            @param:JsonProperty("failure_code")
+            val failureCode: String?,
+            @param:JsonProperty("failure_message")
+            val failureMessage: String?,
+        )
+
+        val payment = orderPaymentService.reconcileAdminPayment(adminId, orderNo)
+        val rs = Response(
+            orderNo = payment.orderNo,
+            orderStatus = payment.orderStatus.name,
+            paymentStatus = payment.paymentStatus.name,
+            provider = payment.provider.value,
+            paymentProvider = payment.provider.value,
+            providerTradeNo = payment.providerTradeNo ?: payment.paymentIntentId,
+            merchantTradeNo = payment.merchantTradeNo,
+            providerRawStatus = payment.rawStatus ?: payment.paymentIntentStatus
+                ?: payment.checkoutPaymentStatus ?: payment.checkoutSessionStatus,
             providerStatus = payment.providerStatus.name,
             querySource = payment.querySource.name,
             paymentIntentId = payment.paymentIntentId,
@@ -447,12 +570,24 @@ class AdminOrderController(
             .build()
     }
 
-    /** @api 查询 Stripe 退款状态 */
+    /** @api 查询支付渠道的退款状态 */
     @PostMapping("/{order_no}/refund-status")
     fun queryRefundStatus(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("order_no") orderNo: String,
     ): ResponseEntity<Response> {
+        data class RefundData(
+            @param:JsonProperty("stripe_refund_id")
+            val stripeRefundId: String?,
+            @param:JsonProperty("provider_refund_id")
+            val providerRefundId: String?,
+            @param:JsonProperty("provider_refund_status")
+            val providerRefundStatus: String,
+            @param:JsonProperty("refund_amount")
+            val refundAmount: BigDecimal,
+            val currency: String,
+        )
+
         data class Response(
             @param:JsonProperty("order_no")
             val orderNo: String,
@@ -460,8 +595,12 @@ class AdminOrderController(
             val orderStatus: String,
             @param:JsonProperty("payment_status")
             val paymentStatus: String,
+            @param:JsonProperty("payment_provider")
+            val paymentProvider: String,
             @param:JsonProperty("stripe_refund_id")
             val stripeRefundId: String?,
+            @param:JsonProperty("provider_refund_id")
+            val providerRefundId: String?,
             @param:JsonProperty("provider_refund_status")
             val providerRefundStatus: String?,
             @param:JsonProperty("refund_amount")
@@ -469,6 +608,11 @@ class AdminOrderController(
             val currency: String?,
             @param:JsonProperty("amount_matches_order")
             val amountMatchesOrder: Boolean?,
+            @param:JsonProperty("refunded_amount")
+            val refundedAmount: BigDecimal,
+            @param:JsonProperty("remaining_refundable_amount")
+            val remainingRefundableAmount: BigDecimal,
+            val refunds: List<RefundData>,
         )
 
         val refund = orderPaymentService.queryAdminRefundStatus(adminId, orderNo)
@@ -476,11 +620,24 @@ class AdminOrderController(
             orderNo = refund.orderNo,
             orderStatus = refund.orderStatus.name,
             paymentStatus = refund.paymentStatus.name,
-            stripeRefundId = refund.stripeRefundId,
+            paymentProvider = refund.paymentProvider,
+            stripeRefundId = refund.stripeRefundId.takeIf { refund.paymentProvider == "stripe" },
+            providerRefundId = refund.providerRefundId ?: refund.stripeRefundId.takeIf { refund.paymentProvider == "stripe" },
             providerRefundStatus = refund.providerRefundStatus,
             refundAmount = refund.refundAmount?.value,
-            currency = refund.refundAmount?.currency,
+            currency = refund.refundAmount?.currency ?: "CNY".takeIf { refund.paymentProvider == "alipay" },
             amountMatchesOrder = refund.amountMatchesOrder,
+            refundedAmount = refund.refundedAmount,
+            remainingRefundableAmount = refund.remainingRefundableAmount,
+            refunds = refund.refunds.map {
+                RefundData(
+                    stripeRefundId = it.stripeRefundId.takeIf { refund.paymentProvider == "stripe" },
+                    providerRefundId = it.providerRefundId ?: it.stripeRefundId.takeIf { refund.paymentProvider == "stripe" },
+                    providerRefundStatus = it.providerRefundStatus,
+                    refundAmount = it.refundAmount.value,
+                    currency = it.refundAmount.currency,
+                )
+            },
         )
         return builder.ok().data(rs).build()
     }

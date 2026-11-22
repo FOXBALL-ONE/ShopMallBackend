@@ -29,9 +29,9 @@ class ProductController(
         @RequestParam("keyword", required = false) @Size(max = 200) keyword: String?,
         @RequestParam("page", defaultValue = "1") @Min(1) page: Int,
         @RequestParam("size", defaultValue = "24") @Min(1) @jakarta.validation.constraints.Max(100) size: Int,
+        @RequestParam("sort_by", defaultValue = "CREATED_AT") sortBy: ProductService.SortBy,
+        @RequestParam("ascending", defaultValue = "false") ascending: Boolean,
     ): ResponseEntity<Response> {
-        data class AttributeData(val code: String, val value: String)
-        data class MaterialData(val name: String, val percentage: String)
         data class ImageData(
             val url: String,
             @param:JsonProperty("alt_text") val altText: String?,
@@ -48,24 +48,16 @@ class ProductController(
             @param:JsonProperty("warehouse_volume") val warehouseVolume: Int,
             @param:JsonProperty("sales_volume") val salesVolume: Long,
             @param:JsonProperty("display_order") val displayOrder: Int,
-            val attributes: List<AttributeData>,
         )
         data class ProductData(
             val id: Long,
+            val version: Long,
             @param:JsonProperty("product_type") val productType: String,
             @param:JsonProperty("category_id") val categoryId: Long?,
             val name: String,
             val status: String,
-            val highlights: List<String>,
-            val materials: List<MaterialData>,
             val images: List<ImageData>,
             @param:JsonProperty("video_url") val videoUrl: String?,
-            val attributes: List<AttributeData>,
-            @param:JsonProperty("fit_sense") val fitSense: String?,
-            val description: String?,
-            @param:JsonProperty("design_and_extras") val designAndExtras: List<String>,
-            @param:JsonProperty("care_instructions") val careInstructions: List<String>,
-            val tags: List<String>,
             val score: Float?,
             val variants: List<VariantData>,
             @param:JsonProperty("created_at") val createdAt: LocalDateTime?,
@@ -74,27 +66,19 @@ class ProductController(
         data class Pagination(val page: Int, val size: Int, @param:JsonProperty("total_items") val totalItems: Long, @param:JsonProperty("total_pages") val totalPages: Int)
         data class Response(val list: List<ProductData>, val pagination: Pagination)
 
-        val products = productService.listPublished(productType, categoryId, keyword, page - 1, size)
+        val products = productService.listPublished(productType, categoryId, keyword, page - 1, size, sortBy, ascending)
         val list = products.content.map { product ->
             ProductData(
                 id = requireNotNull(product.id),
-                productType = requireNotNull(product.productType).code,
-                categoryId = product.category?.id,
+                version = product.version,
+                productType = product.productType,
+                categoryId = product.categoryId,
                 name = product.name,
                 status = product.status.name,
-                highlights = product.highlights.toList(),
-                materials = product.materials.map { MaterialData(it.name, it.percentage.toPlainString()) },
                 images = product.images.mapIndexed { index, image -> ImageData(image.url, image.altText, image.primary, index) },
                 videoUrl = product.videoUrl,
-                attributes = product.attributes.map { AttributeData(it.code, it.value) },
-                fitSense = product.fitSense,
-                description = product.description,
-                designAndExtras = product.designAndExtras.toList(),
-                careInstructions = product.careInstructions.map { it.text },
-                tags = product.tags.map { it.name }.sorted(),
                 score = product.score,
                 variants = product.variants
-                    .filter { it.status == ProductVariant.Status.ACTIVE }
                     .map {
                         VariantData(
                             id = requireNotNull(it.id),
@@ -106,14 +90,14 @@ class ProductController(
                             warehouseVolume = it.warehouseVolume,
                             salesVolume = it.salesVolume,
                             displayOrder = it.displayOrder,
-                            attributes = it.attributes.map { attribute -> AttributeData(attribute.code, attribute.value) },
                         )
                     },
                 createdAt = product.createdAt,
                 updatedAt = product.updatedAt,
             )
         }
-        return builder.ok().data(Response(list, Pagination(page, size, products.totalElements, products.totalPages))).build()
+        val rs = Response(list, Pagination(page, size, products.totalElements, products.totalPages))
+        return builder.ok().data(rs).build()
     }
 
     @GetMapping("/api/products/{id}")
@@ -140,6 +124,7 @@ class ProductController(
         )
         data class Response(
             val id: Long,
+            val version: Long,
             @param:JsonProperty("product_type") val productType: String,
             @param:JsonProperty("category_id") val categoryId: Long?,
             val name: String,
@@ -163,6 +148,7 @@ class ProductController(
         val product = productService.getPublished(id) ?: return builder.notFound().build()
         val rs = Response(
             id = requireNotNull(product.id),
+            version = product.version,
             productType = requireNotNull(product.productType).code,
             categoryId = product.category?.id,
             name = product.name,

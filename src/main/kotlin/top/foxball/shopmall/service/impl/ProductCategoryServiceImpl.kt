@@ -6,6 +6,8 @@ import top.foxball.shopmall.entity.jdbc.ProductCategory
 import top.foxball.shopmall.repository.ProductCategoryRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.handler.ParamErrorException
+import top.foxball.shopmall.handler.BusinessException
+import org.springframework.http.HttpStatus
 import top.foxball.shopmall.service.ProductCategoryService
 
 @Service
@@ -29,6 +31,7 @@ class ProductCategoryServiceImpl(
         displayOrder: Int,
         status: ProductCategory.Status,
     ): ProductCategory {
+        repository.findAllForUpdate()
         val normalizedCode = normalize(code, name, description, displayOrder)
         if (repository.existsByCode(normalizedCode)) throw ParamErrorException("分类 code 已存在")
         val parent = parentId?.let { repository.findById(it).orElseThrow { ParamErrorException("上级分类不存在") } }
@@ -53,15 +56,22 @@ class ProductCategoryServiceImpl(
         parentId: Long?,
         displayOrder: Int,
         status: ProductCategory.Status,
+        version: Long?,
     ): ProductCategory? {
-        val category = repository.findById(id).orElse(null) ?: return null
+        val categories = repository.findAllForUpdate().associateBy { requireNotNull(it.id) }
+        val category = categories[id] ?: return null
+        if (version == null || version != category.version) {
+            throw BusinessException(HttpStatus.CONFLICT, "商品分类已更新，请刷新后重新编辑")
+        }
         if (normalize(code, name, description, displayOrder) != category.code) throw ParamErrorException("分类 code 创建后不能修改")
         if (parentId == id) throw ParamErrorException("分类不能将自身设置为上级分类")
-        val parent = parentId?.let { repository.findById(it).orElseThrow { ParamErrorException("上级分类不存在") } }
+        val parent = parentId?.let { categories[it] ?: throw ParamErrorException("上级分类不存在") }
         var ancestor = parent
+        val visited = mutableSetOf<Long>()
         while (ancestor != null) {
-            if (ancestor.id == id) throw ParamErrorException("分类层级不能形成循环")
-            ancestor = ancestor.parent
+            val ancestorId = requireNotNull(ancestor.id)
+            if (ancestorId == id || !visited.add(ancestorId)) throw ParamErrorException("分类层级不能形成循环")
+            ancestor = ancestor.parent?.id?.let(categories::get)
         }
         category.name = name.trim()
         category.description = description?.trim()?.takeIf(String::isNotEmpty)
@@ -73,7 +83,7 @@ class ProductCategoryServiceImpl(
 
     @Transactional
     override fun delete(id: Long): Boolean {
-        val category = repository.findById(id).orElse(null) ?: return false
+        val category = repository.findAllForUpdate().firstOrNull { it.id == id } ?: return false
         if (repository.existsByParent_Id(id)) throw ParamErrorException("分类仍有子分类，不能删除")
         if (productRepository.existsByCategory_Id(id)) throw ParamErrorException("分类仍被商品使用，不能删除")
         repository.delete(category)

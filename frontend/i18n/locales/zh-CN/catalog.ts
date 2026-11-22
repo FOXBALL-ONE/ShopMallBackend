@@ -1,5 +1,14 @@
+import { catalogDetailMessages } from '../../../app/i18n/catalog-detail'
+
 export default defineI18nLocale(() => ({
+  ...catalogDetailMessages['zh-CN'],
   catalogPage: {
+    pagination: {
+      label: '商品分页',
+      previous: '上一页',
+      next: '下一页',
+      page: '第 {current} 页，共 {total} 页',
+    },
     sort: {
       label: '排序',
       sortBy: '排序方式',
@@ -18,12 +27,15 @@ export default defineI18nLocale(() => ({
       COVER_UP: '罩衫',
     },
     search: {
+      categoriesFailed: '分类加载失败。',
+      loadFailed: '商品加载失败，请重试。',
+      loading: '正在加载商品',
       seoTitle: '搜索 | Pelissa',
       seoQueryTitle: '搜索：{query} | Pelissa',
       seoDescription: '搜索 Pelissa 内衣、居家和泳装系列。',
       eyebrow: '寻找你的 PELISSA',
       title: '搜索全部系列。',
-      intro: '可以尝试风格、面料、颜色或版型，例如蕾丝、缎面、泳装、居家或黑色。',
+      intro: '输入商品名称，再按分类或价格筛选。',
       label: '搜索 Pelissa 商品',
       placeholder: '你在寻找什么？',
       submit: '搜索',
@@ -32,15 +44,15 @@ export default defineI18nLocale(() => ({
       resultsFor: '“{query}”的搜索结果',
       allPieces: '全部 Pelissa 商品',
       matches: '找到 {count} 件商品',
-      coverage: '搜索范围包含商品名称、颜色、描述、标签、版型说明、亮点和设计细节。',
-      filterLabel: '按系列筛选搜索结果',
+      coverage: '按商品名称搜索；选择分类时包含其子分类。',
+      filterLabel: '按分类筛选',
       all: '全部',
       emptyEyebrow: '没有找到结果',
       noMatch: '没有找到与“{query}”匹配的商品',
       emptyCopy: '请检查拼写、尝试“蕾丝”或“泳装”，也可以浏览下方系列。',
       clear: '清除搜索',
       discoverEyebrow: '还不知道从哪里开始？',
-      discoverTitle: '按风格选购。',
+      discoverTitle: '浏览商品分类。',
     },
     collection: {
       seoShopDescription: '探索 Pelissa 系列中的全部在售商品。',
@@ -67,7 +79,7 @@ export default defineI18nLocale(() => ({
       loadingProducts: '正在加载商品',
       loadFailedTitle: '暂时无法加载此系列。',
       loadFailedCopy: '商品目录服务暂时不可用，请重试。',
-      emptyTitle: '此系列暂时没有商品。',
+      emptyTitle: '暂无符合条件的商品。',
       emptyCopy: '可以尝试其他商品类型，或浏览完整的 Pelissa 系列。',
       clearFilter: '清除筛选',
       detailImageAlt: 'Pelissa 蕾丝与面料细节',

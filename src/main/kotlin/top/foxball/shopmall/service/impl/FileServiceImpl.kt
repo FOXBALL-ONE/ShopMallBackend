@@ -3,6 +3,7 @@ package top.foxball.shopmall.service.impl
 import org.springframework.stereotype.Service
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.Pageable
+import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.support.TransactionSynchronization
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.multipart.MultipartFile
@@ -12,7 +13,6 @@ import top.foxball.shopmall.entity.jdbc.StoredFile
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.ResourceNotFoundException
-import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.StoredFileRepository
 import top.foxball.shopmall.service.DownloadableFile
 import top.foxball.shopmall.service.FileDetails
@@ -36,12 +36,11 @@ import java.util.UUID
 /**
  * 基于本地文件系统的文件服务实现。
  *
- * 上传先写入受控存储目录再持久化元数据；删除先移动到暂存目录，数据库删除失败时恢复内容。
+ * 上传先写入受控存储目录再持久化元数据；删除在元数据事务提交后清理物理文件。
  */
 @Service
 class FileServiceImpl(
     private val fileRepository: StoredFileRepository,
-    private val productRepository: ProductRepository,
     private val properties: FileProperties,
     private val linkSigner: FileLinkSigner,
 ) : FileService {
@@ -51,6 +50,7 @@ class FileServiceImpl(
         Files.createDirectories(storageRoot)
     }
 
+    @Transactional
     override fun upload(ownerId: Long, files: List<MultipartFile>): List<FileDetails> {
         validateUploadBatch(files)
         val stored = mutableListOf<StoredUpload>()
@@ -123,40 +123,54 @@ class FileServiceImpl(
         )
     }
 
+    @Transactional
     override fun delete(ownerId: Long, fileId: UUID) {
-        val stored = fileRepository.findByIdAndOwnerId(fileId, ownerId) ?: run {
-            val existing = fileRepository.findById(fileId).orElse(null)
-            if (existing != null && existing.ownerId != ownerId) {
-                throw ForbiddenException("只能删除自己的文件")
-            }
-            throw ResourceNotFoundException("File does not exist or is no longer available.")
+        val stored = fileRepository.findAllByIdForUpdate(listOf(fileId)).singleOrNull() ?: throw fileNotFound()
+        if (stored.ownerId != ownerId) {
+            throw ForbiddenException("只能删除自己的文件")
         }
+        ensureNotReferencedProductMedia(listOf(stored))
         deleteStoredFiles(listOf(stored))
     }
 
+    @Transactional
     override fun deleteBatch(ownerId: Long, fileIds: List<UUID>) {
         validateFileIds(fileIds)
-        deleteStoredFiles(findOwnedFiles(ownerId, fileIds))
+        val files = fileRepository.findAllByIdForUpdate(fileIds)
+        if (files.any { it.ownerId != ownerId }) throw ForbiddenException("只能访问自己的文件")
+        if (files.size != fileIds.size) {
+            throw ResourceNotFoundException("One or more files do not exist or are not available.")
+        }
+        ensureNotReferencedProductMedia(files)
+        deleteStoredFiles(files)
     }
 
+    @Transactional
     override fun deleteAllByOwnerId(ownerId: Long) {
         deleteAllByOwnerIds(listOf(ownerId))
     }
 
+    @Transactional
     override fun deleteAllByOwnerIds(ownerIds: Collection<Long>) {
         val distinctOwnerIds = ownerIds.distinct()
         if (distinctOwnerIds.isEmpty()) return
 
-        val files = fileRepository.findAllByOwnerIdInOrderByCreatedAtAsc(distinctOwnerIds)
+        val files = fileRepository.findAllByOwnerIdForUpdate(distinctOwnerIds)
         if (files.isEmpty()) return
 
-        val referencedProductMediaFileIds = (productRepository.findAllImageUrls() + productRepository.findAllVideoUrls())
-            .mapNotNull { PRODUCT_FILE_ID_PATTERN.find(it)?.groupValues?.get(1) }
-            .mapNotNull { runCatching { UUID.fromString(it) }.getOrNull() }
-            .toSet()
-        val deletableFiles = files.filterNot { it.id in referencedProductMediaFileIds }
+        val referencedFileIds = findReferencedFileIds(files)
+        val deletableFiles = files.filterNot { it.id in referencedFileIds }
         if (deletableFiles.isNotEmpty()) deleteStoredFiles(deletableFiles)
     }
+
+    private fun ensureNotReferencedProductMedia(files: Collection<StoredFile>) {
+        if (findReferencedFileIds(files).isNotEmpty()) {
+            throw ForbiddenException("文件仍被商品或历史订单引用，不能删除")
+        }
+    }
+
+    private fun findReferencedFileIds(files: Collection<StoredFile>): Set<UUID> =
+        fileRepository.findReferencedProductMediaIds(files.map(StoredFile::id))
 
     private fun validateUploadBatch(files: List<MultipartFile>) {
         if (files.isEmpty()) throw ParamErrorException("At least one file is required.")
@@ -298,14 +312,16 @@ class FileServiceImpl(
     private fun fileNotFound() = ResourceNotFoundException("File does not exist or is no longer available.")
 
     private fun deleteStoredFiles(files: List<StoredFile>) {
-        // 先移动而非直接删除：元数据事务/flush 失败时可将内容恢复到原路径。
         val staged = mutableListOf<StagedDeletion>()
         try {
-            files.forEach { stored -> stageForDeletion(stored)?.let(staged::add) }
+            files.filter { it.storage == LOCAL_STORAGE }
+                .forEach { stored -> stageForDeletion(stored)?.let(staged::add) }
         } catch (ex: Exception) {
             restoreStagedFiles(staged)
             throw IllegalStateException("Unable to stage file content for deletion.", ex)
         }
+        val synchronizationActive = TransactionSynchronizationManager.isSynchronizationActive()
+        if (synchronizationActive) registerDeletionSynchronization(staged)
         try {
             fileRepository.deleteAll(files)
             fileRepository.flush()
@@ -313,17 +329,31 @@ class FileServiceImpl(
             restoreStagedFiles(staged)
             throw ex
         }
-        staged.forEach { deletePathQuietly(it.stagedPath) }
+        if (!synchronizationActive) staged.forEach { deletePathQuietly(it.stagedPath) }
+    }
+
+    private fun registerDeletionSynchronization(staged: List<StagedDeletion>) {
+        TransactionSynchronizationManager.registerSynchronization(
+            object : TransactionSynchronization {
+                override fun afterCompletion(status: Int) {
+                    if (status == TransactionSynchronization.STATUS_COMMITTED) {
+                        staged.forEach { deletePathQuietly(it.stagedPath) }
+                    } else {
+                        restoreStagedFiles(staged)
+                    }
+                }
+            },
+        )
     }
 
     private fun stageForDeletion(stored: StoredFile): StagedDeletion? {
         val originalPath = resolveStoredPath(stored.relativePath)
         if (!Files.exists(originalPath)) return null
-        val trashPath = storageRoot.resolve(DELETION_STAGING_DIRECTORY)
+        val stagedPath = storageRoot.resolve(DELETION_STAGING_DIRECTORY)
             .resolve("${stored.id}-${UUID.randomUUID()}")
-        Files.createDirectories(trashPath.parent)
-        moveFile(originalPath, trashPath)
-        return StagedDeletion(originalPath, trashPath)
+        Files.createDirectories(stagedPath.parent)
+        moveFile(originalPath, stagedPath)
+        return StagedDeletion(originalPath, stagedPath)
     }
 
     private fun restoreStagedFiles(staged: List<StagedDeletion>) {
@@ -337,7 +367,6 @@ class FileServiceImpl(
     }
 
     private fun moveFile(source: Path, target: Path) {
-        // 同一存储根目录内优先原子移动；不支持时退回普通移动以兼容文件系统。
         try {
             Files.move(source, target, StandardCopyOption.ATOMIC_MOVE)
         } catch (_: AtomicMoveNotSupportedException) {
@@ -392,11 +421,8 @@ class FileServiceImpl(
         const val MAX_ORIGINAL_FILENAME_LENGTH = 255
         const val MIN_PRINTABLE_CHARACTER = 32
         const val DELETE_CHARACTER = 127
-        const val DELETION_STAGING_DIRECTORY = ".deleting"
         const val LOCAL_STORAGE = "local"
+        const val DELETION_STAGING_DIRECTORY = ".deleting"
         val EXTENSION_PATTERN = Regex("[A-Za-z0-9]{1,10}")
-        val PRODUCT_FILE_ID_PATTERN = Regex(
-            "(?:^|/)api/product-(?:images|videos)/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[?#]|$)",
-        )
     }
 }

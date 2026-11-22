@@ -16,6 +16,7 @@ import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.service.ShoppingCartItemView
 import top.foxball.shopmall.service.ShoppingCartService
 import top.foxball.shopmall.service.ShoppingCartView
+import top.foxball.shopmall.service.ShoppingCartVariantAttribute
 import java.math.BigDecimal
 
 @Service
@@ -114,6 +115,7 @@ class ShoppingCartServiceImpl(
                 primaryImage = product.images.firstOrNull { it.primary }?.url,
                 createdAt = item.createdAt,
                 updatedAt = item.updatedAt,
+                variantAttributes = variant.attributes.map { ShoppingCartVariantAttribute(it.code, it.value) },
             )
         }
         return ShoppingCartView(

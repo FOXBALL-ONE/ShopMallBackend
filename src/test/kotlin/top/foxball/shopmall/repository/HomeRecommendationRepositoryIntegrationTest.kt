@@ -4,7 +4,9 @@ import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.data.domain.PageRequest
+import org.springframework.data.redis.listener.RedisMessageListenerContainer
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationPlan
 import top.foxball.shopmall.entity.jdbc.Product
@@ -17,6 +19,8 @@ import kotlin.test.assertEquals
 
 @SpringBootTest
 @ActiveProfiles("test")
+@MockitoBean(name = "redisMessageListenerContainer", types = [RedisMessageListenerContainer::class])
+@MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 @Transactional
 class HomeRecommendationRepositoryIntegrationTest {
     @Autowired

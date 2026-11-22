@@ -30,7 +30,8 @@ class PaymentIntentCoordinator(
             val paymentIntent = stripeClient.v1().paymentIntents().retrieve(paymentIntentId)
             if (paymentIntent.status == "succeeded") {
                 refund = stripeClient.v1().refunds().create(
-                    RefundCreateParams.builder().setPaymentIntent(paymentIntentId).build(),
+                    RefundCreateParams.builder().setPaymentIntent(paymentIntentId)
+                        .putMetadata("refundAttemptKey", idempotencyKey).build(),
                     RequestOptions.builder().setIdempotencyKey(idempotencyKey).build(),
                 )
             } else if (paymentIntent.status != "canceled") {
@@ -55,6 +56,7 @@ class PaymentIntentCoordinator(
         val lockId = checkoutSessionId ?: paymentIntentId ?: return null
         var refund: Refund? = null
         withLock(lockId) {
+            var checkoutExpired = false
             val resolvedPaymentIntentId = checkoutSessionId?.let { sessionId ->
                 val session = stripeClient.v1().checkout().sessions().retrieve(sessionId)
                 val finalSession = if (session.status == "open") {
@@ -62,6 +64,7 @@ class PaymentIntentCoordinator(
                 } else {
                     session
                 }
+                checkoutExpired = finalSession.status == "expired"
                 finalSession.paymentIntent ?: paymentIntentId
             } ?: paymentIntentId
             val paymentIntent = resolvedPaymentIntentId?.let {
@@ -69,9 +72,15 @@ class PaymentIntentCoordinator(
             } ?: return@withLock
             if (paymentIntent.status == "succeeded") {
                 refund = stripeClient.v1().refunds().create(
-                    RefundCreateParams.builder().setPaymentIntent(paymentIntent.id).build(),
+                    RefundCreateParams.builder().setPaymentIntent(paymentIntent.id)
+                        .putMetadata("refundAttemptKey", idempotencyKey).build(),
                     RequestOptions.builder().setIdempotencyKey(idempotencyKey).build(),
                 )
+            } else if (checkoutSessionId != null && paymentIntent.status != "canceled" &&
+                !(checkoutExpired && paymentIntent.status in setOf("requires_payment_method", "requires_confirmation"))
+            ) {
+                // complete/processing 的 Checkout 仍可能稍后扣款，不能把补偿任务当作已经完成。
+                throw PaymentOperationBusyException(paymentIntent.id)
             } else if (checkoutSessionId == null && paymentIntent.status != "canceled") {
                 stripeClient.v1().paymentIntents().cancel(
                     paymentIntent.id,
@@ -87,7 +96,8 @@ class PaymentIntentCoordinator(
         var refund: Refund? = null
         withLock(paymentIntentId) {
             refund = stripeClient.v1().refunds().create(
-                RefundCreateParams.builder().setPaymentIntent(paymentIntentId).build(),
+                RefundCreateParams.builder().setPaymentIntent(paymentIntentId)
+                    .putMetadata("refundAttemptKey", idempotencyKey).build(),
                 RequestOptions.builder().setIdempotencyKey(idempotencyKey).build(),
             )
         }

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { Boxes, Pencil, Plus, RotateCcw, Settings2, Tags, Trash2 } from '@lucide/vue'
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { DataTableColumns, TagProps } from 'naive-ui'
 import { NButton, NImage, NTag, useMessage } from 'naive-ui'
-import type { Product, ProductCategory, ProductListQuery, ProductStatus, ProductType, ProductVariant, Tag } from '~/types/product'
+import type { Product, ProductCategory, ProductListQuery, ProductStatus, ProductType, ProductVariant, StockAdjustment, Tag } from '~/types/product'
+import { createRequestGeneration, integerInRange, integerNumber } from '~/utils/product-input'
 
 definePageMeta({ layout: 'default' })
 
@@ -17,6 +18,8 @@ const tags = ref<Tag[]>([])
 const loading = ref(false)
 const busyId = ref<number | null>(null)
 let requestSequence = 0
+const detailRequests = createRequestGeneration()
+const metadataRequests = createRequestGeneration()
 
 const filters = reactive<{
   productType: string | null
@@ -24,7 +27,7 @@ const filters = reactive<{
   deleted: 'CURRENT' | 'DELETED' | 'ALL'
   keyword: string
   lowStock: boolean
-  lowStockThreshold: number
+  lowStockThreshold: string
   sortBy: NonNullable<ProductListQuery['sort_by']>
   ascending: boolean
 }>({
@@ -33,7 +36,7 @@ const filters = reactive<{
   deleted: 'CURRENT',
   keyword: '',
   lowStock: false,
-  lowStockThreshold: 10,
+  lowStockThreshold: '10',
   sortBy: 'UPDATED_AT',
   ascending: false,
 })
@@ -57,16 +60,19 @@ const sortOptions = [
 ]
 
 async function loadMetadata() {
+  const generation = metadataRequests.next()
   try {
     const [types, categoryList, tagList] = await Promise.all([
       api.listProductTypes(),
       api.listCategories(),
       api.listTags(),
     ])
+    if (!metadataRequests.isCurrent(generation)) return
     productTypes.value = types
     categories.value = categoryList
     tags.value = tagList
   } catch (error) {
+    if (!metadataRequests.isCurrent(generation)) return
     message.error(`加载商品元数据失败：${errorMessage(error)}`)
   }
 }
@@ -87,7 +93,7 @@ async function loadProducts() {
     if (filters.keyword.trim()) query.keyword = filters.keyword.trim()
     if (filters.lowStock) {
       query.low_stock = true
-      query.low_stock_threshold = filters.lowStockThreshold
+      query.low_stock_threshold = integerNumber(filters.lowStockThreshold)
     }
     const result = await api.listProducts(query)
     if (sequence !== requestSequence) return
@@ -115,7 +121,7 @@ async function resetFilters() {
     deleted: 'CURRENT',
     keyword: '',
     lowStock: false,
-    lowStockThreshold: 10,
+    lowStockThreshold: '10',
     sortBy: 'UPDATED_AT',
     ascending: false,
   })
@@ -125,23 +131,37 @@ async function resetFilters() {
 
 const drawerOpen = ref(false)
 const editingProduct = ref<Product | null>(null)
+const drawerSession = ref(0)
+const detailLoadingId = ref<number | null>(null)
 
 function openCreate() {
+  detailRequests.next()
+  detailLoadingId.value = null
+  drawerSession.value += 1
   editingProduct.value = null
   drawerOpen.value = true
 }
 
 async function openEdit(row: Product) {
-  busyId.value = row.id
+  const generation = detailRequests.next()
+  detailLoadingId.value = row.id
   try {
-    editingProduct.value = await api.getProduct(row.id)
+    const product = await api.getProduct(row.id)
+    if (!detailRequests.isCurrent(generation)) return
+    drawerSession.value += 1
+    editingProduct.value = product
     drawerOpen.value = true
   } catch (error) {
+    if (!detailRequests.isCurrent(generation)) return
     message.error(`加载商品详情失败：${errorMessage(error)}`)
   } finally {
-    busyId.value = null
+    if (detailRequests.isCurrent(generation)) detailLoadingId.value = null
   }
 }
+
+watch(drawerOpen, open => {
+  if (!open) { detailRequests.next(); detailLoadingId.value = null }
+}, { flush: 'sync' })
 
 async function toggleStatus(row: Product) {
   busyId.value = row.id
@@ -209,8 +229,15 @@ function permanentlyDelete(row: Product) {
 const stockOpen = ref(false)
 const stockProduct = ref<Product | null>(null)
 const selectedVariantId = ref<number | null>(null)
-const stockAdjustment = ref<number | null>(1)
+const stockAdjustment = ref('1')
+const stockReason = ref('')
 const stockSubmitting = ref(false)
+const stockHistory = ref<StockAdjustment[]>([])
+const stockHistoryLoading = ref(false)
+const stockHistoryError = ref('')
+const stockPagination = reactive({ page: 1, size: 10, totalItems: 0 })
+const stockRequests = createRequestGeneration()
+let stockSession = 0
 const selectedVariant = computed(() => stockProduct.value?.variants.find(variant => variant.id === selectedVariantId.value) ?? null)
 const variantOptions = computed(() => stockProduct.value?.variants.map(variant => ({
   label: `${variant.sku} · ${variant.size || '-'} · ${variant.color} · 库存 ${variant.warehouseVolume}`,
@@ -218,24 +245,76 @@ const variantOptions = computed(() => stockProduct.value?.variants.map(variant =
 })) ?? [])
 
 function openStock(row: Product) {
+  if (stockSubmitting.value) return
+  stockSession += 1
   stockProduct.value = row
   selectedVariantId.value = row.variants[0]?.id ?? null
-  stockAdjustment.value = 1
+  stockAdjustment.value = '1'
+  stockReason.value = ''
   stockOpen.value = true
 }
 
+async function loadStockHistory() {
+  const generation = stockRequests.next()
+  const variantId = selectedVariantId.value
+  stockHistory.value = []
+  stockHistoryError.value = ''
+  stockHistoryLoading.value = false
+  if (!stockOpen.value || variantId == null) return
+  stockHistoryLoading.value = true
+  try {
+    const result = await api.listStockAdjustments(variantId, stockPagination.page, stockPagination.size)
+    if (!stockRequests.isCurrent(generation)) return
+    stockHistory.value = result.list
+    stockPagination.totalItems = result.pagination.totalItems
+  } catch (error) {
+    if (stockRequests.isCurrent(generation)) stockHistoryError.value = `加载库存流水失败：${errorMessage(error)}`
+  } finally {
+    if (stockRequests.isCurrent(generation)) stockHistoryLoading.value = false
+  }
+}
+
+watch([stockOpen, selectedVariantId], () => {
+  stockPagination.page = 1
+  stockPagination.totalItems = 0
+  void loadStockHistory()
+}, { flush: 'sync' })
+watch(stockOpen, open => { if (!open) stockSession += 1 }, { flush: 'sync' })
+onBeforeUnmount(() => {
+  requestSequence += 1
+  detailRequests.next()
+  metadataRequests.next()
+  stockRequests.next()
+  stockSession += 1
+})
+
 async function submitStock() {
-  if (!selectedVariantId.value || !stockAdjustment.value || !Number.isInteger(stockAdjustment.value)) {
-    message.warning('请选择 SKU 并填写非零整数调整量')
+  if (stockSubmitting.value) return
+  if (!selectedVariantId.value || !integerInRange(stockAdjustment.value, '-1000000', '1000000') || BigInt(stockAdjustment.value.trim()) === 0n) {
+    message.warning('请选择 SKU，调整量须为 -1000000 至 1000000 的非零整数')
     return
   }
+  const normalizedReason = stockReason.value.trim()
+  if (!normalizedReason || normalizedReason.length > 500) {
+    message.warning('请填写调账原因，长度须为 1 至 500 个字符，不能只含空白字符')
+    return
+  }
+  const variantId = selectedVariantId.value
+  const session = stockSession
   stockSubmitting.value = true
   try {
-    await api.adjustVariantStock(selectedVariantId.value, stockAdjustment.value)
-    stockOpen.value = false
+    const result = await api.adjustVariantStock(variantId, integerNumber(stockAdjustment.value, '-1000000', '1000000'), normalizedReason)
+    if (session === stockSession && stockOpen.value) {
+      const variant = stockProduct.value?.variants.find(item => item.id === variantId)
+      if (variant) variant.warehouseVolume = result.warehouseVolume
+      stockReason.value = ''
+      stockPagination.page = 1
+      message.success('库存已调整')
+      await loadStockHistory()
+    }
     await loadProducts()
   } catch (error) {
-    message.error(`调整库存失败：${errorMessage(error)}`)
+    if (session === stockSession) message.error(`调整库存失败：${errorMessage(error)}`)
   } finally {
     stockSubmitting.value = false
   }
@@ -301,7 +380,7 @@ const columns: DataTableColumns<Product> = [
     key: 'lowStock',
     width: 110,
     align: 'right',
-    render: row => row.variants.filter(variant => variant.warehouseVolume <= filters.lowStockThreshold).length,
+    render: row => row.variants.filter(variant => variant.warehouseVolume <= (integerInRange(filters.lowStockThreshold, '0', '2147483647') ? Number(filters.lowStockThreshold) : 10)).length,
   },
   {
     title: '商品状态',
@@ -323,7 +402,7 @@ const columns: DataTableColumns<Product> = [
           h(NButton, { size: 'small', tertiary: true, type: 'error', disabled: busyId.value !== null, onClick: () => permanentlyDelete(row) }, { default: () => '永久删除' }),
         ]
       : [
-          h(NButton, { size: 'small', tertiary: true, loading: busyId.value === row.id, onClick: () => openEdit(row) }, { default: () => '编辑' }),
+          h(NButton, { size: 'small', tertiary: true, loading: detailLoadingId.value === row.id, onClick: () => openEdit(row) }, { default: () => '编辑' }),
           h(NButton, { size: 'small', tertiary: true, onClick: () => openStock(row) }, { default: () => '库存' }),
           h(NButton, { size: 'small', tertiary: true, onClick: () => toggleStatus(row) }, { default: () => row.status === 'ACTIVE' ? '下架' : '上架' }),
           h(NButton, { size: 'small', tertiary: true, type: 'error', onClick: () => removeProduct(row) }, { default: () => '删除' }),
@@ -332,6 +411,16 @@ const columns: DataTableColumns<Product> = [
 ]
 
 const tagManagerOpen = ref(false)
+const stockColumns: DataTableColumns<StockAdjustment> = [
+  { title: '流水 ID', key: 'id', width: 95 },
+  { title: 'SKU ID', key: 'variantId', width: 95 },
+  { title: '操作人 ID', key: 'operatorId', width: 100 },
+  { title: '原因', key: 'reason', minWidth: 180 },
+  { title: '调整量', key: 'adjustment', width: 90 },
+  { title: '调整前', key: 'stockBefore', width: 90 },
+  { title: '调整后', key: 'stockAfter', width: 90 },
+  { title: '时间', key: 'createdAt', width: 170, render: row => formatTime(row.createdAt) },
+]
 
 onMounted(async () => {
   await loadMetadata()
@@ -366,10 +455,16 @@ onMounted(async () => {
       <NSelect v-model:value="filters.productType" :options="typeOptions" clearable placeholder="全部类型" />
       <NSelect v-model:value="filters.status" :options="statusOptions" clearable placeholder="全部状态" />
       <NSelect v-model:value="filters.deleted" :options="deletedOptions" placeholder="删除状态" />
-      <NInput v-model:value="filters.keyword" clearable maxlength="200" placeholder="商品名称" @keyup.enter="search" />
+      <div class="field-with-hint">
+        <NInput v-model:value="filters.keyword" clearable maxlength="200" placeholder="商品名称" @keyup.enter="search" />
+        <small class="field-hint">按商品名称查询，最多 200 个字符。</small>
+      </div>
       <div class="low-stock-filter">
         <NCheckbox v-model:checked="filters.lowStock">低库存</NCheckbox>
-        <NInputNumber v-model:value="filters.lowStockThreshold" :min="0" :precision="0" :disabled="!filters.lowStock" />
+        <div class="field-with-hint">
+          <NInput v-model:value="filters.lowStockThreshold" :disabled="!filters.lowStock" />
+          <small class="field-hint">阈值为 0 至 2147483647 的整数。</small>
+        </div>
       </div>
       <NSelect v-model:value="filters.sortBy" :options="sortOptions" />
       <NRadioGroup v-model:value="filters.ascending" size="small">
@@ -406,6 +501,7 @@ onMounted(async () => {
     </section>
 
     <ProductFormDrawer
+      :key="drawerSession"
       v-model:open="drawerOpen"
       :product="editingProduct"
       :product-types="productTypes"
@@ -422,6 +518,8 @@ onMounted(async () => {
       title="SKU 与库存"
       :style="{ width: 'min(760px, calc(100vw - 32px))' }"
       :mask-closable="!stockSubmitting"
+      :closable="!stockSubmitting"
+      :close-on-esc="!stockSubmitting"
     >
       <div class="sku-list" role="list" aria-label="SKU 列表">
         <button
@@ -443,16 +541,38 @@ onMounted(async () => {
       </div>
       <NForm label-placement="top">
         <NFormItem label="SKU">
-          <NSelect v-model:value="selectedVariantId" :options="variantOptions" filterable />
+          <div class="field-with-hint">
+            <NSelect v-model:value="selectedVariantId" :options="variantOptions" :disabled="stockSubmitting" filterable />
+            <small class="field-hint">选择一个 SKU，查看其库存与调账流水。</small>
+          </div>
         </NFormItem>
         <NDescriptions v-if="selectedVariant" :column="2" bordered size="small" class="stock-summary">
           <NDescriptionsItem label="SKU 状态">{{ selectedVariant.status }}</NDescriptionsItem>
           <NDescriptionsItem label="当前库存">{{ selectedVariant.warehouseVolume }}</NDescriptionsItem>
         </NDescriptions>
-        <NFormItem label="调整量">
-          <NInputNumber v-model:value="stockAdjustment" :min="-1000000" :max="1000000" :precision="0" style="width: 100%" />
+        <NFormItem label="调整量" required>
+          <div class="field-with-hint">
+            <NInput v-model:value="stockAdjustment" :disabled="stockSubmitting" />
+            <small class="field-hint">-1000000 至 1000000 的非零整数；正数入库、负数出库，调整后库存不能为负数。</small>
+          </div>
+        </NFormItem>
+        <NFormItem label="调账原因" required>
+          <div class="field-with-hint">
+            <NInput v-model:value="stockReason" type="textarea" :disabled="stockSubmitting" />
+            <small class="field-hint">必填，不能只含空白字符；记录本次入库或出库的原因。</small>
+          </div>
         </NFormItem>
       </NForm>
+      <div class="history-toolbar">
+        <strong>库存流水</strong>
+        <NButton size="small" :loading="stockHistoryLoading" :disabled="!selectedVariantId" @click="loadStockHistory">查询 / 刷新</NButton>
+      </div>
+      <NAlert v-if="stockHistoryError" type="error">{{ stockHistoryError }}，请点击“查询 / 刷新”重试。</NAlert>
+      <NDataTable :columns="stockColumns" :data="stockHistory" :loading="stockHistoryLoading" :row-key="row => row.id" :scroll-x="910" size="small" />
+      <div class="pagination-bar">
+        <NPagination v-model:page="stockPagination.page" v-model:page-size="stockPagination.size" :item-count="stockPagination.totalItems" :page-sizes="[10, 20, 50]" show-size-picker
+          @update:page="loadStockHistory" @update:page-size="() => { stockPagination.page = 1; loadStockHistory() }" />
+      </div>
       <template #footer>
         <NSpace justify="end">
           <NButton :disabled="stockSubmitting" @click="stockOpen = false">取消</NButton>
@@ -467,6 +587,10 @@ onMounted(async () => {
 .products-page {
   min-width: 0;
 }
+
+.field-with-hint { width: 100%; min-width: 0; }
+.field-hint { display: block; margin-top: 5px; color: #8c8c8c; font-size: 12px; line-height: 1.4; }
+.history-toolbar { display: flex; justify-content: space-between; align-items: center; margin: 16px 0 8px; }
 
 .page-header {
   display: flex;

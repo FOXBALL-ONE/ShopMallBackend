@@ -6,8 +6,13 @@ import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
+import org.mockito.Mockito.verifyNoMoreInteractions
 import org.mockito.Mockito.`when`
+import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.anyLong
 import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
 import org.springframework.transaction.support.TransactionSynchronizationManager
@@ -24,13 +29,19 @@ import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.handler.ForbiddenException
+import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
+import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.OrderServiceImpl
+import top.foxball.shopmall.service.impl.CheckoutCancellationGuard
+import top.foxball.shopmall.service.payMent.PaymentProviderId
+import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.shared.OrderIdempotencyKeyService
 import top.foxball.shopmall.shared.OrderIdempotencyService
 import top.foxball.shopmall.shared.OrderNoGenerator
@@ -44,22 +55,28 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class OrderServiceImplTest {
     private val orderRepository = mock(OrderRepository::class.java)
     private val orderItemRepository = mock(OrderItemRepository::class.java)
     private val shipmentItemRepository = mock(ShipmentItemRepository::class.java)
     private val variantRepository = mock(ProductVariantRepository::class.java)
+    private val productRepository = mock(ProductRepository::class.java)
     private val userRepository = mock(UserRepository::class.java)
     private val userService = mock(UserService::class.java)
     private val adminAccessService = mock(AdminAccessService::class.java)
     private val eventPublisher = mock(DomainEventPublisher::class.java)
     private val paymentService = mock(OrderPaymentService::class.java)
+    private val outboxRepository = mock(OutboxEventRepository::class.java)
     private val idempotencyService = mock(OrderIdempotencyService::class.java)
     private val orderIdempotencyKeyService = mock(OrderIdempotencyKeyService::class.java)
     private val orderNoGenerator = mock(OrderNoGenerator::class.java)
     private val objectMapper = mock(ObjectMapper::class.java)
     private val clock = Clock.fixed(Instant.parse("2026-07-25T03:00:00Z"), ZoneOffset.UTC)
+    private val checkoutGuard = mock(CheckoutCancellationGuard::class.java)
     private val service = OrderServiceImpl(
         orderRepository,
         orderItemRepository,
@@ -76,7 +93,15 @@ class OrderServiceImplTest {
         OrderProperties(),
         objectMapper,
         clock,
+        outboxRepository,
+        productRepository,
+        checkoutGuard,
+        top.foxball.shopmall.support.NoOpTransactionManager(),
     )
+
+    init {
+        `when`(checkoutGuard.canRelease(anyLong(), any(), any())).thenReturn(true)
+    }
 
     @Test
     fun `place order locks variants in stable order and stores sku snapshots in USD`() {
@@ -92,16 +117,23 @@ class OrderServiceImplTest {
         )
         val firstVariant = variant(10, 100, "29.50")
         val secondVariant = variant(20, 200, "15.25")
-        `when`(userRepository.findById(5)).thenReturn(Optional.of(customer))
         `when`(userService.getDeliveryAddress(5, addressId)).thenReturn(address)
-        `when`(idempotencyService.acquire(5, "request-1"))
-            .thenReturn(OrderIdempotencyService.Acquisition.Acquired)
+        val command = PlaceOrderCommand(
+            items = listOf(OrderLineCommand(20, 2), OrderLineCommand(10, 1)),
+            addressId = addressId,
+        )
+        val requestHash = OrderIdempotencyService.requestHash(command, CheckoutCurrency.USD)
+        `when`(idempotencyService.acquire(5, "request-1", requestHash))
+            .thenReturn(OrderIdempotencyService.Acquisition.Acquired("key", "lease", requestHash))
         `when`(orderIdempotencyKeyService.isValidFor(5, "request-1")).thenReturn(true)
         `when`(orderIdempotencyKeyService.consume(5, "request-1")).thenReturn(true)
         `when`(userRepository.findByIdForUpdate(5)).thenReturn(customer)
         `when`(orderRepository.findByCustomerIdOrderByCreatedAtDesc(5, PageRequest.of(0, 1)))
             .thenReturn(PageImpl(emptyList(), PageRequest.of(0, 1), 0))
-        `when`(variantRepository.findAllDetailedByIdForUpdate(listOf(10L, 20L)))
+        `when`(variantRepository.findProductIdsByVariantIds(listOf(10L, 20L))).thenReturn(listOf(100L, 200L))
+        `when`(productRepository.findAllByIdForUpdate(listOf(100L, 200L)))
+            .thenReturn(listOf(requireNotNull(firstVariant.product), requireNotNull(secondVariant.product)))
+        `when`(variantRepository.findAllByIdForUpdate(listOf(10L, 20L)))
             .thenReturn(listOf(firstVariant, secondVariant))
         `when`(objectMapper.writeValueAsString(any())).thenReturn("{\"currency\":\"USD\"}")
         `when`(orderNoGenerator.next()).thenReturn("260725030000000001ABCDEFGH")
@@ -118,21 +150,17 @@ class OrderServiceImplTest {
 
         TransactionSynchronizationManager.initSynchronization()
         try {
-            val result = service.placeOrder(
-                5,
-                PlaceOrderCommand(
-                    items = listOf(OrderLineCommand(20, 2), OrderLineCommand(10, 1)),
-                    addressId = addressId,
-                ),
-                "request-1",
-            )
+            val result = service.placeOrder(5, command, "request-1")
 
             assertEquals("USD", result.order.currency)
+            assertEquals("stripe", result.order.paymentProvider)
             assertEquals(BigDecimal("60.00"), result.order.totalAmount)
             assertEquals(listOf(10L, 20L), result.items.map(OrderItem::variantId))
             assertEquals(listOf("SKU-10", "SKU-20"), result.items.map(OrderItem::sku))
             assertEquals(listOf(100L, 200L), result.items.map(OrderItem::productId))
-            val stockOrder = inOrder(variantRepository)
+            val stockOrder = inOrder(productRepository, variantRepository)
+            stockOrder.verify(productRepository).findAllByIdForUpdate(listOf(100L, 200L))
+            stockOrder.verify(variantRepository).findAllByIdForUpdate(listOf(10L, 20L))
             stockOrder.verify(variantRepository).decrementStock(10, 1)
             stockOrder.verify(variantRepository).decrementStock(20, 2)
         } finally {
@@ -149,6 +177,7 @@ class OrderServiceImplTest {
             status = OrderStatus.PENDING_PAYMENT,
             stripeCheckoutSessionId = "cs_101",
         )
+        `when`(checkoutGuard.canRelease(101, "cs_101", null)).thenReturn(true)
         val item = OrderItem(
             id = 201,
             order = order,
@@ -188,6 +217,45 @@ class OrderServiceImplTest {
     }
 
     @Test
+    fun `customer cannot cancel a payment already processing`() {
+        val order = OrderEntity(
+            id = 120,
+            orderNo = "ORDER-120",
+            customerId = 5,
+            status = OrderStatus.PENDING_PAYMENT,
+            paymentStatus = OrderPaymentStatus.PROCESSING,
+        )
+        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+
+        assertFailsWith<OrderStatusException> { service.cancel(5, order.orderNo, null) }
+
+        verify(orderRepository).lockByOrderNo(order.orderNo)
+        verifyNoMoreInteractions(orderRepository)
+        verifyNoInteractions(orderItemRepository, variantRepository, eventPublisher, paymentService)
+    }
+
+    @Test
+    fun `administrator cannot change an order while Stripe still reports processing`() {
+        val order = OrderEntity(
+            id = 121,
+            orderNo = "ORDER-121",
+            customerId = 5,
+            status = OrderStatus.PENDING_PAYMENT,
+            paymentStatus = OrderPaymentStatus.PROCESSING,
+        )
+        `when`(paymentService.reconcileAdminPayment(99, order.orderNo)).thenReturn(
+            adminPaymentView(order, PaymentStatus.PROCESSING),
+        )
+
+        listOf(OrderStatus.PAID, OrderStatus.CANCELLED).forEach { target ->
+            assertFailsWith<OrderStatusException> { service.updateAdminStatus(99, order.orderNo, target) }
+        }
+
+        verify(paymentService, times(2)).reconcileAdminPayment(99, order.orderNo)
+        verifyNoInteractions(orderRepository, orderItemRepository, variantRepository, eventPublisher)
+    }
+
+    @Test
     fun `customer can complete a delivered order`() {
         val order = OrderEntity(
             id = 105,
@@ -195,6 +263,7 @@ class OrderServiceImplTest {
             customerId = 5,
             status = OrderStatus.DELIVERED,
             paymentStatus = OrderPaymentStatus.PAID,
+            totalAmount = BigDecimal("39.90"),
         )
         val completed = OrderEntity(
             id = 105,
@@ -202,6 +271,7 @@ class OrderServiceImplTest {
             customerId = order.customerId,
             status = OrderStatus.COMPLETED,
             paymentStatus = OrderPaymentStatus.PAID,
+            totalAmount = BigDecimal("39.90"),
         )
         `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
         `when`(
@@ -252,6 +322,7 @@ class OrderServiceImplTest {
             customerId = 5,
             status = OrderStatus.COMPLETED,
             paymentStatus = OrderPaymentStatus.PAID,
+            totalAmount = BigDecimal("39.90"),
         )
         `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
 
@@ -288,99 +359,54 @@ class OrderServiceImplTest {
     }
 
     @Test
-    fun `administrator manually marks a pending Stripe order as paid with normal payment side effects`() {
-        val order = OrderEntity(
+    fun `administrator reloads the order marked paid by Stripe reconciliation`() {
+        val paid = OrderEntity(
             id = 102,
             orderNo = "ORDER-102",
             customerId = 5,
-            status = OrderStatus.PENDING_PAYMENT,
-            paymentStatus = OrderPaymentStatus.PENDING_PAYMENT,
-        )
-        val item = OrderItem(
-            id = 202,
-            order = order,
-            productId = 100,
-            variantId = 10,
-            sku = "SKU-10",
-            quantity = 2,
-        )
-        val paid = OrderEntity(
-            id = 102,
-            orderNo = order.orderNo,
-            customerId = order.customerId,
             status = OrderStatus.PAID,
             paymentStatus = OrderPaymentStatus.PAID,
+            totalAmount = BigDecimal("39.90"),
+            paymentIntentId = "pi_102",
         )
-        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
-        `when`(
-            orderRepository.markPaid(
-                102,
-                OrderStatus.PENDING_PAYMENT,
-                OrderStatus.PAID,
-                clock.instant(),
-            ),
-        ).thenReturn(1)
-        `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(102)).thenReturn(listOf(item))
-        `when`(variantRepository.incrementSales(10, 2)).thenReturn(1)
-        `when`(orderRepository.findById(102)).thenReturn(Optional.of(paid))
+        `when`(paymentService.reconcileAdminPayment(99, paid.orderNo)).thenReturn(
+            adminPaymentView(paid, PaymentStatus.SUCCEEDED),
+        )
+        `when`(orderRepository.findByOrderNo(paid.orderNo)).thenReturn(paid)
 
-        val result = service.updateAdminStatus(99, order.orderNo, OrderStatus.PAID)
+        val result = service.updateAdminStatus(99, paid.orderNo, OrderStatus.PAID)
 
-        assertEquals(OrderStatus.PAID, result.status)
-        assertEquals(OrderPaymentStatus.PAID, result.paymentStatus)
-        verify(adminAccessService).requireAdmin(99)
-        verify(variantRepository).incrementSales(10, 2)
-        verify(eventPublisher).publishInTx("ORDER", 102, "PAID", "{\"orderId\":102}")
-        verify(paymentService, never()).cancelOrRefund(order, "admin-manual-payment-status")
+        assertEquals(paid, result)
+        val sequence = inOrder(adminAccessService, paymentService, orderRepository)
+        sequence.verify(adminAccessService).requireAdmin(99)
+        sequence.verify(paymentService).reconcileAdminPayment(99, paid.orderNo)
+        sequence.verify(orderRepository).findByOrderNo(paid.orderNo)
+        verifyNoMoreInteractions(paymentService, orderRepository)
+        verifyNoInteractions(orderItemRepository, variantRepository, eventPublisher)
     }
 
     @Test
-    fun `administrator manually cancels a pending Stripe order and restores stock`() {
-        val order = OrderEntity(
+    fun `administrator reloads the order cancelled by Stripe reconciliation`() {
+        val cancelled = OrderEntity(
             id = 103,
             orderNo = "ORDER-103",
             customerId = 5,
-            status = OrderStatus.PENDING_PAYMENT,
-            paymentStatus = OrderPaymentStatus.PENDING_PAYMENT,
-            stripeCheckoutSessionId = "cs_103",
-        )
-        val item = OrderItem(
-            id = 203,
-            order = order,
-            productId = 100,
-            variantId = 10,
-            sku = "SKU-10",
-            quantity = 2,
-        )
-        val cancelled = OrderEntity(
-            id = 103,
-            orderNo = order.orderNo,
-            customerId = order.customerId,
             status = OrderStatus.CANCELLED,
             paymentStatus = OrderPaymentStatus.CANCELLED,
-            stripeCheckoutSessionId = order.stripeCheckoutSessionId,
+            stripeCheckoutSessionId = "cs_103",
         )
-        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
-        `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(103)).thenReturn(listOf(item))
-        `when`(
-            orderRepository.markCancelled(
-                103,
-                OrderStatus.PENDING_PAYMENT,
-                OrderStatus.CANCELLED,
-                clock.instant(),
-                "管理员根据 Stripe 查询结果手动取消",
-            ),
-        ).thenReturn(1)
-        `when`(variantRepository.restock(10, 2)).thenReturn(1)
-        `when`(orderRepository.findById(103)).thenReturn(Optional.of(cancelled))
+        `when`(paymentService.reconcileAdminPayment(99, cancelled.orderNo)).thenReturn(
+            adminPaymentView(cancelled, PaymentStatus.CANCELLED),
+        )
+        `when`(orderRepository.findByOrderNo(cancelled.orderNo)).thenReturn(cancelled)
 
-        val result = service.updateAdminStatus(99, order.orderNo, OrderStatus.CANCELLED)
+        val result = service.updateAdminStatus(99, cancelled.orderNo, OrderStatus.CANCELLED)
 
-        assertEquals(OrderStatus.CANCELLED, result.status)
-        assertEquals(OrderPaymentStatus.CANCELLED, result.paymentStatus)
-        verify(variantRepository).restock(10, 2)
-        verify(eventPublisher).publishInTx("ORDER", 103, "CANCELLED", "{\"orderId\":103}")
-        verify(paymentService).cancelOrRefund(order, "admin-manual-payment-status")
+        assertEquals(cancelled, result)
+        verify(paymentService).reconcileAdminPayment(99, cancelled.orderNo)
+        verify(orderRepository).findByOrderNo(cancelled.orderNo)
+        verifyNoMoreInteractions(paymentService, orderRepository)
+        verifyNoInteractions(orderItemRepository, variantRepository, eventPublisher)
     }
 
     @Test
@@ -391,20 +417,18 @@ class OrderServiceImplTest {
             customerId = 5,
             status = OrderStatus.PAID,
             paymentStatus = OrderPaymentStatus.PAID,
+            totalAmount = BigDecimal("39.90"),
         )
-        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+        `when`(paymentService.reconcileAdminPayment(99, order.orderNo)).thenReturn(
+            adminPaymentView(order, PaymentStatus.SUCCEEDED),
+        )
 
         assertFailsWith<OrderStatusException> {
             service.updateAdminStatus(99, order.orderNo, OrderStatus.CANCELLED)
         }
 
-        verify(orderRepository, never()).markCancelled(
-            104,
-            OrderStatus.PENDING_PAYMENT,
-            OrderStatus.CANCELLED,
-            clock.instant(),
-            "管理员根据 Stripe 查询结果手动取消",
-        )
+        verify(paymentService).reconcileAdminPayment(99, order.orderNo)
+        verifyNoInteractions(orderRepository, orderItemRepository, variantRepository, eventPublisher)
     }
 
     @Test
@@ -415,8 +439,6 @@ class OrderServiceImplTest {
             OrderStatus.DELIVERED,
             OrderStatus.COMPLETED,
         )
-        val allowedStatuses = refundableStatuses.toSet()
-
         refundableStatuses.forEachIndexed { index, status ->
             val orderId = 109L + index
             val order = OrderEntity(
@@ -425,6 +447,7 @@ class OrderServiceImplTest {
                 customerId = 5,
                 status = status,
                 paymentStatus = OrderPaymentStatus.PAID,
+                totalAmount = BigDecimal("39.90"),
                 paymentIntentId = "pi-$orderId",
             )
             val refunding = OrderEntity(
@@ -439,7 +462,7 @@ class OrderServiceImplTest {
             `when`(
                 orderRepository.markRefunding(
                     orderId,
-                    allowedStatuses,
+                    setOf(status),
                     OrderPaymentStatus.PAID,
                     OrderStatus.REFUNDING,
                     OrderPaymentStatus.REFUNDING,
@@ -448,7 +471,14 @@ class OrderServiceImplTest {
                     "fulfillment-refund",
                     "admin approved a post-payment refund",
                 ),
-            ).thenReturn(1)
+            ).thenAnswer {
+                assertEquals(status, order.refundPreviousStatus)
+                assertEquals(OrderPaymentStatus.PAID, order.refundPreviousPaymentStatus)
+                val attemptKey = assertNotNull(order.refundAttemptKey)
+                assertEquals(attemptKey, UUID.fromString(attemptKey).toString())
+                assertNull(order.stripeRefundId)
+                1
+            }
             `when`(orderRepository.findById(orderId)).thenReturn(Optional.of(refunding))
             `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId)).thenReturn(emptyList())
 
@@ -461,9 +491,305 @@ class OrderServiceImplTest {
 
             assertEquals(OrderStatus.REFUNDING, result.order.status)
             assertEquals(OrderPaymentStatus.REFUNDING, result.order.paymentStatus)
-            verify(paymentService).requestRefund(order)
+            verify(paymentService).requestRefund(refunding)
         }
     }
+
+    @Test
+    fun `new refund after failure gets another attempt and clears the previous Stripe refund`() {
+        val order = OrderEntity(
+            id = 122,
+            orderNo = "ORDER-122",
+            customerId = 5,
+            status = OrderStatus.SHIPPED,
+            paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED,
+            totalAmount = BigDecimal("39.90"),
+            stripeRefundId = "re_failed",
+            refundAttemptKey = "previous-attempt",
+            refundPreviousStatus = OrderStatus.PAID,
+            refundPreviousPaymentStatus = OrderPaymentStatus.PAID,
+        )
+        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+        `when`(orderRepository.findById(122)).thenReturn(Optional.of(order))
+        `when`(
+            orderRepository.markRefunding(
+                122,
+                setOf(OrderStatus.SHIPPED),
+                OrderPaymentStatus.PARTIALLY_REFUNDED,
+                OrderStatus.REFUNDING,
+                OrderPaymentStatus.REFUNDING,
+                LocalDateTime.now(clock),
+                null,
+                null,
+                null,
+            ),
+        ).thenAnswer {
+            assertEquals(OrderStatus.SHIPPED, order.refundPreviousStatus)
+            assertEquals(OrderPaymentStatus.PARTIALLY_REFUNDED, order.refundPreviousPaymentStatus)
+            assertNull(order.stripeRefundId)
+            order.status = OrderStatus.REFUNDING
+            order.paymentStatus = OrderPaymentStatus.REFUNDING
+            1
+        }
+
+        service.refund(99, order.orderNo, null, null)
+        val firstAttempt = assertNotNull(order.refundAttemptKey)
+        assertNotEquals("previous-attempt", firstAttempt)
+
+        // 模拟支付服务处理失败后恢复原状态，但保留失败退款标识。
+        order.status = OrderStatus.SHIPPED
+        order.paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED
+        order.stripeRefundId = "re_failed_again"
+        service.refund(99, order.orderNo, null, null)
+
+        assertNotEquals(firstAttempt, order.refundAttemptKey)
+        assertNull(order.stripeRefundId)
+        verify(paymentService, times(2)).requestRefund(order)
+    }
+
+    @Test
+    fun `administrator retries compensation for cancelled and deleted orders without changing their status`() {
+        var orderId = 130L
+        listOf(OrderStatus.CANCELLED, OrderStatus.DELETED).forEach { status ->
+            listOf(
+                OrderPaymentStatus.REFUND_FAILED,
+                OrderPaymentStatus.PAID,
+                OrderPaymentStatus.PARTIALLY_REFUNDED,
+            ).forEach { paymentStatus ->
+                val id = orderId++
+                val order = OrderEntity(
+                    id = id,
+                    orderNo = "ORDER-$id",
+                    customerId = 5,
+                    status = status,
+                    paymentStatus = paymentStatus,
+                    stripeRefundId = "re_old_$id",
+                    totalAmount = BigDecimal("39.90"),
+                    refundAttemptKey = "old-$id",
+                    paymentCancellationPending = false,
+                )
+                `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+                `when`(orderRepository.findById(id)).thenReturn(Optional.of(order))
+                `when`(
+                    orderRepository.markRefunding(
+                        id,
+                        setOf(status),
+                        paymentStatus,
+                        status,
+                        OrderPaymentStatus.REFUNDING,
+                        LocalDateTime.now(clock),
+                        null,
+                        null,
+                        null,
+                    ),
+                ).thenAnswer {
+                    assertEquals(status, order.refundPreviousStatus)
+                    assertEquals(paymentStatus, order.refundPreviousPaymentStatus)
+                    assertNotEquals("old-$id", order.refundAttemptKey)
+                    assertNull(order.stripeRefundId)
+                    assertEquals(true, order.paymentCancellationPending)
+                    order.paymentStatus = OrderPaymentStatus.REFUNDING
+                    1
+                }
+
+                val result = service.refund(99, order.orderNo, null, null)
+
+                assertEquals(status, result.order.status)
+                assertEquals(OrderPaymentStatus.REFUNDING, result.order.paymentStatus)
+                assertEquals(true, result.order.paymentCancellationPending)
+                verify(paymentService).requestRefund(order)
+            }
+        }
+    }
+
+    @Test
+    fun `repeated refund requests preserve attempt snapshots and do not queue another refund`() {
+        listOf(OrderStatus.REFUNDING, OrderStatus.CANCELLED, OrderStatus.DELETED).forEachIndexed { index, status ->
+            val order = OrderEntity(
+                id = 140L + index,
+                orderNo = "ORDER-REPEAT-$index",
+                customerId = 5,
+                status = status,
+                paymentStatus = OrderPaymentStatus.REFUNDING,
+                stripeRefundId = "re_current_$index",
+                refundAttemptKey = "attempt-$index",
+                refundPreviousStatus = if (status == OrderStatus.REFUNDING) OrderStatus.PAID else status,
+                refundPreviousPaymentStatus = OrderPaymentStatus.PAID,
+                refundReason = "original reason",
+            )
+            `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+            `when`(orderRepository.findById(requireNotNull(order.id))).thenReturn(Optional.of(order))
+            `when`(orderRepository.findStatusById(requireNotNull(order.id))).thenReturn(status)
+
+            service.refund(99, order.orderNo, "different reason", null)
+            if (status == OrderStatus.REFUNDING) service.refundCustomer(5, order.orderNo, null, null)
+
+            assertEquals("attempt-$index", order.refundAttemptKey)
+            assertEquals("re_current_$index", order.stripeRefundId)
+            assertEquals("original reason", order.refundReason)
+            assertEquals(if (status == OrderStatus.REFUNDING) OrderStatus.PAID else status, order.refundPreviousStatus)
+            assertEquals(OrderPaymentStatus.PAID, order.refundPreviousPaymentStatus)
+            verify(orderRepository, times(if (status == OrderStatus.REFUNDING) 2 else 1))
+                .lockByOrderNo(order.orderNo)
+        }
+        verifyNoMoreInteractions(orderRepository)
+        verifyNoInteractions(paymentService, eventPublisher)
+    }
+
+    @Test
+    fun `customer cannot replay an administrator refund for a shipped order`() {
+        val order = OrderEntity(
+            id = 144,
+            orderNo = "ORDER-144",
+            customerId = 5,
+            status = OrderStatus.REFUNDING,
+            paymentStatus = OrderPaymentStatus.REFUNDING,
+            refundPreviousStatus = OrderStatus.SHIPPED,
+            refundPreviousPaymentStatus = OrderPaymentStatus.PAID,
+            refundAttemptKey = "admin-attempt",
+        )
+        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+
+        assertFailsWith<OrderStatusException> { service.refundCustomer(5, order.orderNo, null, null) }
+
+        assertEquals("admin-attempt", order.refundAttemptKey)
+        verify(orderRepository).lockByOrderNo(order.orderNo)
+        verifyNoMoreInteractions(orderRepository)
+        verifyNoInteractions(paymentService, eventPublisher)
+    }
+
+    @Test
+    fun `customer cannot refund a legacy paid order that has already shipped`() {
+        val order = OrderEntity(
+            id = 146,
+            orderNo = "ORDER-146",
+            customerId = 5,
+            status = OrderStatus.PAID,
+            paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED,
+            totalAmount = BigDecimal("39.90"),
+            shippedAt = clock.instant(),
+        )
+        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+
+        assertFailsWith<OrderStatusException> { service.refundCustomer(5, order.orderNo, null, null) }
+
+        assertNull(order.refundAttemptKey)
+        verify(orderRepository).lockByOrderNo(order.orderNo)
+        verifyNoMoreInteractions(orderRepository)
+        verifyNoInteractions(paymentService, eventPublisher)
+    }
+
+    @Test
+    fun `new refund rejects unpaid processing and already refunded payments without changing diagnostics`() {
+        listOf(
+            OrderPaymentStatus.PENDING_PAYMENT,
+            OrderPaymentStatus.PROCESSING,
+            OrderPaymentStatus.CANCELLED,
+            OrderPaymentStatus.REFUNDED,
+        ).forEachIndexed { index, paymentStatus ->
+            val order = OrderEntity(
+                id = 160L + index,
+                orderNo = "ORDER-INVALID-REFUND-$index",
+                customerId = 5,
+                status = OrderStatus.PAID,
+                paymentStatus = paymentStatus,
+                refundAttemptKey = "old-$index",
+                stripeRefundId = "re_old_$index",
+            )
+            `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+
+            assertFailsWith<OrderStatusException> { service.refund(99, order.orderNo, null, null) }
+            assertFailsWith<OrderStatusException> { service.refundCustomer(5, order.orderNo, null, null) }
+
+            assertEquals("old-$index", order.refundAttemptKey)
+            assertEquals("re_old_$index", order.stripeRefundId)
+            verify(orderRepository, times(2)).lockByOrderNo(order.orderNo)
+        }
+        verifyNoMoreInteractions(orderRepository)
+        verifyNoInteractions(paymentService, eventPublisher)
+    }
+
+    @Test
+    fun `customer can refund the remaining amount only before shipping`() {
+        val order = OrderEntity(
+            id = 145,
+            orderNo = "ORDER-145",
+            customerId = 5,
+            status = OrderStatus.PAID,
+            paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED,
+            totalAmount = BigDecimal("39.90"),
+            stripeRefundId = "re_partial",
+        )
+        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+        `when`(orderRepository.findById(145)).thenReturn(Optional.of(order))
+        `when`(
+            orderRepository.markRefunding(
+                145,
+                setOf(OrderStatus.PAID),
+                OrderPaymentStatus.PARTIALLY_REFUNDED,
+                OrderStatus.REFUNDING,
+                OrderPaymentStatus.REFUNDING,
+                LocalDateTime.now(clock),
+                null,
+                null,
+                null,
+            ),
+        ).thenAnswer {
+            order.status = OrderStatus.REFUNDING
+            order.paymentStatus = OrderPaymentStatus.REFUNDING
+            1
+        }
+
+        val result = service.refundCustomer(5, order.orderNo, null, null)
+
+        assertEquals(OrderStatus.REFUNDING, result.order.status)
+        assertEquals(OrderStatus.PAID, order.refundPreviousStatus)
+        assertEquals(OrderPaymentStatus.PARTIALLY_REFUNDED, order.refundPreviousPaymentStatus)
+        assertNull(order.stripeRefundId)
+        verify(paymentService).requestRefund(order)
+    }
+
+    @Test
+    fun `customer cannot refund cancelled shipped or deleted orders`() {
+        listOf(OrderStatus.CANCELLED, OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED)
+            .forEachIndexed { index, status ->
+                val order = OrderEntity(
+                    id = 150L + index,
+                    orderNo = "ORDER-CUSTOMER-$index",
+                    customerId = 5,
+                    status = status,
+                    paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED,
+                    totalAmount = BigDecimal("39.90"),
+                )
+                `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+
+                assertFailsWith<OrderStatusException> { service.refundCustomer(5, order.orderNo, null, null) }
+                assertNull(order.refundAttemptKey)
+            }
+        val deleted = OrderEntity(id = 155, orderNo = "ORDER-DELETED", customerId = 5, status = OrderStatus.DELETED)
+        `when`(orderRepository.lockByOrderNo(deleted.orderNo)).thenReturn(deleted)
+
+        assertFailsWith<OrderNotFoundException> { service.refundCustomer(5, deleted.orderNo, null, null) }
+        verifyNoInteractions(paymentService, eventPublisher)
+    }
+
+    private fun adminPaymentView(order: OrderEntity, providerStatus: PaymentStatus) = AdminOrderPaymentView(
+        orderNo = order.orderNo,
+        orderStatus = order.status,
+        paymentStatus = order.paymentStatus,
+        provider = PaymentProviderId("stripe"),
+        providerStatus = providerStatus,
+        querySource = AdminOrderPaymentQuerySource.PAYMENT_INTENT,
+        paymentIntentId = order.paymentIntentId,
+        checkoutSessionId = order.stripeCheckoutSessionId,
+        paymentIntentStatus = null,
+        checkoutSessionStatus = null,
+        checkoutPaymentStatus = null,
+        amount = null,
+        amountMatchesOrder = null,
+        failureCode = null,
+        failureMessage = null,
+    )
 
     private fun variant(variantId: Long, productId: Long, price: String): ProductVariant {
         val product = Product(

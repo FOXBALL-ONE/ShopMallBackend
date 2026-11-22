@@ -5,7 +5,7 @@ export function useCatalogCategories() {
 
   return useAsyncData<CatalogCategory[]>(
     'catalog-categories',
-    () => catalogApi.listCategories(),
+    async () => (await catalogApi.listCategories()).filter(category => category.status === 'ACTIVE'),
     { default: () => [] }
   )
 }

@@ -20,7 +20,6 @@ import top.foxball.shopmall.config.FileProperties
 import top.foxball.shopmall.entity.jdbc.StoredFile
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.ResourceNotFoundException
-import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.StoredFileRepository
 import top.foxball.shopmall.service.FileLinkSigner
 import top.foxball.shopmall.service.SUPPORT_TICKET_DOWNLOAD_SCOPE
@@ -38,21 +37,18 @@ class FileServiceImplTest {
     lateinit var storageRoot: Path
 
     private lateinit var repository: StoredFileRepository
-    private lateinit var productRepository: ProductRepository
     private lateinit var signer: FileLinkSigner
     private lateinit var service: FileServiceImpl
 
     @BeforeTest
     fun setUp() {
         repository = Mockito.mock(StoredFileRepository::class.java)
-        productRepository = Mockito.mock(ProductRepository::class.java)
         signer = FileLinkSigner(
             secret = "test-file-signing-secret-must-be-long-enough",
             clock = Clock.fixed(Instant.parse("2026-07-15T00:00:00Z"), ZoneOffset.UTC),
         )
         service = FileServiceImpl(
             fileRepository = repository,
-            productRepository = productRepository,
             properties = FileProperties(
                 storagePath = storageRoot.toString(),
                 baseUrl = "https://files.example.test/",
@@ -182,7 +178,6 @@ class FileServiceImplTest {
     fun `user scope ttl falls back to download token ttl when user ttl is unset`() {
         val fallbackService = FileServiceImpl(
             fileRepository = repository,
-            productRepository = productRepository,
             properties = FileProperties(
                 storagePath = storageRoot.toString(),
                 baseUrl = "https://files.example.test/",
@@ -230,8 +225,7 @@ class FileServiceImplTest {
     @Test
     fun `rejects deletion of another users file`() {
         val stored = storedFile().apply { ownerId = 43 }
-        Mockito.`when`(repository.findByIdAndOwnerId(stored.id, 42)).thenReturn(null)
-        Mockito.`when`(repository.findById(stored.id)).thenReturn(Optional.of(stored))
+        Mockito.`when`(repository.findAllByIdForUpdate(listOf(stored.id))).thenReturn(listOf(stored))
 
         assertFailsWith<ForbiddenException> {
             service.delete(42, stored.id)
@@ -242,7 +236,6 @@ class FileServiceImplTest {
     fun `support ticket links omit owner identifiers and are not limited by api batch size`() {
         val constrainedService = FileServiceImpl(
             fileRepository = repository,
-            productRepository = productRepository,
             properties = FileProperties(
                 storagePath = storageRoot.toString(),
                 baseUrl = "https://files.example.test/",
@@ -312,7 +305,28 @@ class FileServiceImplTest {
     }
 
     @Test
-    fun `restores file content when metadata deletion fails`() {
+    fun `keeps content when outer transaction rolls back`() {
+        val stored = storedFile()
+        val diskPath = storageRoot.resolve(stored.relativePath)
+        Files.createDirectories(diskPath.parent)
+        Files.writeString(diskPath, "payload")
+        Mockito.`when`(repository.findAllByIdForUpdate(listOf(stored.id))).thenReturn(listOf(stored))
+        TransactionSynchronizationManager.initSynchronization()
+        try {
+            service.delete(42, stored.id)
+            assertFalse(Files.exists(diskPath))
+            TransactionSynchronizationManager.getSynchronizations().forEach {
+                it.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK)
+            }
+            assertTrue(Files.exists(diskPath))
+            assertEquals("payload", diskPath.readText())
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization()
+        }
+    }
+
+    @Test
+    fun `keeps file content when metadata deletion fails`() {
         val fileId = UUID.randomUUID()
         val relativePath = "2026/07/15/invoice.txt"
         val diskPath = storageRoot.resolve(relativePath)
@@ -327,7 +341,7 @@ class FileServiceImplTest {
             sizeBytes = 7,
             sha256 = "239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5",
         )
-        Mockito.`when`(repository.findByIdAndOwnerId(fileId, 42)).thenReturn(stored)
+        Mockito.`when`(repository.findAllByIdForUpdate(listOf(fileId))).thenReturn(listOf(stored))
         Mockito.doThrow(IllegalStateException("database unavailable")).`when`(repository).flush()
 
         assertFailsWith<IllegalStateException> {
@@ -339,7 +353,31 @@ class FileServiceImplTest {
     }
 
     @Test
-    fun `deletes owner files while preserving product image files still referenced by products`() {
+    fun `removes file content only after the transaction commits`() {
+        val file = storedFile()
+        val diskPath = storageRoot.resolve(file.relativePath)
+        Files.createDirectories(diskPath.parent)
+        Files.writeString(diskPath, "payload")
+        Mockito.`when`(repository.findAllByIdForUpdate(listOf(file.id))).thenReturn(listOf(file))
+
+        TransactionSynchronizationManager.initSynchronization()
+        try {
+            service.delete(42, file.id)
+            assertFalse(Files.exists(diskPath))
+            val stagingRoot = storageRoot.resolve(".deleting")
+            assertTrue(Files.list(stagingRoot).use { paths -> paths.anyMatch(Files::isRegularFile) })
+            TransactionSynchronizationManager.getSynchronizations().forEach {
+                it.afterCompletion(TransactionSynchronization.STATUS_COMMITTED)
+            }
+            assertFalse(Files.exists(diskPath))
+            assertTrue(Files.list(stagingRoot).use { paths -> paths.noneMatch(Files::isRegularFile) })
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization()
+        }
+    }
+
+    @Test
+    fun `deletes owner files while preserving product media references`() {
         val ordinaryFile = storedFile().apply { id = UUID.randomUUID() }
         val productImageFile = storedFile().apply { id = UUID.randomUUID() }
         listOf(ordinaryFile, productImageFile).forEach { stored ->
@@ -347,10 +385,10 @@ class FileServiceImplTest {
             Files.createDirectories(diskPath.parent)
             Files.writeString(diskPath, stored.id.toString())
         }
-        Mockito.`when`(repository.findAllByOwnerIdInOrderByCreatedAtAsc(listOf(42L)))
+        Mockito.`when`(repository.findAllByOwnerIdForUpdate(listOf(42L)))
             .thenReturn(listOf(ordinaryFile, productImageFile))
-        Mockito.`when`(productRepository.findAllImageUrls())
-            .thenReturn(listOf("https://files.example.test/api/product-images/${productImageFile.id}?signature=abc"))
+        Mockito.`when`(repository.findReferencedProductMediaIds(listOf(ordinaryFile.id, productImageFile.id)))
+            .thenReturn(setOf(productImageFile.id))
 
         service.deleteAllByOwnerIds(listOf(42L))
 
@@ -361,17 +399,57 @@ class FileServiceImplTest {
     }
 
     @Test
-    fun `does not scan product image urls when the owner has no files`() {
-        Mockito.`when`(repository.findAllByOwnerIdInOrderByCreatedAtAsc(listOf(42L))).thenReturn(emptyList())
+    fun `rejects deleting a single file still referenced by a product`() {
+        val productImageFile = storedFile().apply { id = UUID.randomUUID() }
+        val diskPath = storageRoot.resolve(productImageFile.relativePath)
+        Files.createDirectories(diskPath.parent)
+        Files.writeString(diskPath, "payload")
+        val fileIds = listOf(productImageFile.id)
+        Mockito.`when`(repository.findAllByIdForUpdate(fileIds)).thenReturn(listOf(productImageFile))
+        Mockito.`when`(repository.findReferencedProductMediaIds(fileIds)).thenReturn(setOf(productImageFile.id))
 
-        service.deleteAllByOwnerIds(listOf(42L))
-
-        Mockito.verifyNoInteractions(productRepository)
-        Mockito.verify(repository).findAllByOwnerIdInOrderByCreatedAtAsc(listOf(42L))
+        assertFailsWith<ForbiddenException> { service.delete(42, productImageFile.id) }
+        assertTrue(Files.exists(diskPath))
+        val calls = Mockito.inOrder(repository)
+        calls.verify(repository).findAllByIdForUpdate(fileIds)
+        calls.verify(repository).findReferencedProductMediaIds(fileIds)
+        Mockito.verify(repository, Mockito.never()).deleteAll(Mockito.anyList())
     }
 
     @Test
-    fun `deletes files for multiple owners with one repository scan`() {
+    fun `rejects deleting a batch containing a file still referenced by a product`() {
+        val ordinaryFile = storedFile().apply { id = UUID.randomUUID() }
+        val productImageFile = storedFile().apply { id = UUID.randomUUID() }
+        listOf(ordinaryFile, productImageFile).forEach { stored ->
+            val diskPath = storageRoot.resolve(stored.relativePath)
+            Files.createDirectories(diskPath.parent)
+            Files.writeString(diskPath, "payload")
+        }
+        val fileIds = listOf(ordinaryFile.id, productImageFile.id)
+        Mockito.`when`(repository.findAllByIdForUpdate(fileIds))
+            .thenReturn(listOf(ordinaryFile, productImageFile))
+        Mockito.`when`(repository.findReferencedProductMediaIds(fileIds)).thenReturn(setOf(productImageFile.id))
+
+        assertFailsWith<ForbiddenException> {
+            service.deleteBatch(42, listOf(ordinaryFile.id, productImageFile.id))
+        }
+        assertTrue(Files.exists(storageRoot.resolve(ordinaryFile.relativePath)))
+        assertTrue(Files.exists(storageRoot.resolve(productImageFile.relativePath)))
+        Mockito.verify(repository, Mockito.never()).deleteAll(Mockito.anyList())
+    }
+
+    @Test
+    fun `does not scan product image urls when the owner has no files`() {
+        Mockito.`when`(repository.findAllByOwnerIdForUpdate(listOf(42L))).thenReturn(emptyList())
+
+        service.deleteAllByOwnerIds(listOf(42L))
+
+        Mockito.verify(repository).findAllByOwnerIdForUpdate(listOf(42L))
+        Mockito.verifyNoMoreInteractions(repository)
+    }
+
+    @Test
+    fun `deletes files for multiple owners with one reference query`() {
         val first = storedFile().apply { id = UUID.randomUUID(); ownerId = 42 }
         val second = storedFile().apply { id = UUID.randomUUID(); ownerId = 43 }
         listOf(first, second).forEach { stored ->
@@ -379,36 +457,16 @@ class FileServiceImplTest {
             Files.createDirectories(diskPath.parent)
             Files.writeString(diskPath, "payload")
         }
-        Mockito.`when`(repository.findAllByOwnerIdInOrderByCreatedAtAsc(listOf(42L, 43L)))
+        Mockito.`when`(repository.findAllByOwnerIdForUpdate(listOf(42L, 43L)))
             .thenReturn(listOf(first, second))
-        Mockito.`when`(productRepository.findAllImageUrls()).thenReturn(emptyList())
 
         service.deleteAllByOwnerIds(listOf(42L, 43L, 42L))
 
-        Mockito.verify(repository).findAllByOwnerIdInOrderByCreatedAtAsc(listOf(42L, 43L))
+        Mockito.verify(repository).findAllByOwnerIdForUpdate(listOf(42L, 43L))
+        Mockito.verify(repository).findReferencedProductMediaIds(listOf(first.id, second.id))
         Mockito.verify(repository).deleteAll(listOf(first, second))
         assertFalse(Files.exists(storageRoot.resolve(first.relativePath)))
         assertFalse(Files.exists(storageRoot.resolve(second.relativePath)))
-    }
-
-    @Test
-    fun `does not treat unrelated urls as product image references`() {
-        val file = storedFile().apply { id = UUID.randomUUID() }
-        val diskPath = storageRoot.resolve(file.relativePath)
-        Files.createDirectories(diskPath.parent)
-        Files.writeString(diskPath, "payload")
-        Mockito.`when`(repository.findAllByOwnerIdInOrderByCreatedAtAsc(listOf(42L))).thenReturn(listOf(file))
-        Mockito.`when`(productRepository.findAllImageUrls()).thenReturn(
-            listOf(
-                "https://files.example.test/api/product-images/${file.id}/not-a-valid-boundary",
-                "https://files.example.test/api/other/${file.id}",
-            ),
-        )
-
-        service.deleteAllByOwnerIds(listOf(42L))
-
-        Mockito.verify(repository).deleteAll(listOf(file))
-        assertFalse(Files.exists(diskPath))
     }
 
     private fun storedFile() = StoredFile(

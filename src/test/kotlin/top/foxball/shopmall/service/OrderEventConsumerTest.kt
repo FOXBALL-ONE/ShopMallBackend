@@ -1,11 +1,19 @@
 package top.foxball.shopmall.service
 
 import org.mockito.ArgumentCaptor
+import org.mockito.ArgumentMatchers
+import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import org.springframework.data.redis.connection.RedisStreamCommands
+import org.springframework.data.redis.connection.stream.Consumer
+import org.springframework.data.redis.connection.stream.MapRecord
 import org.springframework.data.redis.connection.stream.ReadOffset
 import org.springframework.data.redis.connection.stream.RecordId
+import org.springframework.data.redis.connection.stream.StreamOffset
+import org.springframework.data.redis.connection.stream.StreamReadOptions
 import org.springframework.data.redis.core.StreamOperations
 import org.springframework.data.redis.core.StringRedisTemplate
 import top.foxball.shopmall.config.OrderProperties
@@ -15,6 +23,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class OrderEventConsumerTest {
+    private val redis = mock(StringRedisTemplate::class.java)
+    @Suppress("UNCHECKED_CAST")
+    private val operations = mock(StreamOperations::class.java) as StreamOperations<String, String, String>
+    private val handler = mock(OutboxMessageHandler::class.java)
+    private val consumer = OrderEventConsumer(redis, handler, OrderProperties())
+
     @Test
     fun `new consumer group starts before existing stream records`() {
         val redis = mock(StringRedisTemplate::class.java)
@@ -36,5 +50,88 @@ class OrderEventConsumerTest {
         )
         assertEquals("0-0", offset.value.offset)
         verify(operations).delete("order:events", bootstrapId)
+    }
+
+    @Test
+    fun `stream entry with only outbox id is dispatched and acknowledged`() {
+        val record = streamRecord(mapOf("outboxId" to "44"))
+
+        consumer.poll()
+
+        verify(handler).handle(44, "", 0, "")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `invalid stream aggregate id cannot bypass database event handling`() {
+        val record = streamRecord(
+            mapOf("outboxId" to "44", "aggregateId" to "invalid", "aggregateType" to "ORDER", "eventType" to "PAID"),
+        )
+
+        consumer.poll()
+
+        verify(handler).handle(44, "ORDER", 0, "PAID")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `consumer stores only exception class and acknowledges a failure scheduled for retry`() {
+        val record = streamRecord(mapOf("outboxId" to "44"))
+        doThrow(IllegalStateException("secret provider payload and customer email"))
+            .`when`(handler).handle(44, "", 0, "")
+        `when`(handler.recordFailure(44, "IllegalStateException")).thenReturn(false)
+
+        consumer.poll()
+
+        verify(handler).recordFailure(44, "IllegalStateException")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+        verify(operations, never()).add(
+            ArgumentMatchers.eq("order:events:dead"),
+            ArgumentMatchers.anyMap<String, String>(),
+            ArgumentMatchers.any(RedisStreamCommands.XAddOptions::class.java),
+        )
+    }
+
+    @Test
+    fun `exhausted failure adds a dead letter without the exception message`() {
+        val values = mapOf("outboxId" to "44", "aggregateId" to "0", "aggregateType" to "PAYMENT", "eventType" to "STRIPE_WEBHOOK")
+        val record = streamRecord(values)
+        doThrow(IllegalArgumentException("sensitive failure details"))
+            .`when`(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK")
+        `when`(handler.recordFailure(44, "IllegalArgumentException")).thenReturn(true)
+
+        consumer.poll()
+
+        verify(handler).recordFailure(44, "IllegalArgumentException")
+        verify(operations).add(
+            ArgumentMatchers.eq("order:events:dead"),
+            ArgumentMatchers.eq(values),
+            ArgumentMatchers.any(RedisStreamCommands.XAddOptions::class.java),
+        )
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `failure recording outage leaves stream entry pending for reclaim`() {
+        val record = streamRecord(mapOf("outboxId" to "44"))
+        doThrow(IllegalStateException("SMTP unavailable")).`when`(handler).handle(44, "", 0, "")
+        `when`(handler.recordFailure(44, "IllegalStateException")).thenThrow(IllegalStateException("database unavailable"))
+
+        consumer.poll()
+
+        verify(operations, never()).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    private fun streamRecord(values: Map<String, String>): MapRecord<String, String, String> {
+        val record = MapRecord.create("order:events", values).withId(RecordId.of("3-0"))
+        `when`(redis.opsForStream<String, String>()).thenReturn(operations)
+        `when`(
+            operations.read(
+                ArgumentMatchers.any(Consumer::class.java),
+                ArgumentMatchers.any(StreamReadOptions::class.java),
+                ArgumentMatchers.any<StreamOffset<String>>(),
+            ),
+        ).thenReturn(listOf(record))
+        return record
     }
 }

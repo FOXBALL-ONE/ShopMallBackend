@@ -1,8 +1,14 @@
+import type { CustomerOrderQuote, CustomerPlaceOrderInput } from '~/types/customer-account'
+
 export interface OrderCheckoutSessionContext {
   customerId: number
   idempotencyKey: string
   orderNo: string | null
   startedAt: string
+  submission?: {
+    input: CustomerPlaceOrderInput
+    quote: CustomerOrderQuote
+  }
 }
 
 const STORAGE_KEY = 'pelissa_order_checkout'

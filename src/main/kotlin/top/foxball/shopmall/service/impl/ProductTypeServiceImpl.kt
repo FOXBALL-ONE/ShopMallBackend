@@ -10,6 +10,8 @@ import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.handler.ParamErrorException
+import top.foxball.shopmall.handler.BusinessException
+import org.springframework.http.HttpStatus
 import top.foxball.shopmall.entity.jdbc.AttributeValueType
 import top.foxball.shopmall.service.AttributeDefinitionMutation
 import top.foxball.shopmall.service.ProductTypeMutation
@@ -59,7 +61,10 @@ class ProductTypeServiceImpl(
 
     @Transactional
     override fun update(id: Long, command: ProductTypeMutation): ProductType? {
-        val type = productTypeRepository.findById(id).orElse(null) ?: return null
+        val type = productTypeRepository.findByIdForUpdate(id) ?: return null
+        if (command.version == null || command.version != type.version) {
+            throw BusinessException(HttpStatus.CONFLICT, "商品类型已更新，请刷新后重新编辑")
+        }
         if (normalizeTypeCode(command.code) != type.code) throw ParamErrorException("商品类型 code 创建后不能修改")
         validateTypeMutation(command)
         type.name = command.name.trim()
@@ -71,7 +76,7 @@ class ProductTypeServiceImpl(
 
     @Transactional
     override fun delete(id: Long): Boolean {
-        val type = productTypeRepository.findById(id).orElse(null) ?: return false
+        val type = productTypeRepository.findByIdForUpdate(id) ?: return false
         if (productRepository.existsByProductType_Id(id)) throw ParamErrorException("商品类型已被商品使用，只能停用")
         productTypeRepository.delete(type)
         productTypeRepository.flush()
@@ -80,7 +85,7 @@ class ProductTypeServiceImpl(
 
     @Transactional
     override fun createDefinition(typeId: Long, command: AttributeDefinitionMutation): ProductAttributeDefinition? {
-        val type = productTypeRepository.findById(typeId).orElse(null) ?: return null
+        val type = productTypeRepository.findByIdForUpdate(typeId) ?: return null
         val normalized = normalizeDefinition(command)
         if (definitionRepository.existsByProductType_IdAndCode(typeId, normalized.code)) {
             throw ParamErrorException("属性 code 已存在")
@@ -104,10 +109,14 @@ class ProductTypeServiceImpl(
 
     @Transactional
     override fun updateDefinition(id: Long, command: AttributeDefinitionMutation): ProductAttributeDefinition? {
+        val typeId = definitionRepository.findProductTypeIdById(id) ?: return null
+        productTypeRepository.findByIdForUpdate(typeId) ?: return null
         val definition = definitionRepository.findById(id).orElse(null) ?: return null
+        if (command.version == null || command.version != definition.version) {
+            throw BusinessException(HttpStatus.CONFLICT, "属性定义已更新，请刷新后重新编辑")
+        }
         val normalized = normalizeDefinition(command)
         if (normalized.code != definition.code) throw ParamErrorException("属性 code 创建后不能修改")
-        val typeId = requireNotNull(definition.productType?.id)
         val used = definition.scope == AttributeScope.PRODUCT &&
             productRepository.existsByProductAttribute(typeId, definition.code) ||
             definition.scope == AttributeScope.VARIANT &&
@@ -117,19 +126,21 @@ class ProductTypeServiceImpl(
                     definition.valueType != normalized.valueType ||
                     definition.required != normalized.required ||
                     definition.allowedValues != normalized.allowedValues ||
-                    definition.maxLength != normalized.maxLength ||
-                    definition.active != normalized.active
+                    definition.maxLength != normalized.maxLength
                 )
         ) {
-            throw ParamErrorException("已使用属性不能修改作用域、值规则、必填或启用状态")
+            throw ParamErrorException("已使用属性不能修改作用域、值类型、必填、允许值或最大长度；可以停用并保留历史值")
         }
         definition.name = normalized.name
         definition.scope = normalized.scope
         definition.valueType = normalized.valueType
         definition.required = normalized.required
         definition.filterable = normalized.filterable
-        definition.allowedValues.clear()
-        definition.allowedValues.addAll(normalized.allowedValues)
+        if (definition.allowedValues != normalized.allowedValues) {
+            definition.allowedValues.clear()
+            definitionRepository.flush()
+            definition.allowedValues.addAll(normalized.allowedValues)
+        }
         definition.maxLength = normalized.maxLength
         definition.displayOrder = normalized.displayOrder
         definition.active = normalized.active
@@ -138,8 +149,9 @@ class ProductTypeServiceImpl(
 
     @Transactional
     override fun deleteDefinition(id: Long): Boolean {
+        val typeId = definitionRepository.findProductTypeIdById(id) ?: return false
+        productTypeRepository.findByIdForUpdate(typeId) ?: return false
         val definition = definitionRepository.findById(id).orElse(null) ?: return false
-        val typeId = requireNotNull(definition.productType?.id)
         val used = productRepository.existsByProductAttribute(typeId, definition.code) ||
             variantRepository.existsByVariantAttribute(typeId, definition.code)
         if (used) throw ParamErrorException("属性已被商品或 SKU 使用，只能停用")
@@ -170,7 +182,15 @@ class ProductTypeServiceImpl(
         val allowedValues = command.allowedValues.map(String::trim).filter(String::isNotEmpty).map(String::uppercase).distinct()
         if (command.valueType == AttributeValueType.ENUM && allowedValues.isEmpty()) throw ParamErrorException("枚举属性必须提供允许值")
         if (command.valueType != AttributeValueType.ENUM && allowedValues.isNotEmpty()) throw ParamErrorException("只有枚举属性可以配置允许值")
-        return command.copy(code = code, name = name, allowedValues = allowedValues)
+        if (allowedValues.size > 100 || allowedValues.any { it.length > 100 }) {
+            throw ParamErrorException("枚举属性最多允许 100 个值，每个值不能超过 100 个字符")
+        }
+        return command.copy(
+            code = code,
+            name = name,
+            allowedValues = allowedValues,
+            maxLength = command.maxLength.takeIf { command.valueType == AttributeValueType.STRING },
+        )
     }
 
     private companion object {

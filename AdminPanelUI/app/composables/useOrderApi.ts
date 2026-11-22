@@ -5,7 +5,6 @@ import type {
     OrderPaymentStatusResponse,
     OrderRefundStatusResponse,
     OrderStatus,
-    UpdateOrderStatusResponse,
     RefundOrderResponse,
     DeleteOrderResponse,
     PermanentDeleteOrderResponse,
@@ -47,8 +46,8 @@ export const useOrderApi = () => {
         return post<OrderPaymentStatusResponse>(`/orders/${encodeURIComponent(orderNo)}/payment-status`);
     }
 
-    function updateStatus(orderNo: string, status: OrderStatus): Promise<UpdateOrderStatusResponse> {
-        return post<UpdateOrderStatusResponse>(`/orders/${encodeURIComponent(orderNo)}/status`, {status});
+    function reconcilePayment(orderNo: string): Promise<OrderPaymentStatusResponse> {
+        return post<OrderPaymentStatusResponse>(`/orders/${encodeURIComponent(orderNo)}/reconcile-payment`);
     }
 
     function queryRefundStatus(orderNo: string): Promise<OrderRefundStatusResponse> {
@@ -67,7 +66,7 @@ export const useOrderApi = () => {
         list,
         detail,
         queryPaymentStatus,
-        updateStatus,
+        reconcilePayment,
         queryRefundStatus,
         refund,
         deleteOrder,

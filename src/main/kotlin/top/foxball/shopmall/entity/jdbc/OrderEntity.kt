@@ -105,6 +105,41 @@ class OrderEntity(
     @Column(name = "stripe_refund_id", unique = true, length = 255)
     var stripeRefundId: String? = null,
 
+    /** 每次退款申请的稳定标识，同时写入 Stripe metadata 与幂等键。 */
+    @Column(name = "refund_attempt_key", length = 128)
+    var refundAttemptKey: String? = null,
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "refund_previous_status", length = 24)
+    var refundPreviousStatus: OrderStatus? = null,
+
+    /** 区分履约结束后的隐藏订单与取消后的隐藏订单，避免迟到付款误触发退款。 */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "deleted_previous_status", length = 24)
+    var deletedPreviousStatus: OrderStatus? = null,
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "refund_previous_payment_status", length = 24)
+    var refundPreviousPaymentStatus: OrderPaymentStatus? = null,
+
+    /** 已确认成功的累计退款金额，避免多笔部分退款被当作互不相关的退款。 */
+    @Column(name = "refunded_amount", nullable = false, precision = 12, scale = 2)
+    var refundedAmount: BigDecimal = BigDecimal.ZERO,
+
+    /** 取消后远端付款尚未终结或退款补偿尚未完成时，不允许删除订单。 */
+    @Column(name = "payment_cancellation_pending", nullable = false)
+    var paymentCancellationPending: Boolean = false,
+
+    /** 渠道查询快照的并发版本；短事务只应用仍匹配的查询结果。 */
+    @Column(name = "payment_revision", nullable = false)
+    var paymentRevision: Long = 0,
+
+    @Column(name = "payment_reconciled_at")
+    var paymentReconciledAt: LocalDateTime? = null,
+
+    @Column(name = "payment_reconcile_error", length = 128)
+    var paymentReconcileError: String? = null,
+
     /** 下单时固化的收货地址快照。 */
     @field:Valid
     @Embedded
@@ -167,4 +202,55 @@ class OrderEntity(
     @UpdateTimestamp
     @Column(name = "updated_at", nullable = false)
     var updatedAt: Instant? = null,
+
+    @Column(name = "payment_provider", length = 32)
+    var paymentProvider: String? = null,
+
+    @Column(name = "checkout_fx_rate", precision = 20, scale = 8)
+    var checkoutFxRate: BigDecimal? = null,
+
+    @Column(name = "alipay_trade_no", length = 64, unique = true)
+    var alipayTradeNo: String? = null,
+
+    @Column(name = "alipay_app_id", length = 32)
+    var alipayAppId: String? = null,
+
+    @Column(name = "alipay_seller_id", length = 30)
+    var alipaySellerId: String? = null,
+
+    @Column(name = "alipay_started_at")
+    var alipayStartedAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_expires_at")
+    var alipayExpiresAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_cancellation_requested_at")
+    var alipayCancellationRequestedAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_cancellation_reason", length = 200)
+    var alipayCancellationReason: String? = null,
+
+    @Column(name = "alipay_unpaid_close_confirmed_at")
+    var alipayUnpaidCloseConfirmedAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_closed_observed_at")
+    var alipayClosedObservedAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_next_reconcile_at")
+    var alipayNextReconcileAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_not_found_observed_at")
+    var alipayNotFoundObservedAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_notice_pending_at")
+    var alipayNoticePendingAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_refund_observed_at")
+    var alipayRefundObservedAt: LocalDateTime? = null,
+
+    @Column(name = "alipay_observed_refund_no", length = 64)
+    var alipayObservedRefundNo: String? = null,
 )
+
+val OrderEntity.effectivePaymentProvider: String
+    get() = paymentProvider ?: "stripe"

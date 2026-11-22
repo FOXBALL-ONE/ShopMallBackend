@@ -1,8 +1,13 @@
 package top.foxball.shopmall.service.impl
 
 import org.springframework.stereotype.Service
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionTemplate
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
@@ -18,27 +23,45 @@ class OrderTimeoutProcessor(
     private val paymentService: OrderPaymentService,
     private val eventPublisher: DomainEventPublisher,
     private val clock: Clock,
+    private val checkoutCancellationGuard: CheckoutCancellationGuard,
+    transactionManager: PlatformTransactionManager,
 ) {
-    @Transactional
-    fun cancelExpired(orderId: Long) {
-        val order = orderRepository.findById(orderId).orElse(null) ?: return
-        val items = orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId)
-        val changed = orderRepository.markCancelled(
-            orderId,
-            OrderStatus.PENDING_PAYMENT,
-            OrderStatus.CANCELLED,
-            clock.instant(),
-            "PAYMENT_TIMEOUT",
-        )
-        if (changed == 0) return
+    private val transactions = TransactionTemplate(transactionManager)
 
-        items.forEach {
-            check(productVariantRepository.restock(it.variantId, it.quantity) == 1) {
-                "Unable to restock expired order SKU: ${it.variantId}"
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    fun cancelExpired(orderId: Long) {
+        var verifiedPayment = CheckoutPaymentReference(null, null)
+        while (true) {
+            val paymentToVerify = transactions.execute {
+                val order = orderRepository.lockById(orderId) ?: return@execute null
+                val now = clock.instant()
+                val expiresAt = order.expiresAt ?: return@execute null
+                if (order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT ||
+                    expiresAt.isAfter(now)
+                ) return@execute null
+
+                if (order.effectivePaymentProvider == "alipay") return@execute CheckoutPaymentReference(null, null, alipay = true)
+
+                val payment = order.checkoutPaymentReference()
+                if (payment != verifiedPayment) return@execute payment
+                if (orderRepository.markExpiredUnpaidCancelled(orderId, now, "PAYMENT_TIMEOUT") == 0) return@execute null
+
+                orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
+                    check(productVariantRepository.restock(it.variantId, it.quantity) == 1) {
+                        "Unable to restock expired order SKU: ${it.variantId}"
+                    }
+                }
+                eventPublisher.publishInTx("ORDER", orderId, "TIMEOUT", "{\"orderId\":$orderId}")
+                eventPublisher.publishInTx("ORDER", orderId, "CANCELLED", "{\"orderId\":$orderId}")
+                paymentService.cancelOrRefund(order, "timeout-refund")
+                null
+            } ?: return
+            if (paymentToVerify.alipay) {
+                paymentService.cancelAlipayUnpaid(orderId, "PAYMENT_TIMEOUT", timeout = true)
+                return
             }
+            if (!checkoutCancellationGuard.canRelease(orderId, paymentToVerify.sessionId, paymentToVerify.paymentIntentId)) return
+            verifiedPayment = paymentToVerify
         }
-        eventPublisher.publishInTx("ORDER", orderId, "TIMEOUT", "{\"orderId\":$orderId}")
-        eventPublisher.publishInTx("ORDER", orderId, "CANCELLED", "{\"orderId\":$orderId}")
-        paymentService.cancelOrRefund(order, "timeout-refund")
     }
 }
