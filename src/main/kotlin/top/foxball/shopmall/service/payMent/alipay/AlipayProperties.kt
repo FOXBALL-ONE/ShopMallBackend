@@ -38,6 +38,10 @@ class AlipayProperties {
 
     // 临时关闭异步回调：false 时不加载 Webhook 端点、下单不下发 notify_url，仅靠服务端轮询查单确认收款。
     var webhookEnabled = false
+    // 开放平台消息服务：true 时建立 WebSocket 长连接订阅「From 蚂蚁」交易消息，实时确认收款（轮询作为兜底）。
+    var messageSubscriptionEnabled = false
+    // 长连接订阅通道地址，沙箱默认 openchannel-sandbox.dl.alipaydev.com，生产用 openchannel.alipay.com。
+    var openchannelHost = "openchannel-sandbox.dl.alipaydev.com"
     // 待支付订单查单轮询间隔（秒），恢复任务按此间隔对单个订单发起支付宝查单。
     var reconcileIntervalSeconds = 5L
     // 单个待支付订单最多轮询查单次数，超过后停止查询（仍可由订单超时流程处理关单）。

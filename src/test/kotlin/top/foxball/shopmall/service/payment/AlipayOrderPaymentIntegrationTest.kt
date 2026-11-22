@@ -113,6 +113,38 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `websocket trade message collects payment once and is idempotent by msgId`() {
+        val order = order()
+        val orderId = requireNotNull(order.id)
+        val variantId = stockFor(order)
+        val msgId = "2026112200000000msg01"
+        val bizContent = """{"app_id":"$APP_ID","seller_id":"$SELLER_ID","out_trade_no":"${order.orderNo}",""" +
+            """"trade_no":"${tradeNo(order)}","trade_status":"TRADE_SUCCESS",""" +
+            """"total_amount":"${order.totalAmount.toPlainString()}","receipt_currency_type":"A"}"""
+        assertTrue(payments.acceptTradeMessage(msgId, bizContent))
+        // 重复投递（SDK 不保证不重复）按 msgId 幂等，不得重复入账。
+        assertTrue(payments.acceptTradeMessage(msgId, bizContent))
+        val current = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderStatus.PAID, current.status)
+        assertEquals(OrderPaymentStatus.PAID, current.paymentStatus)
+        assertEquals(tradeNo(order), current.alipayTradeNo)
+        assertEquals(1L, variants.findById(variantId).orElseThrow().salesVolume)
+        assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "PAID").size)
+        assertTrue(notices.existsById("$APP_ID:msg:$msgId"))
+    }
+
+    @Test
+    fun `websocket trade message with mismatching amount cannot change order`() {
+        val order = order()
+        val orderId = requireNotNull(order.id)
+        val bizContent = """{"app_id":"$APP_ID","seller_id":"$SELLER_ID","out_trade_no":"${order.orderNo}",""" +
+            """"trade_no":"${tradeNo(order)}","trade_status":"TRADE_SUCCESS","total_amount":"50.01"}"""
+        assertFalse(payments.acceptTradeMessage("2026112200000000msg02", bizContent))
+        assertFalse(notices.existsById("$APP_ID:msg:2026112200000000msg02"))
+        assertEquals(OrderStatus.PENDING_PAYMENT, orders.findStatusById(orderId))
+    }
+
+    @Test
     fun `signed mismatching notices cannot change order and query can recover missing notification`() {
         val order = order()
         val orderId = requireNotNull(order.id)

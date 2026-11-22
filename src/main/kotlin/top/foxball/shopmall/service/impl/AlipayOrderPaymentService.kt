@@ -6,6 +6,8 @@ import org.springframework.beans.factory.ObjectProvider
 import org.springframework.stereotype.Service
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
+import tools.jackson.core.type.TypeReference
+import tools.jackson.databind.json.JsonMapper
 import top.foxball.shopmall.entity.jdbc.AlipayWebhookEvent
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
@@ -56,6 +58,7 @@ class AlipayOrderPaymentService(
     private val metrics: MeterRegistry? = null,
 ) {
     private val transactions = TransactionTemplate(transactionManager)
+    private val messageMapper = JsonMapper.builder().build()
 
     @PostConstruct
     fun registerPendingOrdersGauge() {
@@ -116,19 +119,43 @@ class AlipayOrderPaymentService(
             return false
         }
         val appId = fields["app_id"]?.takeIf { it == properties.appId } ?: return false
+        val notifyId = fields["notify_id"]?.takeIf(NOTIFY_ID::matches) ?: return false
+        return applyVerifiedNotification(fields, appId, "$appId:$notifyId")
+    }
+
+    /**
+     * 处理 WebSocket 长连接「From 蚂蚁」交易消息。消息报文的验签、通道安全已由 AlipayMsgClient/SDK 完成，
+     * 此处不再 rsaCheckV1，仅做身份/金额/币种核对并以 msgId 幂等入账，复用异步通知的同一套事务与入账逻辑。
+     */
+    fun acceptTradeMessage(msgId: String, bizContent: String): Boolean {
+        gateways.ifAvailable ?: return false
+        val id = msgId.takeIf(MSG_ID::matches) ?: return false
+        val fields = parseMessageFields(bizContent) ?: return false
+        fields["app_id"]?.let { if (it != properties.appId) return false }
+        return applyVerifiedNotification(fields, properties.appId, "${properties.appId}:msg:$id")
+    }
+
+    private fun parseMessageFields(bizContent: String): Map<String, String>? = runCatching {
+        val raw: Map<String, Any?> = messageMapper.readValue(bizContent, MESSAGE_MAP_TYPE)
+        buildMap {
+            raw.forEach { (name, value) ->
+                if (value != null && value !is Map<*, *> && value !is Collection<*>) put(name, value.toString())
+            }
+        }
+    }.getOrNull()
+
+    private fun applyVerifiedNotification(fields: Map<String, String>, appId: String, key: String): Boolean {
         val sellerId = fields["seller_id"]
         if (sellerId != null && sellerId != properties.sellerId) return false
         if (CURRENCY_FIELDS.any { fields[it]?.let { value -> value != "CNY" } == true }) return false
         val orderNo = fields["out_trade_no"]?.takeIf(ORDER_NO::matches) ?: return false
         val tradeNo = fields["trade_no"]?.takeIf(TRADE_NO::matches) ?: return false
-        val notifyId = fields["notify_id"]?.takeIf(NOTIFY_ID::matches) ?: return false
         val tradeStatus = fields["trade_status"]?.takeIf { it in TRADE_STATES } ?: return false
         val totalAmount = fields["total_amount"]?.takeIf(MONEY::matches)?.toBigDecimalOrNull()
             ?.takeIf { it.signum() > 0 } ?: return false
         val refundNo = fields["out_biz_no"]?.takeIf(REFUND_NO::matches)
         val refundNotice = !fields["gmt_refund"].isNullOrBlank() ||
             fields["refund_fee"]?.toBigDecimalOrNull()?.signum() == 1 || !fields["out_biz_no"].isNullOrBlank()
-        val key = "$appId:$notifyId"
         val digest = MessageDigest.getInstance("SHA-256")
         fields.toSortedMap().forEach { (name, value) ->
             if (name !in setOf("sign", "notify_time")) {
@@ -535,6 +562,8 @@ class AlipayOrderPaymentService(
         val ORDER_NO = Regex("[0-9A-Za-z_-]{1,32}")
         val TRADE_NO = Regex("[0-9]{1,64}")
         val NOTIFY_ID = Regex("[0-9A-Za-z_-]{1,128}")
+        val MSG_ID = Regex("[0-9A-Za-z_-]{1,120}")
+        val MESSAGE_MAP_TYPE = object : TypeReference<Map<String, Any?>>() {}
         val REFUND_NO = Regex("[0-9A-Za-z_-]{1,64}")
         val MONEY = Regex("(0|[1-9][0-9]{0,9})(\\.[0-9]{1,2})?")
         val CURRENCY_FIELDS = setOf("currency", "trans_currency", "pay_currency", "settle_currency")
