@@ -1,7 +1,7 @@
 # Stripe Webhook 事件说明
 
 > 适用范围：ShopMall Stripe Checkout 一次性支付、退款及后续扩展场景
-> 更新时间：2026-08-13
+> 更新时间：2026-11-21
 
 ## 1. 概览
 
@@ -15,13 +15,13 @@ ShopMall 当前使用 Stripe Checkout 处理一次性订单支付。支付结果
 
 | 事件 | Stripe 含义 | ShopMall 处理 |
 |---|---|---|
-| `checkout.session.completed` | Checkout 会话完成 | 仅当 `payment_status=paid` 时绑定 PaymentIntent、将订单推进为 `PAID` 并写入 `ORDER/PAID` Outbox 事件 |
+| `checkout.session.completed` | Checkout 会话完成 | `paid` 时确认收款；尚未到账时付款状态进入 `PROCESSING`，保留库存并退出普通待付款超时扫描 |
 | `checkout.session.async_payment_succeeded` | 异步支付方式最终收款成功 | 绑定 PaymentIntent、将订单推进为 `PAID` 并写入 `ORDER/PAID` Outbox 事件 |
-| `checkout.session.async_payment_failed` | 异步支付方式最终失败 | 当前记录告警，不推进订单为已支付 |
+| `checkout.session.async_payment_failed` | 异步支付方式最终失败 | 关闭仍待收款的订单并释放库存；重复或迟到事件不回退已收款订单 |
 | `checkout.session.expired` | 未完成的 Checkout 会话过期 | 取消待支付订单、释放库存，并按需要创建退款补偿任务 |
-| `refund.created` | 退款对象已创建 | 关联订单退款记录，等待终态通知或主动查询 |
-| `refund.updated` | 退款状态更新 | 根据退款终态完成退款、部分退款或恢复付款状态 |
-| `refund.failed` | 退款失败 | 恢复退款中的订单状态 |
+| `refund.created` | 退款对象已创建 | 查询该 PaymentIntent 的全部退款现状，按申请标识关联，也接收 Dashboard 发起的退款 |
+| `refund.updated` | 退款状态更新 | 按成功退款累计金额确认全额或部分退款，保留原履约状态 |
+| `refund.failed` | 退款失败 | 普通订单恢复退款前状态；取消订单保留 `REFUND_FAILED` 并允许管理员重新申请补偿 |
 
 支付成功后，`ORDER/PAID` Outbox 消费者会使用订单的 PaymentIntent 查询 `latest_charge.receipt_url`，再异步发送含 Stripe 收据链接的订单支付完成邮件。
 
@@ -119,11 +119,15 @@ ShopMall 当前的一次性 Checkout 订单不要求订阅这些事件；只有�
 
 1. 使用原始请求体和 `Stripe-Signature` 验证 Webhook 签名；未通过验证的请求不可进入业务处理。
 2. 以 `event.id` 幂等去重；Stripe 会重试投递，事件也可能乱序到达。
-3. Webhook 请求内只执行必要的本地事务，尽快返回 2xx；邮件、第三方查询和耗时任务通过 Outbox 异步处理。
+3. 支付确认和退款状态同步使用订单行锁。退款事件先查询 Stripe 当前退款列表，避免旧事件快照覆盖新申请；Stripe 查询失败时让回调失败重试。邮件和取消、退款创建通过 Outbox 异步处理。
 4. 订单状态更新使用条件更新，例如只允许 `PENDING_PAYMENT -> PAID`，以防重复事件导致重复库存、副作用或通知。
 5. 记录事件类型、事件 ID、关联订单与处理结果；不要记录 Stripe Secret、Webhook Secret、完整收据链接或客户敏感信息。
 6. 对未知事件安全忽略并保留可观测日志；只为实际启用的 Stripe 产品订阅需要的事件，避免不必要的处理和告警。
 7. 使用 Stripe Checkout 时保持动态支付方式配置，不传 `payment_method_types`；支付方式由 Stripe Dashboard 或 Payment Method Configuration 管理。
+8. 每次新的退款申请生成独立 `refundAttemptKey`，同一申请的重试复用该标识作为 Stripe 幂等键和 metadata。旧退款的失败通知不能绑定或结束新的申请。
+9. 取消补偿未完成、退款处理中或失败时禁止删除。逻辑删除保留删除前状态，取消后隐藏的订单收到迟到收款仍需补偿，履约完成后隐藏的订单不能因重复付款通知自动退款。
+10. `PROCESSING` 表示付款已提交，客户不能再次付款或取消；等待异步成功或失败通知。普通 30 分钟付款截止时间只适用于尚未提交付款的订单。
+11. 多次部分退款按累计成功金额核对。全额退款的库存与销量副作用最多执行一次；已发货实物不会仅凭资金退款自动入库。
 
 ## 10. 配置建议
 
@@ -137,6 +141,13 @@ checkout.session.expired
 refund.created
 refund.updated
 refund.failed
+charge.dispute.created
+charge.dispute.updated
+charge.dispute.closed
 ```
 
-当新增订阅、保存支付方式、Connect、拒付处理或主动扣款能力时，再按本文对应章节增量订阅事件，并为每个事件补充幂等、乱序、失败重试和状态机回归测试。
+上线前在 Stripe 测试模式核验收款、退款及争议事件的投递和状态同步。支付任务页展示争议金额和 Stripe 提供的举证截止时间。运营在 Stripe Dashboard 提交证据或接受争议。未解决及败诉争议保留人工核查记录，并暂停创建和手工发出新运单。
+
+### 财务结算核对
+
+应用按订单核验 Stripe 实收，并周期回查最近 30 天已收款订单的退款。银行打款由财务使用 [Stripe 打款对账报表](https://docs.stripe.com/reports/payout-reconciliation) 核对。按打款批次导出交易明细，以 PaymentIntent、Charge 和 Refund ID 关联合同订单及逐笔退款，逐币种核对实收、退款、争议扣款、费用和净额。以打款 ID、币种和金额匹配银行流水。未匹配交易和金额差异保留在财务对账记录中，由财务与运营核查后结案。
