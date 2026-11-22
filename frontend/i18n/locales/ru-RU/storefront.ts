@@ -75,7 +75,7 @@ export default defineI18nLocale(() => ({
     allNotices: 'Все объявления ({count})',
     close: 'Закрыть объявление',
     published: 'Опубликовано {date}',
-    understand: 'Понятно',
+    markAsRead: 'Отметить прочитанным',
     page: {
       seoTitle: 'Объявления | PELISSA°',
       seoDescription: 'Читайте актуальные и прошлые объявления сайта ShopMall.',

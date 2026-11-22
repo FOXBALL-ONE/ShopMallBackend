@@ -11,7 +11,7 @@ import {
 
 const announcementApi = useAnnouncementApi()
 const announcementCenter = useAnnouncementCenter()
-const announcementClientState = useAnnouncementClientState()
+const announcementStore = useAnnouncementStore()
 const customerSession = useCustomerSession()
 const route = useRoute()
 const { formatDate, t } = useStorefrontI18n()
@@ -21,6 +21,7 @@ const modalAnnouncement = ref<CustomerAutoShowAnnouncement | null>(null)
 const isModalOpen = ref(false)
 const modalElement = ref<HTMLElement | null>(null)
 let previouslyFocusedElement: HTMLElement | null = null
+let autoShowRequest = 0
 
 function typeLabel(type: CustomerAnnouncementType) {
   const key = {
@@ -32,37 +33,12 @@ function typeLabel(type: CustomerAnnouncementType) {
   return t(key)
 }
 
-function isLocallyEligible(announcement: CustomerAutoShowAnnouncement, userId: number | null) {
-  const state = announcementClientState.get(announcement.id, userId)
-
-  if (announcement.auto_show_mode === 'ONCE_PER_ANNOUNCEMENT') {
-    return !state?.lastSeenAt
-  }
-  if (announcement.auto_show_mode === 'ONCE_PER_BROWSER_SESSION') {
-    return !announcementClientState.wasShownThisSession(announcement.id, userId)
-  }
-  if (announcement.auto_show_mode === 'COOLDOWN') {
-    if (!state?.lastSeenAt) return true
-    const lastSeenAt = Date.parse(state.lastSeenAt)
-    if (Number.isNaN(lastSeenAt)) return true
-    const cooldownHours = announcement.auto_show_cooldown_hours ?? 0
-    return lastSeenAt + cooldownHours * 60 * 60 * 1000 <= Date.now()
-  }
-  return true
-}
-
-function rememberAutoShow(announcement: CustomerAutoShowAnnouncement, userId: number | null) {
-  if (announcement.auto_show_mode === 'ONCE_PER_BROWSER_SESSION') {
-    announcementClientState.rememberShownThisSession(announcement.id, userId)
-  }
-}
-
 function recordState(id: number, state: CustomerAnnouncementUserState) {
   const userId = customerSession.userId.value ?? null
-  const storedState = announcementClientState.record(id, state, userId)
+  const storedState = announcementStore.record(id, state, userId)
   if (userId !== null) {
     void announcementApi.recordState(id, storedState.state)
-      .then(() => announcementClientState.markSynced(id, storedState.state, storedState.lastSeenAt, userId))
+      .then(() => announcementStore.markSynced(id, storedState.state, storedState.lastSeenAt, userId))
       .catch(() => undefined)
   }
 }
@@ -71,11 +47,11 @@ async function synchronizeLocalStates(userId: number | null) {
   if (userId === null) return
 
   await Promise.allSettled(
-    announcementClientState.pendingEntries(userId)
+    announcementStore.pendingEntries(userId)
       .map(([id, storedState]) => ({ id: Number(id), storedState }))
       .filter(item => Number.isSafeInteger(item.id) && item.id > 0)
       .map(item => announcementApi.recordState(item.id, item.storedState.state)
-        .then(() => announcementClientState.markSynced(
+        .then(() => announcementStore.markSynced(
           item.id,
           item.storedState.state,
           item.storedState.lastSeenAt,
@@ -86,17 +62,20 @@ async function synchronizeLocalStates(userId: number | null) {
 }
 
 async function loadAutoShowAnnouncement(userId = customerSession.userId.value ?? null) {
+  const request = ++autoShowRequest
   const excludedIds = new Set<number>()
 
   while (true) {
     const candidate = await announcementApi.getAutoShow([...excludedIds])
-    if (userId !== (customerSession.userId.value ?? null) || !candidate) return
+    if (request !== autoShowRequest || userId !== (customerSession.userId.value ?? null) || !candidate) return
     if (excludedIds.has(candidate.id)) return
 
     excludedIds.add(candidate.id)
-    if (!isLocallyEligible(candidate, userId)) continue
+    if (!announcementStore.isAutoShowEligible(candidate, userId)) continue
 
-    rememberAutoShow(candidate, userId)
+    if (candidate.auto_show_mode === 'ONCE_PER_BROWSER_SESSION') {
+      announcementStore.rememberShownThisSession(candidate.id, userId)
+    }
     modalAnnouncement.value = candidate
     isModalOpen.value = true
     return
@@ -181,8 +160,8 @@ watch(isModalOpen, async open => {
 
 watch(() => customerSession.userId.value, userId => {
   const ownerId = userId ?? null
-  if (userId !== null) announcementClientState.claimAnonymousStates(userId)
-  announcementClientState.load(ownerId)
+  if (ownerId !== null) announcementStore.claimAnonymousStates(ownerId)
+  announcementStore.load(ownerId)
   isModalOpen.value = false
   modalAnnouncement.value = null
   void synchronizeLocalStates(ownerId)
@@ -196,8 +175,8 @@ watch(() => route.fullPath, () => {
 
 onMounted(() => {
   const userId = customerSession.userId.value ?? null
-  if (userId !== null) announcementClientState.claimAnonymousStates(userId)
-  announcementClientState.load(userId)
+  if (userId !== null) announcementStore.claimAnonymousStates(userId)
+  announcementStore.load(userId)
   void synchronizeLocalStates(userId)
   void announcementCenter.refreshCurrentAnnouncements().catch(() => undefined)
   void loadAutoShowAnnouncement(userId).catch(() => undefined)
@@ -252,18 +231,12 @@ onMounted(() => {
         </p>
         <div class="announcement-modal__actions">
           <button class="announcement-modal__secondary" type="button" @click="viewDetails">{{ t('common.actions.viewDetails') }}</button>
-          <button
-            v-if="modalAnnouncement.type === 'IMPORTANT'"
-            class="announcement-modal__secondary"
-            type="button"
-            @click="acknowledgeModal"
-          >
-            {{ t('announcement.understand') }}
-          </button>
-          <button v-if="modalAnnouncement.action_url" class="announcement-modal__primary" type="button" @click="openAction">
+          <button v-if="modalAnnouncement.action_url" class="announcement-modal__secondary" type="button" @click="openAction">
             {{ t('common.actions.continue') }} <UIcon name="i-lucide-arrow-up-right" />
           </button>
-          <button v-else class="announcement-modal__primary" type="button" @click="dismissModal">{{ t('common.actions.close') }}</button>
+          <button class="announcement-modal__primary" type="button" @click="acknowledgeModal">
+            {{ t('announcement.markAsRead') }}
+          </button>
         </div>
       </section>
     </div>

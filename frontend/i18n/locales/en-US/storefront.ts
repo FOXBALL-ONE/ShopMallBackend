@@ -75,7 +75,7 @@ export default defineI18nLocale(() => ({
     allNotices: 'All notices ({count})',
     close: 'Close announcement',
     published: 'Published {date}',
-    understand: 'I understand',
+    markAsRead: 'Mark as read',
     page: {
       seoTitle: 'Notices | PELISSA°',
       seoDescription: 'Read current and historical ShopMall website notices.',

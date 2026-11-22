@@ -1,6 +1,8 @@
-import type { CustomerAnnouncementUserState } from '~/types/announcement'
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import type { CustomerAnnouncementUserState, CustomerAutoShowAnnouncement } from '~/types/announcement'
 
-export interface StoredAnnouncementState {
+interface StoredAnnouncementState {
   state: CustomerAnnouncementUserState
   lastSeenAt: string
   dismissedAt?: string
@@ -9,6 +11,7 @@ export interface StoredAnnouncementState {
 }
 
 type AnnouncementStateOwner = number | null
+type AnnouncementStates = Record<string, StoredAnnouncementState>
 
 const LOCAL_STATE_PREFIX = 'shopmall:announcement:state:v2:'
 const LEGACY_ANONYMOUS_STATE_KEY = 'shopmall:announcement:state:v1'
@@ -26,9 +29,9 @@ function sessionKey(id: number, userId: AnnouncementStateOwner) {
   return `${SESSION_STATE_PREFIX}${ownerScope(userId)}:${id}`
 }
 
-export function useAnnouncementClientState() {
-  const states = useState<Record<string, StoredAnnouncementState>>('announcement-client-state', () => ({}))
-  const loadedOwner = useState<string | null>('announcement-client-state-loaded-owner', () => null)
+export const useAnnouncementStore = defineStore('customer-announcement', () => {
+  const statesByOwner = ref<Record<string, AnnouncementStates>>({})
+  const loadedStorage = new Map<string, string | null>()
 
   function stateRank(state: CustomerAnnouncementUserState) {
     return {
@@ -38,36 +41,39 @@ export function useAnnouncementClientState() {
     }[state]
   }
 
-  function load(userId: AnnouncementStateOwner) {
-    if (import.meta.server) return
+  function load(userId: AnnouncementStateOwner): AnnouncementStates {
     const scope = ownerScope(userId)
-    if (loadedOwner.value === scope) return
+    if (typeof window === 'undefined') return {}
 
-    loadedOwner.value = scope
-    states.value = {}
     try {
-      let stored = window.localStorage.getItem(stateKey(userId))
+      const key = stateKey(userId)
+      let stored = window.localStorage.getItem(key)
       if (userId === null && !stored) {
         stored = window.localStorage.getItem(LEGACY_ANONYMOUS_STATE_KEY)
         if (stored) {
-          window.localStorage.setItem(stateKey(null), stored)
+          window.localStorage.setItem(key, stored)
           window.localStorage.removeItem(LEGACY_ANONYMOUS_STATE_KEY)
         }
       }
-      if (!stored) return
-      const parsed = JSON.parse(stored) as Record<string, StoredAnnouncementState>
-      if (parsed && typeof parsed === 'object') states.value = parsed
-    } catch {
-      states.value = {}
-    }
+      if (loadedStorage.get(scope) !== stored) {
+        const parsed = stored ? JSON.parse(stored) as AnnouncementStates : {}
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) statesByOwner.value[scope] = parsed
+        loadedStorage.set(scope, stored)
+      }
+    } catch {}
+    return statesByOwner.value[scope] ?? {}
   }
 
-  function persist(userId: AnnouncementStateOwner) {
-    if (import.meta.server) return
+  function persist(userId: AnnouncementStateOwner, states: AnnouncementStates) {
+    const scope = ownerScope(userId)
+    statesByOwner.value[scope] = states
     try {
-      window.localStorage.setItem(stateKey(userId), JSON.stringify(states.value))
+      const serialized = JSON.stringify(states)
+      window.localStorage.setItem(stateKey(userId), serialized)
+      loadedStorage.set(scope, serialized)
+      return true
     } catch {
-      // 浏览器存储不可用时仍允许公告正常展示。
+      return false
     }
   }
 
@@ -77,10 +83,10 @@ export function useAnnouncementClientState() {
     userId: AnnouncementStateOwner,
   ): StoredAnnouncementState {
     const now = new Date().toISOString()
-    if (import.meta.server) return { state, lastSeenAt: now, synced: false }
-    load(userId)
+    if (typeof window === 'undefined') return { state, lastSeenAt: now, synced: false }
+    const states = load(userId)
     const key = String(id)
-    const existing = states.value[key]
+    const existing = states[key]
     const preferredState = existing && stateRank(existing.state) > stateRank(state) ? existing.state : state
 
     const recordedState: StoredAnnouncementState = {
@@ -91,8 +97,7 @@ export function useAnnouncementClientState() {
       ...(state === 'DISMISSED' ? { dismissedAt: now } : {}),
       ...(state === 'ACKNOWLEDGED' ? { acknowledgedAt: now } : {}),
     }
-    states.value = { ...states.value, [key]: recordedState }
-    persist(userId)
+    persist(userId, { ...states, [key]: recordedState })
     return recordedState
   }
 
@@ -102,27 +107,40 @@ export function useAnnouncementClientState() {
     expectedLastSeenAt: string,
     userId: AnnouncementStateOwner,
   ) {
-    load(userId)
+    if (typeof window === 'undefined') return
+    const states = load(userId)
     const key = String(id)
-    const existing = states.value[key]
+    const existing = states[key]
     if (!existing || existing.state !== expectedState || existing.lastSeenAt !== expectedLastSeenAt) return
 
-    states.value = { ...states.value, [key]: { ...existing, synced: true } }
-    persist(userId)
+    persist(userId, { ...states, [key]: { ...existing, synced: true } })
   }
 
-  function get(id: number, userId: AnnouncementStateOwner) {
-    load(userId)
-    return states.value[String(id)]
+  function isAutoShowEligible(announcement: CustomerAutoShowAnnouncement, userId: AnnouncementStateOwner) {
+    const state = load(userId)[String(announcement.id)]
+    if (state?.state === 'ACKNOWLEDGED' || announcement.user_state === 'ACKNOWLEDGED') return false
+
+    switch (announcement.auto_show_mode) {
+      case 'ONCE_PER_ANNOUNCEMENT':
+        return !state?.lastSeenAt
+      case 'ONCE_PER_BROWSER_SESSION':
+        return !wasShownThisSession(announcement.id, userId)
+      case 'COOLDOWN': {
+        const lastSeenAt = state?.lastSeenAt ? Date.parse(state.lastSeenAt) : Number.NaN
+        const cooldownHours = announcement.auto_show_cooldown_hours ?? 0
+        return Number.isNaN(lastSeenAt) || lastSeenAt + cooldownHours * 60 * 60 * 1000 <= Date.now()
+      }
+      case 'EVERY_LOAD':
+        return true
+    }
   }
 
   function pendingEntries(userId: AnnouncementStateOwner) {
-    load(userId)
-    return Object.entries(states.value).filter(([, state]) => !state.synced)
+    return Object.entries(load(userId)).filter(([, state]) => !state.synced)
   }
 
   function wasShownThisSession(id: number, userId: AnnouncementStateOwner) {
-    if (import.meta.server) return false
+    if (typeof window === 'undefined') return false
     try {
       return window.sessionStorage.getItem(sessionKey(id, userId)) === '1'
     } catch {
@@ -131,35 +149,18 @@ export function useAnnouncementClientState() {
   }
 
   function rememberShownThisSession(id: number, userId: AnnouncementStateOwner) {
-    if (import.meta.server) return
+    if (typeof window === 'undefined') return
     try {
       window.sessionStorage.setItem(sessionKey(id, userId), '1')
-    } catch {
-      // 会话存储不可用时，本次页面仍只会主动展示一个弹窗。
-    }
+    } catch {}
   }
 
   function claimAnonymousStates(userId: number) {
-    if (import.meta.server) return
-    load(null)
-    const anonymousStates = states.value
-    if (Object.keys(anonymousStates).length === 0) {
-      load(userId)
-      return
-    }
+    if (typeof window === 'undefined') return
+    const anonymousStates = load(null)
+    if (Object.keys(anonymousStates).length === 0) return
 
-    let userStates: Record<string, StoredAnnouncementState> = {}
-    try {
-      const stored = window.localStorage.getItem(stateKey(userId))
-      if (stored) {
-        const parsed = JSON.parse(stored) as Record<string, StoredAnnouncementState>
-        if (parsed && typeof parsed === 'object') userStates = parsed
-      }
-    } catch {
-      userStates = {}
-    }
-
-    const merged = { ...userStates }
+    const merged = { ...load(userId) }
     for (const [id, anonymousState] of Object.entries(anonymousStates)) {
       const existing = merged[id]
       const state = existing && stateRank(existing.state) > stateRank(anonymousState.state)
@@ -176,25 +177,23 @@ export function useAnnouncementClientState() {
       }
     }
 
+    if (!persist(userId, merged)) return
     try {
-      window.localStorage.setItem(stateKey(userId), JSON.stringify(merged))
       window.localStorage.removeItem(stateKey(null))
-    } catch {
-      // 无法迁移时不阻塞当前已登录用户继续使用公告功能。
-    }
-    loadedOwner.value = null
-    states.value = {}
-    load(userId)
+      const scope = ownerScope(null)
+      statesByOwner.value[scope] = {}
+      loadedStorage.set(scope, null)
+    } catch {}
   }
 
   return {
+    statesByOwner,
     load,
-    get,
     record,
     markSynced,
+    isAutoShowEligible,
     pendingEntries,
-    wasShownThisSession,
     rememberShownThisSession,
     claimAnonymousStates,
   }
-}
+})

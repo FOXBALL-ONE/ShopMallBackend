@@ -4,7 +4,7 @@ import { isSafeHttpsAnnouncementActionUrl, isSafeInternalAnnouncementActionUrl }
 
 const route = useRoute()
 const announcementApi = useAnnouncementApi()
-const announcementClientState = useAnnouncementClientState()
+const announcementStore = useAnnouncementStore()
 const customerSession = useCustomerSession()
 const { formatDate: formatLocalizedDate, t } = useStorefrontI18n()
 const announcement = ref<CustomerAnnouncementDetail | null>(null)
@@ -21,10 +21,10 @@ function formatDate(value: string | null) {
 
 function reportSeen(id: number, ownerId = customerSession.userId.value ?? null) {
   const userId = ownerId
-  const storedState = announcementClientState.record(id, 'SEEN', userId)
+  const storedState = announcementStore.record(id, 'SEEN', userId)
   if (userId !== null) {
     void announcementApi.recordState(id, storedState.state)
-      .then(() => announcementClientState.markSynced(id, storedState.state, storedState.lastSeenAt, userId))
+      .then(() => announcementStore.markSynced(id, storedState.state, storedState.lastSeenAt, userId))
       .catch(() => undefined)
   }
 }
@@ -55,8 +55,8 @@ async function loadAnnouncement() {
 
 onMounted(() => {
   const userId = customerSession.userId.value ?? null
-  if (userId !== null) announcementClientState.claimAnonymousStates(userId)
-  announcementClientState.load(userId)
+  if (userId !== null) announcementStore.claimAnonymousStates(userId)
+  announcementStore.load(userId)
   void loadAnnouncement()
 })
 

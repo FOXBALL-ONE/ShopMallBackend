@@ -75,7 +75,7 @@ export default defineI18nLocale(() => ({
     allNotices: '全部公告（{count}）',
     close: '关闭公告',
     published: '发布于 {date}',
-    understand: '我知道了',
+    markAsRead: '标记为已读',
     page: {
       seoTitle: '公告 | PELISSA°',
       seoDescription: '查看 ShopMall 当前和历史网站公告。',
