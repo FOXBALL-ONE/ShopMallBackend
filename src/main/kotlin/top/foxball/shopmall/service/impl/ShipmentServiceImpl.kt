@@ -386,8 +386,10 @@ class ShipmentServiceImpl(
             ShipmentStatus.DELETED,
         ) ?: throw ShipmentNotFoundException()
         val order = orderRepository.findById(shipment.orderId).orElse(null) ?: throw ShipmentNotFoundException()
+        // 非本人（且非管理员）与"运单不存在"返回同一个 404，避免通过 403/404 差异
+        // 把运单号查询端点当作存在性预言机来探测他人运单是否存在。
         if (order.customerId != userId && !adminAccessService.isAdmin(userId)) {
-            throw ForbiddenException("只能访问自己的运单")
+            throw ShipmentNotFoundException()
         }
         val shipmentId = requireNotNull(shipment.id)
         return ShipmentDetails(
@@ -555,13 +557,14 @@ class ShipmentServiceImpl(
             ShipmentStatus.CANCELLED -> throw ShipmentStatusException("运单已取消，不可签收")
             else -> Unit
         }
-        val deliveredAt = occurredAt ?: clock.instant()
+        // 下界校验：签收时间不得早于运单发出时间，防止伪造历史时间注入。
+        // 正常流程 applyTrackingEventLocked 会先 ensureDispatchedLocked 写 shippedAt；
+        // 若因异常路径 shippedAt 缺失，则不接受管理员回传的历史 occurredAt，统一取当前时间，
+        // 避免注入早于真实发货时间的签收时间。
+        val deliveredAt = if (shipment.shippedAt != null) (occurredAt ?: clock.instant()) else clock.instant()
         if (deliveredAt.isAfter(clock.instant().plusSeconds(300))) {
             throw ParamErrorException("签收时间不能晚于当前时间")
         }
-        // 下界校验：签收时间不得早于运单发出时间，防止伪造历史时间注入。
-        // 正常流程 applyTrackingEventLocked 会先 ensureDispatchedLocked 写 shippedAt，
-        // 理论上此处 shippedAt 必非空；若因异常路径缺失则不阻塞签收。
         if (shipment.shippedAt != null && deliveredAt.isBefore(shipment.shippedAt)) {
             throw ParamErrorException("签收时间不能早于运单发出时间")
         }
@@ -846,7 +849,10 @@ class ShipmentServiceImpl(
                     )
                 }
             }
-            OrderStatus.SHIPPED -> Unit
+            // 订单已发货/已送达/已完成：轨迹事件（含 webhook 迟到或重复事件）视为幂等 no-op，
+            // 不再抛异常。否则 @Transactional 的 handleTrackingEvent 会整体回滚，连带丢弃本次轨迹
+            // 记录插入，且 webhook 承运商会据此无限重投。
+            OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED -> Unit
             else -> throw OrderStatusException("订单状态不允许发出运单")
         }
         return if (entityManager.contains(shipment)) {
