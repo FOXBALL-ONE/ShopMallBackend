@@ -450,7 +450,7 @@ class OrderController(
                 totalAmount = order.totalAmount,
                 currency = order.currency,
                 paymentIntentId = order.paymentIntentId,
-                paymentProvider = order.paymentProvider ?: "stripe",
+                paymentProvider = order.effectivePaymentProvider,
                 paymentCancellationPending = order.paymentCancellationPending,
                 shippingAddress = AddressData(
                     name = address.name,
@@ -610,7 +610,7 @@ class OrderController(
             totalAmount = order.totalAmount,
             currency = order.currency,
             paymentIntentId = order.paymentIntentId,
-            paymentProvider = order.paymentProvider ?: "stripe",
+            paymentProvider = order.effectivePaymentProvider,
             paymentCancellationPending = order.paymentCancellationPending,
             shippingAddress = AddressData(
                 name = address.name,

@@ -1077,7 +1077,7 @@ onMounted(async () => {
                   </NDescriptionsItem>
                   <NDescriptionsItem label="渠道金额与币种">
                     <template v-if="paymentStatus.amount !== null && paymentStatus.currency">
-                      {{ formatAmount(paymentStatus.amount, paymentStatus.currency) }} {{ paymentStatus.currency.toUpperCase() }}
+                      {{ formatAmount(paymentStatus.amount, paymentStatus.currency) }}
                     </template>
                     <template v-else>-</template>
                   </NDescriptionsItem>
@@ -1158,7 +1158,7 @@ onMounted(async () => {
                           <span class="payment-reference">{{ record.provider_refund_id || record.stripe_refund_id || '—' }}</span>
                         </span>
                         <NText depth="2">{{ record.provider_refund_status || '状态未知' }}</NText>
-                        <NText strong>{{ record.refund_amount == null ? '—' : formatAmount(record.refund_amount, record.currency || selectedOrderDetail.currency) }} {{ record.currency?.toUpperCase() }}</NText>
+                        <NText strong>{{ record.refund_amount == null ? '—' : formatAmount(record.refund_amount, record.currency || selectedOrderDetail.currency) }}</NText>
                       </div>
                     </NListItem>
                   </NList>
