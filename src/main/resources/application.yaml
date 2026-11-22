@@ -16,10 +16,13 @@ spring:
     driver-class-name: org.postgresql.Driver
   jpa:
     hibernate:
-      # update=开发自动建表 / validate=生产校验 / none
-      ddl-auto: "${DB_DDL:update}"
+      # 表结构由 Flyway 迁移脚本管理，Hibernate 只做校验：validate=校验实体与表结构一致 / none=不校验。
+      # 禁止改回 update/create，否则会绕过 Flyway 直接改表（历史上曾导致 users 表结构损坏）。
+      ddl-auto: "${DB_DDL:validate}"
     open-in-view: false
   flyway:
+    # 迁移脚本位于 classpath:db/migration（V1__baseline.sql 为初始基线，后续变更新增 V2+）。
+    enabled: true
     baseline-on-migrate: true
     baseline-version: 0
   data:
