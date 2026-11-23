@@ -1,0 +1,2 @@
+minimumReleaseAgeExclude:
+  - '@iconify-json/lucide@1.2.158'
