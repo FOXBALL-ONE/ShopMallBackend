@@ -113,6 +113,34 @@ Invoke-WebRequest http://localhost:8080/actuator/health
 
 生产部署前请将 `DB_DDL` 调整为 `validate` 或 `none`，关闭模拟数据与开发固定令牌，并为 JWT、文件签名、限流、Stripe、物流回调等配置独立的强随机密钥。
 
+## CNB 容器产物
+
+`master` 或 `main` 的 `push` 会并行构建三个应用，再用应用产物并行构建三个 Docker 镜像。
+仓库的 `releases/tag/latest` 同时提供应用包和可用 `docker load -i` 导入的镜像包。
+
+| 应用 | 应用包 | 镜像包 | 导入后的镜像名 |
+| --- | --- | --- | --- |
+| 后端 | `backend.jar` | `backend-image.tar` | `shopmall/backend:latest` |
+| 客户前端 | `frontend.tar` | `frontend-image.tar` | `shopmall/frontend:latest` |
+| 管理前端 | `adnubFrontend.tar` | `adnubFrontend-image.tar` | `shopmall/admin-frontend:latest` |
+
+后端镜像从 `/opt/shopmall/backend.jar` 启动。将宿主机的上传文件和日志目录分别挂载到
+`/opt/shopmall/storage` 和 `/opt/shopmall/logs`，替换容器后即可继续使用原有数据。
+将生产环境配置放在宿主机的 `/opt/shopmall/.env`，其中 PostgreSQL 和 Redis 地址须能从容器访问。
+
+```sh
+sudo install -d -m 0750 -o 10001 -g 10001 /opt/shopmall/storage /opt/shopmall/logs
+docker load -i backend-image.tar
+docker run -d --name shopmall-backend --restart unless-stopped \
+  --env-file /opt/shopmall/.env \
+  --mount type=bind,source=/opt/shopmall/storage,target=/opt/shopmall/storage \
+  --mount type=bind,source=/opt/shopmall/logs,target=/opt/shopmall/logs \
+  -p 8080:8080 shopmall/backend:latest
+```
+
+两个前端镜像均监听容器端口 `3000`。运行时使用 `NUXT_PUBLIC_API_BASE` 指向客户端 API，
+并为管理前端设置 `NUXT_PUBLIC_ADMIN_API_BASE` 指向管理员 API。
+
 ## 设计文档
 
 - [公告模块](docs/announcement-module-design.md)

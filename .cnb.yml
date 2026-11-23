@@ -4,6 +4,8 @@ master:
       name: 构建并发布 latest
       docker:
         image: node:24-bookworm
+      services:
+        - docker
       lock:
         key: release-latest
         wait: true
@@ -45,12 +47,46 @@ master:
                 bash ./gradlew clean bootJar --no-daemon
                 mkdir -p release-assets
                 cp build/libs/*.jar release-assets/backend.jar
+        - name: 并行构建 Docker 镜像
+          jobs:
+            frontend-image:
+              name: 构建客户前端镜像
+              script: |
+                set -eu
+                mkdir -p release-images
+                docker build --file docker/nuxt.Dockerfile \
+                  --build-arg NUXT_ARCHIVE=frontend.tar \
+                  --label "org.opencontainers.image.revision=$CNB_COMMIT" \
+                  --tag shopmall/frontend:latest release-assets
+                docker image save --output release-images/frontend-image.tar shopmall/frontend:latest
+            admin-frontend-image:
+              name: 构建管理前端镜像
+              script: |
+                set -eu
+                mkdir -p release-images
+                docker build --file docker/nuxt.Dockerfile \
+                  --build-arg NUXT_ARCHIVE=adnubFrontend.tar \
+                  --label "org.opencontainers.image.revision=$CNB_COMMIT" \
+                  --tag shopmall/admin-frontend:latest release-assets
+                docker image save --output release-images/adnubFrontend-image.tar shopmall/admin-frontend:latest
+            backend-image:
+              name: 构建后端镜像
+              script: |
+                set -eu
+                mkdir -p release-images
+                docker build --file docker/backend.Dockerfile \
+                  --label "org.opencontainers.image.revision=$CNB_COMMIT" \
+                  --tag shopmall/backend:latest release-assets
+                docker image save --output release-images/backend-image.tar shopmall/backend:latest
         - name: 更新 latest 标签
           script: |
             set -eu
             test -s release-assets/frontend.tar
             test -s release-assets/adnubFrontend.tar
             test -s release-assets/backend.jar
+            test -s release-images/frontend-image.tar
+            test -s release-images/adnubFrontend-image.tar
+            test -s release-images/backend-image.tar
             git push --force origin HEAD:refs/tags/latest
         - name: 创建 latest Release
           type: git:release
@@ -67,6 +103,9 @@ master:
               - release-assets/backend.jar
               - release-assets/frontend.tar
               - release-assets/adnubFrontend.tar
+              - release-images/backend-image.tar
+              - release-images/frontend-image.tar
+              - release-images/adnubFrontend-image.tar
 
 main:
   push:
