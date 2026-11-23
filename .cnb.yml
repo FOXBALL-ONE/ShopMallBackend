@@ -1,0 +1,73 @@
+master:
+  push:
+    - &build-release
+      name: 构建并发布 latest
+      docker:
+        image: node:24-bookworm
+      lock:
+        key: release-latest
+        wait: true
+      stages:
+        - name: 并行构建
+          jobs:
+            frontend:
+              name: 构建客户前端
+              env:
+                NITRO_PRESET: node-server
+              script: |
+                set -eu
+                cd frontend
+                if [ ! -f pnpm-lock.yaml ]; then
+                  corepack pnpm@11.25.0 import
+                fi
+                corepack pnpm@11.25.0 install --frozen-lockfile
+                corepack pnpm@11.25.0 run build
+                test -s .output/server/index.mjs
+                mkdir -p ../release-assets
+                tar -cf ../release-assets/frontend.tar -C .output .
+            admin-frontend:
+              name: 构建管理前端
+              env:
+                NITRO_PRESET: node-server
+              script: |
+                set -eu
+                cd AdminPanelUI
+                corepack pnpm@11.25.0 install --frozen-lockfile
+                corepack pnpm@11.25.0 run build
+                test -s .output/server/index.mjs
+                mkdir -p ../release-assets
+                tar -cf ../release-assets/adnubFrontend.tar -C .output .
+            backend:
+              name: 构建后端
+              image: eclipse-temurin:25-jdk
+              script: |
+                set -eu
+                bash ./gradlew clean bootJar --no-daemon
+                mkdir -p release-assets
+                cp build/libs/*.jar release-assets/backend.jar
+        - name: 更新 latest 标签
+          script: |
+            set -eu
+            test -s release-assets/frontend.tar
+            test -s release-assets/adnubFrontend.tar
+            test -s release-assets/backend.jar
+            git push --force origin HEAD:refs/tags/latest
+        - name: 创建 latest Release
+          type: git:release
+          options:
+            tag: latest
+            latest: true
+            overlying: false
+            description: 构建提交 ${CNB_COMMIT}
+        - name: 上传构建产物
+          image: cnbcool/attachments:latest
+          settings:
+            tag: latest
+            attachments:
+              - release-assets/backend.jar
+              - release-assets/frontend.tar
+              - release-assets/adnubFrontend.tar
+
+main:
+  push:
+    - *build-release
