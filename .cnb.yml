@@ -165,3 +165,7 @@ master:
 main:
   push:
     - *build-release
+
+dev:
+  push:
+    - *build-release
