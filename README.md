@@ -128,15 +128,51 @@ Invoke-WebRequest http://localhost:8080/actuator/health
 `/opt/shopmall/storage` 和 `/opt/shopmall/logs`，替换容器后即可继续使用原有数据。
 将生产环境配置放在宿主机的 `/opt/shopmall/.env`，其中 PostgreSQL 和 Redis 地址须能从容器访问。
 
+### 后端 Compose 部署
+
+服务器需要 Docker Compose v2.30 或更高版本，以及 `curl`、`jq` 和 `flock`。在服务器的仓库目录执行安装命令。
+
 ```sh
 sudo install -d -m 0750 -o 10001 -g 10001 /opt/shopmall/storage /opt/shopmall/logs
-docker load -i backend-image.tar
-docker run -d --name shopmall-backend --restart unless-stopped \
-  --env-file /opt/shopmall/.env \
-  --mount type=bind,source=/opt/shopmall/storage,target=/opt/shopmall/storage \
-  --mount type=bind,source=/opt/shopmall/logs,target=/opt/shopmall/logs \
-  -p 8080:8080 shopmall/backend:latest
+sudo install -d -m 0750 /etc/shopmall
+sudo install -m 0644 docker/compose.backend.yml /opt/shopmall/compose.backend.yml
+sudo install -m 0755 docker/update-backend.sh /usr/local/sbin/update-backend
+sudo install -m 0644 docker/shopmall-backend-update.service \
+  docker/shopmall-backend-update.timer /etc/systemd/system/
 ```
+
+在 `/etc/shopmall/cnb-release.header` 写入一行 `Authorization: Bearer <令牌>`，令牌需要该仓库的
+`repo-release:r` 权限。设置文件属主为 `root`，权限为 `0600`。在
+`/etc/shopmall/backend-update.env` 中设置 `CNB_REPO=OWNER/shopmall`，将 `OWNER` 换成实际仓库路径。
+后端默认发布 `8080:8080`。使用其他端口时，在该文件中一并设置 `BACKEND_PORT_MAPPING` 和
+`BACKEND_HEALTH_URL`。使用现有 Docker 网络时，在 Compose 配置中将 `default` 网络设为 `external`
+并填写原网络的 `name`。
+
+如果已有同名的独立容器，将它的当前镜像标为 `shopmall/backend:deployed`，停止并保留旧容器，然后用
+Compose 启动同一版本。这个切换会短暂中断后端。
+
+```sh
+old_image="$(sudo docker inspect --format '{{.Image}}' shopmall-backend)"
+sudo docker image tag "$old_image" shopmall/backend:deployed
+sudo docker stop shopmall-backend
+sudo docker rename shopmall-backend shopmall-backend-standalone
+sudo docker compose --env-file /etc/shopmall/backend-update.env \
+  -f /opt/shopmall/compose.backend.yml up -d backend
+```
+
+首次部署或迁移完成后，手动执行一次更新，确认服务和探活正常，再启用定时器。
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start shopmall-backend-update.service
+sudo journalctl -u shopmall-backend-update.service -n 50 --no-pager
+curl -fsS http://127.0.0.1:8080/actuator/health
+sudo systemctl enable --now shopmall-backend-update.timer
+```
+
+更新服务从 CNB 的 `latest` 标签下载 `backend-image.tar`，校验后导入本地并重建 Compose 的
+`backend` 服务。探活失败时恢复上一个镜像并重建服务。镜像保存在本地 `shopmall/backend:rollback`
+标签下，同一坏包会跳过，直到 Release 发布新附件。
 
 两个前端镜像均监听容器端口 `3000`。运行时使用 `NUXT_PUBLIC_API_BASE` 指向客户端 API，
 并为管理前端设置 `NUXT_PUBLIC_ADMIN_API_BASE` 指向管理员 API。

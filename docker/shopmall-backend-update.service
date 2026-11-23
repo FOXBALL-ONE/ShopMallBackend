@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy the backend image from CNB Release with Docker Compose
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/shopmall/backend-update.env
+ExecStart=/usr/local/sbin/update-backend

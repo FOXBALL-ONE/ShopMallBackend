@@ -1,0 +1,24 @@
+name: shopmall
+
+services:
+  backend:
+    image: shopmall/backend:deployed
+    pull_policy: never
+    container_name: "${BACKEND_CONTAINER:-shopmall-backend}"
+    restart: unless-stopped
+    env_file:
+      - path: "${BACKEND_DATA_DIR:-/opt/shopmall}/.env"
+        format: raw
+    ports:
+      - "${BACKEND_PORT_MAPPING:-8080:8080}"
+    volumes:
+      - type: bind
+        source: "${BACKEND_DATA_DIR:-/opt/shopmall}/storage"
+        target: /opt/shopmall/storage
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${BACKEND_DATA_DIR:-/opt/shopmall}/logs"
+        target: /opt/shopmall/logs
+        bind:
+          create_host_path: false

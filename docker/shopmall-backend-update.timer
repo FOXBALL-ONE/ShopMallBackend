@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new backend image every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
