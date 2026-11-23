@@ -38,7 +38,12 @@ const { data: productPage, status: productStatus, error: productError, refresh: 
   },
   { lazy: true },
 )
-const catalogRequestStatus = computed(() => !isShopCollection.value && categoryStatus.value === 'pending' ? 'pending' : productStatus.value)
+const catalogRequestStatus = computed(() => {
+  // 商品数据已就绪时直接视为加载完成，避免因共享的 categoryStatus 在客户端
+  // 保持非 success 而导致分类集合页永久停留在骨架态（商品已在 payload 中）。
+  if (productPage.value?.list) return productStatus.value === 'pending' ? 'success' : productStatus.value
+  return !isShopCollection.value && categoryStatus.value === 'pending' ? 'pending' : productStatus.value
+})
 const catalogRequestError = computed(() => productError.value || (!isShopCollection.value && categoryError.value))
 const visibleProducts = computed(() => productPage.value?.list ?? [])
 const pagination = computed(() => productPage.value?.pagination)
@@ -71,11 +76,13 @@ function selectProductType(type: string) {
 }
 
 function updateFilters(values: Record<string, string | undefined>) {
-  return router.replace({ query: { ...route.query, ...values, page: undefined } })
+  // 必须显式带上当前动态路由 path，否则在 /collections/[slug] 上
+  // router.replace({ query }) 不会真正导航（URL/筛选不更新）。
+  return router.replace({ path: route.path, query: { ...route.query, ...values, page: undefined } })
 }
 
 function changePage(next: number) {
-  return router.replace({ query: { ...route.query, page: String(next) } })
+  return router.replace({ path: route.path, query: { ...route.query, page: String(next) } })
 }
 
 async function refreshCatalog() {
