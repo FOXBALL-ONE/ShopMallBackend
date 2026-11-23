@@ -1,2 +1,4 @@
 allowBuilds:
   esbuild: false
+overrides:
+  "@vue/compiler-sfc@3.5.40>postcss": 8.5.23
