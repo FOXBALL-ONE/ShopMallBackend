@@ -31,6 +31,27 @@ export default defineNuxtConfig({
     port: 8088,
     host: '0.0.0.0'
   },
+  // dayjs-nuxt 的客户端插件在 Vite dev 下会因 `dayjs.min.js` 无 default 导出而
+  // 抛错，导致整个前端 hydration 中断、所有事件处理器未绑定。预打包 dayjs 及其
+  // 插件即可修复 CJS→ESM 的 default 互操作。
+  vite: {
+    optimizeDeps: {
+      // 必须覆盖 `.nuxt/dayjs.imports.mjs` 生成文件里引用的全部 dayjs 子路径，
+      // 让 esbuild 在同一次预打包中处理整张 dayjs 依赖图，否则插件间的
+      // 内部引用（如缺失具名导出）会在客户端抛错并中断 hydration。
+      include: [
+        'dayjs',
+        'dayjs/plugin/updateLocale',
+        'dayjs/plugin/timezone',
+        'dayjs/plugin/localizedFormat',
+        'dayjs/plugin/relativeTime',
+        'dayjs/plugin/utc',
+        'dayjs/locale/en',
+        'dayjs/locale/zh-cn',
+        'dayjs/locale/ru',
+      ],
+    },
+  },
   dayjs: {
     locales: ['en', 'zh-cn', 'ru'],
     defaultLocale: 'en',
