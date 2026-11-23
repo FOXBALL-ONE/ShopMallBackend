@@ -1,0 +1,26 @@
+services:
+  frontend:
+    image: shopmall/frontend:deployed
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - path: "${BACKEND_DATA_DIR:-/opt/shopmall}/frontend.env"
+        format: raw
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+
+  admin-frontend:
+    image: shopmall/admin-frontend:deployed
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - path: "${BACKEND_DATA_DIR:-/opt/shopmall}/admin-frontend.env"
+        format: raw
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:${ADMIN_FRONTEND_PORT:-3001}:3000"

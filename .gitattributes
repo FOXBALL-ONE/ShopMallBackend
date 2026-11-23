@@ -1,4 +1,5 @@
 /gradlew text eol=lf
 /docker/update-backend.sh text eol=lf
+/docker/deploy-release.sh text eol=lf
 *.bat text eol=crlf
 *.jar binary

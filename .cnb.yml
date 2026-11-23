@@ -1,52 +1,78 @@
 master:
   push:
     - &build-release
-      name: 构建并发布 latest
+      name: 构建、发布 latest 并部署 Debian
+      runner:
+        cpus: 8
       docker:
-        image: node:24-bookworm
+        build:
+          dockerfile: .cnb/ci.Dockerfile
+          by:
+            - .cnb/ci.Dockerfile
+          versionBy:
+            - .cnb/ci.Dockerfile
+        volumes:
+          - ./frontend/node_modules:copy-on-write
+          - ./AdminPanelUI/node_modules:copy-on-write
+          - /root/.pnpm-store:copy-on-write
+          - ./build:copy-on-write
+          - ./.gradle:copy-on-write
+          - /root/.gradle/caches:copy-on-write
+          - /root/.gradle/wrapper:copy-on-write
       services:
         - docker
+      env:
+        GRADLE_USER_HOME: /root/.gradle
       lock:
         key: release-latest
         wait: true
+        expires: 14400
       stages:
         - name: 并行构建
           jobs:
             frontend:
               name: 构建客户前端
+              timeout: 30m
               env:
                 NITRO_PRESET: node-server
+                NODE_OPTIONS: --max-old-space-size=4096
               script: |
                 set -eu
                 cd frontend
-                if [ ! -f pnpm-lock.yaml ]; then
-                  corepack pnpm@11.25.0 import
-                fi
-                corepack pnpm@11.25.0 install --frozen-lockfile
-                corepack pnpm@11.25.0 run build
+                pnpm install --frozen-lockfile --store-dir /root/.pnpm-store --prefer-offline
+                pnpm run build
                 test -s .output/server/index.mjs
                 mkdir -p ../release-assets
                 tar -cf ../release-assets/frontend.tar -C .output .
             admin-frontend:
               name: 构建管理前端
+              timeout: 30m
               env:
                 NITRO_PRESET: node-server
+                NODE_OPTIONS: --max-old-space-size=4096
               script: |
                 set -eu
                 cd AdminPanelUI
-                corepack pnpm@11.25.0 install --frozen-lockfile
-                corepack pnpm@11.25.0 run build
+                pnpm install --frozen-lockfile --store-dir /root/.pnpm-store --prefer-offline
+                pnpm run build
                 test -s .output/server/index.mjs
                 mkdir -p ../release-assets
                 tar -cf ../release-assets/adnubFrontend.tar -C .output .
             backend:
               name: 构建后端
-              image: eclipse-temurin:25-jdk
+              timeout: 30m
               script: |
                 set -eu
-                bash ./gradlew clean bootJar --no-daemon
+                rm -f build/libs/*.jar
+                bash ./gradlew bootJar --no-daemon --build-cache --max-workers=4 \
+                  -Dorg.gradle.jvmargs=-Xmx3g -Pkotlin.daemon.jvmargs=-Xmx2g
+                set -- build/libs/*.jar
+                if [ "$#" -ne 1 ] || [ ! -s "$1" ]; then
+                  echo 'Expected exactly one bootJar in build/libs.' >&2
+                  exit 1
+                fi
                 mkdir -p release-assets
-                cp build/libs/*.jar release-assets/backend.jar
+                cp "$1" release-assets/backend.jar
         - name: 并行构建 Docker 镜像
           jobs:
             frontend-image:
@@ -106,6 +132,35 @@ master:
               - release-images/backend-image.tar
               - release-images/frontend-image.tar
               - release-images/adnubFrontend-image.tar
+        - name: SSH 部署到 Debian
+          imports:
+            - https://cnb.cool/FOXBALL-ONE/shopmall-secrets/-/blob/main/debian-production.yml
+          timeout: 45m
+          script: |
+            bash <<'BASH'
+              set -euo pipefail
+              : "${SHOPMALL_SSH_HOST:?请配置 Debian 的 SSH 主机名或 IP}"
+              : "${SHOPMALL_SSH_USER:?请配置 Debian 的 SSH 用户}"
+              : "${SHOPMALL_SSH_KEY:?请配置 SSH 部署私钥}"
+              : "${SHOPMALL_SSH_KNOWN_HOSTS:?请配置已核验的 SSH 主机公钥}"
+              umask 077
+              ssh_dir=$(mktemp -d)
+              trap 'rm -f -- "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir -- "$ssh_dir"' EXIT
+              printf '%s\n' "$SHOPMALL_SSH_KEY" > "$ssh_dir/key"
+              printf '%s\n' "$SHOPMALL_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+              cd release-images
+              printf '%s\n' "$CNB_COMMIT" > REVISION
+              set -- backend-image.tar frontend-image.tar adnubFrontend-image.tar
+              sha256sum --binary "$@" > SHA256SUMS
+              tar --checkpoint=10000 --checkpoint-action=echo -czf - REVISION SHA256SUMS "$@" |
+                ssh -F /dev/null -T -i "$ssh_dir/key" -p "${SHOPMALL_SSH_PORT:-22}" \
+                  -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+                  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+                  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+                  -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
+                  -l "$SHOPMALL_SSH_USER" -- "$SHOPMALL_SSH_HOST" \
+                  /usr/bin/sudo -n /usr/local/sbin/deploy-shopmall-release
+            BASH
 
 main:
   push:

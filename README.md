@@ -118,6 +118,11 @@ Invoke-WebRequest http://localhost:8080/actuator/health
 `master` 或 `main` 的 `push` 会并行构建三个应用，再用应用产物并行构建三个 Docker 镜像。
 仓库的 `releases/tag/latest` 同时提供应用包和可用 `docker load -i` 导入的镜像包。
 
+CNB 根据 `.cnb/ci.Dockerfile` 复用 Node.js 24、pnpm 11 和 JDK 25 工具镜像。两个前端分别缓存
+`node_modules`，共享 pnpm store，并按各自锁文件安装依赖。后端缓存 Gradle Wrapper、依赖、
+项目 `.gradle` 和 `build`，构建前只删除旧 JAR。`copy-on-write` 缓存由成功的流水线更新，
+调度到其他节点时可能需要重新下载依赖。详见 [CNB 流水线缓存](https://docs.cnb.cool/zh/build/pipeline-cache.html)。
+
 | 应用 | 应用包 | 镜像包 | 导入后的镜像名 |
 | --- | --- | --- | --- |
 | 后端 | `backend.jar` | `backend-image.tar` | `shopmall/backend:latest` |
@@ -176,6 +181,97 @@ sudo systemctl enable --now shopmall-backend-update.timer
 
 两个前端镜像均监听容器端口 `3000`。运行时使用 `NUXT_PUBLIC_API_BASE` 指向客户端 API，
 并为管理前端设置 `NUXT_PUBLIC_ADMIN_API_BASE` 指向管理员 API。
+
+### CNB 发布后通过 SSH 部署三端
+
+`master` 或 `main` 的 `push` 在三个应用和镜像全部构建完成后，先更新 CNB 的 `latest` Release
+并上传六个附件，再把同次构建的三个镜像包通过 SSH 发到 Debian。服务器校验 SHA-256、镜像架构
+和提交号，用同一个 Compose 项目启动三端。启动或探活失败时，部署任务报错并尝试恢复部署前的
+容器状态。CNB 的 `latest` Release 仍保留已经发布的产物。
+
+#### 1. 准备 Debian 服务器
+
+服务器需要与 CNB 构建镜像相同的 CPU 架构，并安装 Docker、Compose v2.30 或更高版本、
+OpenSSH Server、`sudo`、`curl`、`jq` 和 `flock`。在服务器的仓库目录执行以下命令。
+已有后端 Compose 项目时，保留服务器上的 `compose.backend.yml`、数据目录及自定义网络。
+部署账号可以执行部署脚本，Compose 配置和运行环境文件由服务器管理员维护。
+
+```sh
+sudo install -d -m 0750 -o 10001 -g 10001 /opt/shopmall/storage /opt/shopmall/logs
+sudo install -d -m 0750 /etc/shopmall
+sudo test -f /opt/shopmall/compose.backend.yml ||
+  sudo install -m 0644 docker/compose.backend.yml /opt/shopmall/compose.backend.yml
+sudo install -m 0644 docker/compose.frontends.yml /opt/shopmall/compose.frontends.yml
+sudo install -m 0755 docker/deploy-release.sh /usr/local/sbin/deploy-shopmall-release
+```
+
+沿用 `/opt/shopmall/.env` 的后端生产配置，并准备两个前端的运行配置。将示例域名换成浏览器
+和服务器均可访问的生产 API 地址。
+
+```dotenv
+# /opt/shopmall/frontend.env
+NUXT_PUBLIC_API_BASE=https://api.example.com/api
+```
+
+```dotenv
+# /opt/shopmall/admin-frontend.env
+NUXT_PUBLIC_API_BASE=https://api.example.com/api
+NUXT_PUBLIC_ADMIN_API_BASE=https://api.example.com/admin/api
+```
+
+客户前端和管理前端默认绑定到 `127.0.0.1:3000` 和 `127.0.0.1:3001`，由本机 HTTPS
+反向代理分别转发。可在仅 root 可写的 `/etc/shopmall/deploy.env` 中以 Bash `KEY=value`
+设置 `FRONTEND_PORT`、`ADMIN_FRONTEND_PORT`，以及沿用已有后端部署的 `BACKEND_DATA_DIR`、
+`BACKEND_COMPOSE_PROJECT`、`BACKEND_CONTAINER`、`BACKEND_PORT_MAPPING` 或 `BACKEND_HEALTH_URL`。
+`BACKEND_DATA_DIR` 自定义时，两个 Compose 文件和三个应用环境文件均放在该目录。
+如果已经启用后端定时拉取，切换到 SSH 部署前执行 `sudo systemctl disable --now shopmall-backend-update.timer`，
+并等待正在执行的 `shopmall-backend-update.service` 退出。
+
+#### 2. 配置 SSH 和 CNB 密钥仓库
+
+为 SSH 准备专用账号 `shopmall-release` 和独立的 Ed25519 密钥对。流水线使用无口令的部署私钥。
+把公钥安装到该账号的
+`~/.ssh/authorized_keys`，在公钥行前加 `restrict,command="/usr/bin/sudo -n /usr/local/sbin/deploy-shopmall-release"`
+及一个空格，限制这把公钥只能执行部署。用 `sudo visudo -f /etc/sudoers.d/shopmall-release` 增加一条规则，
+仅允许此账号免密执行不带参数的部署脚本。
+
+```sudoers
+shopmall-release ALL=(root) NOPASSWD: /usr/local/sbin/deploy-shopmall-release ""
+```
+
+在 CNB 密钥仓库 `FOXBALL-ONE/shopmall-secrets` 的 `main` 分支创建 `debian-production.yml`。
+使用已有密钥仓库时，修改 `.cnb.yml` 中部署任务的 `imports` 地址。下面的 `known_hosts`
+条目应使用从 Debian 控制台核验的 SSH 主机公钥，可在控制台查看 `/etc/ssh/ssh_host_ed25519_key.pub`。
+示例使用 SSH 端口 `2222`。若使用 `22`，条目以 `deploy.example.com ssh-ed25519` 开头。
+
+```yaml
+allow_slugs: [FOXBALL-ONE/shopmall]
+allow_branches: [master, main]
+allow_events: [push]
+SHOPMALL_SSH_HOST: deploy.example.com
+SHOPMALL_SSH_PORT: "2222"
+SHOPMALL_SSH_USER: shopmall-release
+SHOPMALL_SSH_KEY: |
+  <部署私钥的完整文本>
+SHOPMALL_SSH_KNOWN_HOSTS: |
+  [deploy.example.com]:2222 ssh-ed25519 <已核验的服务器主机公钥>
+```
+
+#### 3. 验收
+
+在 CNB 上推送生产分支后，检查 `latest` Release 的提交号和六个附件，并确认 SSH 部署任务
+输出相同的提交号。默认端口下可以在 Debian 本机检查三个应用。
+
+```sh
+curl -fsS http://127.0.0.1:8080/actuator/health
+curl -fsS -o /dev/null http://127.0.0.1:3000/
+curl -fsS -o /dev/null http://127.0.0.1:3001/
+```
+
+官方文档见 [CNB 流水线语法](https://docs.cnb.cool/zh/build/grammar.html)、
+[Release 内置任务](https://docs.cnb.cool/zh/build/internal-steps/git/release.html)、
+[附件插件](https://cnb.cool/cnb/plugins/cnbcool/attachments) 和
+[密钥仓库](https://docs.cnb.cool/zh/repo/secret.html)。
 
 ## 设计文档
 
