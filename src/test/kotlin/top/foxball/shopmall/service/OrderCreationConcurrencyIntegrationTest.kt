@@ -35,14 +35,17 @@ import top.foxball.shopmall.config.OrderProperties
 import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.InsufficientStockException
 import top.foxball.shopmall.handler.OrderProcessingException
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.handler.UserDisabledException
 import top.foxball.shopmall.repository.OrderIdempotencyRepository
@@ -372,15 +375,7 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
         )
         val issued = addresses.keys.associateWith { UUID.randomUUID().toString() }
         val bothTransactionsEntered = CyclicBarrier(addresses.size)
-        val quoteEntries = ConcurrentHashMap<String, String>()
-        @Suppress("UNCHECKED_CAST")
-        val values = mock(ValueOperations::class.java) as ValueOperations<String, String>
-        `when`(redis.opsForValue()).thenReturn(values)
-        `when`(values.get(anyString())).thenAnswer { quoteEntries[it.getArgument<String>(0)] }
-        doAnswer {
-            quoteEntries[it.getArgument<String>(0)] = it.getArgument(1)
-            null
-        }.`when`(values).set(anyString(), anyString(), eq(Duration.ofMinutes(5)))
+        stubQuoteStorage()
         `when`(redis.execute<String>(any(), any<List<String>>(), any(), any())).thenReturn("ACQUIRED")
         for ((customerId, key) in issued) {
             `when`(issuedKeys.isValidFor(customerId, key)).thenAnswer {
@@ -414,6 +409,150 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
         assertNull(idempotencyRepository.findByCustomerIdAndIdempotencyKey(loser, issued.getValue(loser)))
         assertEquals(0, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
         assertEquals(false, carts.getCart(loser).items.single().purchasable)
+    }
+
+    @Test
+    fun `same price SKU edit rejects the old quote while reviewed options can be ordered and replayed`() {
+        val fixture = createFixture(warehouseVolumes = listOf(5))
+        val quoteEntries = stubQuoteStorage()
+        val newKey = UUID.randomUUID().toString()
+        val checkingKey = CountDownLatch(1)
+        `when`(redis.execute<String>(any(), any<List<String>>(), any(), any())).thenReturn("ACQUIRED")
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenAnswer {
+            checkingKey.countDown()
+            true
+        }
+        `when`(issuedKeys.isValidFor(fixture.customerId, newKey)).thenReturn(true)
+        val request = QuoteOrderCommand(fixture.command.items, fixture.command.addressId, "USD")
+        val oldQuote = orderService.quoteOrder(fixture.customerId, request)
+        val oldLine = oldQuote.items.single()
+        assertEquals("Blue", oldLine.options.color)
+        assertNull(oldLine.options.size)
+        val oldVariant = variantRepository.findById(fixture.variantId).orElseThrow()
+        val version = productRepository.findById(fixture.productId).orElseThrow().version
+        val changed = CountDownLatch(1)
+        val allowCommit = CountDownLatch(1)
+        val staleCommand = fixture.command.copy(currency = "USD", quoteId = oldQuote.quoteId)
+
+        Executors.newFixedThreadPool(2).use { executor ->
+            val catalog = executor.submit {
+                transactions.executeWithoutResult {
+                    // Empty the SKU, correct its specification, then replenish it in the same transaction.
+                    assertEquals(1, variantRepository.decreaseStock(fixture.variantId, 5))
+                    requireNotNull(productVariantService.update(
+                        fixture.variantId, version,
+                        ProductVariantInput(
+                            sku = oldVariant.sku, size = "L", color = "Red", price = oldVariant.price,
+                            warehouseVolume = 0, status = oldVariant.status,
+                            displayOrder = oldVariant.displayOrder, attributes = emptyList(),
+                        ),
+                    ))
+                    assertEquals(1, variantRepository.increaseStock(fixture.variantId, 5, Int.MAX_VALUE - 5))
+                    changed.countDown()
+                    assertTrue(allowCommit.await(10, SECONDS))
+                }
+            }
+            try {
+                assertTrue(changed.await(5, SECONDS))
+                val checkout = executor.submit<Result<OrderView>> {
+                    runCatching { orderService.placeOrder(fixture.customerId, staleCommand, fixture.key) }
+                }
+                assertTrue(checkingKey.await(5, SECONDS))
+                assertFailsWith<TimeoutException> { checkout.get(1, SECONDS) }
+                allowCommit.countDown()
+                catalog.get(5, SECONDS)
+                assertIs<CheckoutQuoteConflictException>(checkout.get(5, SECONDS).exceptionOrNull())
+            } finally {
+                allowCommit.countDown()
+            }
+        }
+        assertTrue(orderRepository.findIdsByCustomerIdIn(listOf(fixture.customerId)).isEmpty())
+        assertNull(idempotencyRepository.findByCustomerIdAndIdempotencyKey(fixture.customerId, fixture.key))
+        assertEquals(5, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+
+        val refreshed = orderService.quoteOrder(fixture.customerId, request)
+        assertEquals(oldQuote.amounts, refreshed.amounts)
+        assertEquals(oldLine.options.copy(color = "Red", size = "L"), refreshed.items.single().options)
+        val reviewedCommand = staleCommand.copy(quoteId = refreshed.quoteId)
+        val placed = orderService.placeOrder(fixture.customerId, reviewedCommand, newKey)
+        val snapshot = ObjectMapper().readTree(placed.items.single().productSnapshot)
+        assertEquals("Red", snapshot.get("color").asString())
+        assertEquals("L", snapshot.get("size").asString())
+
+        quoteEntries.clear()
+        val replayed = orderService.placeOrder(fixture.customerId, reviewedCommand, newKey)
+        assertEquals(placed.order.orderNo, replayed.order.orderNo)
+        assertEquals(listOf(requireNotNull(placed.order.id)), orderRepository.findIdsByCustomerIdIn(listOf(fixture.customerId)))
+        assertEquals(4, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+    }
+
+    @Test
+    fun `stocked and previously ordered SKUs preserve their original specification`() {
+        val fixture = createFixture(warehouseVolumes = listOf(1))
+        val old = variantRepository.findById(fixture.variantId).orElseThrow()
+        val product = productRepository.findById(fixture.productId).orElseThrow()
+        val input = ProductVariantInput(
+            sku = old.sku, size = "L", color = "Red", price = old.price, warehouseVolume = 0,
+            status = old.status, displayOrder = old.displayOrder, attributes = emptyList(), id = old.id,
+        )
+        assertFailsWith<ParamErrorException> { productVariantService.update(fixture.variantId, product.version, input) }
+        stubRedisAcquisition()
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val order = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key)
+        assertEquals(0, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+        assertFailsWith<ParamErrorException> { productVariantService.update(fixture.variantId, product.version, input) }
+        assertFailsWith<ParamErrorException> { productVariantService.replaceAll(fixture.productId, listOf(input)) }
+        orderService.cancel(fixture.customerId, order.order.orderNo, null)
+        val current = variantRepository.findById(fixture.variantId).orElseThrow()
+        assertEquals("Blue", current.color)
+        assertEquals(1, current.warehouseVolume)
+    }
+
+    @Test
+    fun `positive adjustment reserves room for cancellation of an existing order`() {
+        val fixture = createFixture(warehouseVolumes = listOf(Int.MAX_VALUE))
+        stubRedisAcquisition()
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val order = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key).order
+        val suffix = UUID.randomUUID().toString().take(8)
+        val operator = userRepository.saveAndFlush(User(
+            username = "inventory-$suffix", email = "inventory-$suffix@example.test",
+            password = "encoded-password", role = Role.ADMIN,
+        ))
+        assertFailsWith<ParamErrorException> {
+            adminProductService.adjustStock(fixture.variantId, 1, "Receiving", requireNotNull(operator.id), "near-limit")
+        }
+        assertEquals(OrderStatus.CANCELLED, orderService.cancel(fixture.customerId, order.orderNo, null).order.status)
+        assertEquals(Int.MAX_VALUE, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+    }
+
+    @Test
+    fun `legacy stock without room for a return records the exact quantity and allows cancellation`() {
+        val fixture = createFixture(warehouseVolumes = listOf(Int.MAX_VALUE))
+        stubRedisAcquisition()
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val order = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key).order
+        val orderId = requireNotNull(order.id)
+        transactions.executeWithoutResult {
+            val variant = variantRepository.findById(fixture.variantId).orElseThrow()
+            variant.warehouseVolume = Int.MAX_VALUE
+        }
+
+        repeat(2) {
+            assertEquals(OrderStatus.CANCELLED, orderService.cancel(fixture.customerId, order.orderNo, null).order.status)
+        }
+
+        assertEquals(Int.MAX_VALUE, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+        val review = outboxRepository
+            .findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, PaymentInventoryReview.EVENT_TYPE)
+            .single()
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, review.status)
+        val data = requireNotNull(PaymentInventoryReview.decodeOrNull(review.payload, orderId))
+        assertEquals(PaymentInventoryOperation.RESTOCK, data.operation)
+        assertEquals(fixture.variantId, data.variantId)
+        assertEquals(fixture.command.items.single().quantity, data.quantity)
+        assertEquals(listOf(OrderStockMovementKind.ORDER_RESERVATION),
+            adminProductService.listOrderStockMovements(fixture.variantId, 0, 10).content.map { it.kind })
     }
 
     @Test
@@ -456,6 +595,14 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
             1,
             outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "CANCELLED").size,
         )
+        transactions.executeWithoutResult {
+            outboxRepository.deleteAcknowledgedBefore(OutboxEvent.Status.ACKNOWLEDGED, clock.instant().plusSeconds(60))
+        }
+        val movements = adminProductService.listOrderStockMovements(fixture.variantId, 0, 10).content
+        assertEquals(listOf(1, -1), movements.map { it.quantityChange })
+        assertTrue(movements.first().kind in setOf(OrderStockMovementKind.ORDER_CANCELLATION, OrderStockMovementKind.ORDER_TIMEOUT))
+        assertEquals(OrderStockMovementKind.ORDER_RESERVATION, movements.last().kind)
+        assertEquals(listOf(placed.orderNo, placed.orderNo), movements.map { it.orderNo })
     }
 
     private fun stubRedisAcquisition(beforeAcquire: () -> Unit = {}) {
@@ -468,6 +615,19 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
                 pending.get()
             }
         }
+    }
+
+    private fun stubQuoteStorage(): MutableMap<String, String> {
+        val quoteEntries = ConcurrentHashMap<String, String>()
+        @Suppress("UNCHECKED_CAST")
+        val values = mock(ValueOperations::class.java) as ValueOperations<String, String>
+        `when`(redis.opsForValue()).thenReturn(values)
+        `when`(values.get(anyString())).thenAnswer { quoteEntries[it.getArgument<String>(0)] }
+        doAnswer {
+            quoteEntries[it.getArgument<String>(0)] = it.getArgument(1)
+            null
+        }.`when`(values).set(anyString(), anyString(), eq(Duration.ofMinutes(5)))
+        return quoteEntries
     }
 
     private fun createFixture(warehouseVolumes: List<Int> = listOf(5, 5)): Fixture {

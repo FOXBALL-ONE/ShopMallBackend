@@ -2,7 +2,7 @@
 import {computed, onMounted, ref} from 'vue'
 import {customerRequestMessage} from '~/composables/useCustomerAccountApi'
 import type {CustomerCartItem} from '~/types/customer-account'
-import {customerCartQuantityTarget} from '~/utils/customer-display'
+import {customerCartQuantityTarget, customerCartItemVariant, customerCartItemPurchasable} from '~/utils/customer-display'
 
 const emit = defineEmits<{ close: [] }>()
 const session = useCustomerSession()
@@ -17,7 +17,7 @@ const cartCount = computed(() => customerCart.totalQuantity.value)
 const hasUnavailableItems = computed(() => cartItems.value.some(item => !item.purchasable || item.quantity > item.stock))
 
 function itemVariant(item: CustomerCartItem) {
-  return [item.color, item.size || item.top_size, item.bottom_size].filter(Boolean).join(' / ')
+  return customerCartItemVariant(item, { color: t('productDetail.color'), size: t('productDetail.size') })
 }
 
 function canAdjustQuantity(item: CustomerCartItem) {
@@ -134,6 +134,10 @@ onMounted(() => {
           </NuxtLink>
 
           <div class="store-cart-item-copy">
+            <label class="store-cart-item-selection">
+              <input type="checkbox" :checked="!customerCart.pendingCleanupIds.value.has(item.id) && customerCart.selectedItemIds.value?.includes(item.id)" :disabled="customerCart.isBusy.value || !customerCartItemPurchasable(item) || customerCart.pendingCleanupIds.value.has(item.id)" @change="customerCart.selectItem(item.id, ($event.target as HTMLInputElement).checked)">
+              {{ t(customerCart.pendingCleanupIds.value.has(item.id) ? 'cartPage.orderedItem' : 'cartPage.selectItem') }}
+            </label>
             <div class="store-cart-item-title">
               <NuxtLink :to="`/product/${item.product_id}`" @click="emit('close')">{{ item.name }}</NuxtLink>
               <strong>{{ formatMoney(item.line_total, 'USD') }}</strong>
@@ -147,7 +151,7 @@ onMounted(() => {
                     type="button"
                     :aria-label="t('cartPopover.decrease')"
                     :title="t('cartPopover.decrease')"
-                    :disabled="busyItemId === item.id || customerCartQuantityTarget(item, item.quantity - 1) === null"
+                    :disabled="busyItemId === item.id || customerCart.pendingCleanupIds.value.has(item.id) || customerCartQuantityTarget(item, item.quantity - 1) === null"
                     @click="updateQuantity(item, item.quantity - 1)"
                 >
                   <UIcon name="i-lucide-minus"/>
@@ -157,7 +161,7 @@ onMounted(() => {
                     type="button"
                     :aria-label="t('cartPopover.increase')"
                     :title="t('cartPopover.increase')"
-                    :disabled="busyItemId === item.id || customerCartQuantityTarget(item, item.quantity + 1) === null"
+                    :disabled="busyItemId === item.id || customerCart.pendingCleanupIds.value.has(item.id) || customerCartQuantityTarget(item, item.quantity + 1) === null"
                     @click="updateQuantity(item, item.quantity + 1)"
                 >
                   <UIcon name="i-lucide-plus"/>
@@ -179,15 +183,16 @@ onMounted(() => {
       </div>
 
       <p v-if="requestError" class="store-cart-notice" role="alert">{{ requestError }}</p>
-      <p v-else-if="hasUnavailableItems" class="store-cart-notice">{{ t('cartPopover.resolveUnavailable') }}</p>
+      <p v-else-if="customerCart.selectedItems.value.length > 10" class="store-cart-notice" role="status">{{ t('checkoutPage.lineLimit') }}</p>
+      <p v-else-if="hasUnavailableItems" class="store-cart-notice">{{ t('cartPage.unavailableWarning', cartItems.filter(item => !customerCartItemPurchasable(item)).length) }}</p>
 
       <footer class="store-cart-footer">
         <div><span>{{
-            t('cartPopover.subtotal')
-          }}</span><strong>{{ formatMoney(customerCart.cart.value?.subtotal, 'USD') }}</strong></div>
+            t('cartPage.selectedItems')
+          }} ({{ customerCart.selectedItems.value.length }} / {{ cartItems.length }})</span><strong>{{ formatMoney(customerCart.selectedSubtotal.value, 'USD') }}</strong></div>
         <div class="store-cart-footer-actions">
           <NuxtLink to="/cart" @click="emit('close')">{{ t('cartPopover.viewCart') }}</NuxtLink>
-          <NuxtLink v-if="!hasUnavailableItems" to="/checkout" @click="emit('close')">{{
+          <NuxtLink v-if="customerCart.canCheckout.value" to="/checkout" @click="emit('close')">{{
               t('cartPopover.checkout')
             }}
           </NuxtLink>
@@ -208,6 +213,8 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.store-cart-item-selection { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; cursor: pointer; }
+.store-cart-item-selection input { width: 16px; height: 16px; accent-color: var(--store-ink, #241d21); }
 .store-cart-popover {
   position: absolute;
   z-index: 50;

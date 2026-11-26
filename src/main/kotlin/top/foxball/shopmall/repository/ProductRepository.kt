@@ -57,7 +57,8 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
 
     fun findByIdAndStatus(id: Long, status: Product.Status): Product?
 
-    @EntityGraph(attributePaths = ["productType", "category", "images", "attributes", "variants", "variants.attributes"])
+    // 集合由服务在同一事务内分批初始化，避免图片、属性与 SKU 之间形成笛卡尔积。
+    @EntityGraph(attributePaths = ["productType", "category"])
     fun findDetailedByIdAndStatus(id: Long, status: Product.Status): Product?
 
     @Query(

@@ -7,6 +7,18 @@ const variant = (id, attributes = [], extra = {}) => ({
   warehouse_volume: 5, sales_volume: 0, display_order: 0, attributes, ...extra,
 })
 
+test('historical custom size and color remain distinct from base fields without showing internal keys', () => {
+  const index = buildVariantIndex([
+    variant(1, [{ code: 'size', value: 'SHORT' }, { code: 'color', value: 'WARM' }], { size: 'M' }),
+    variant(2, [{ code: 'size', value: 'LONG' }, { code: 'color', value: 'COOL' }], { size: 'M' }),
+  ], [{ code: 'size', name: 'Fit', scope: 'VARIANT', display_order: 0 }, { code: 'color', name: 'Undertone', scope: 'VARIANT', display_order: 1 }])
+  assert.equal(index.dimensions.some(dimension => dimension.code === SKU_DIMENSION), false)
+  assert.equal(index.dimensions.find(dimension => dimension.code === 'size').name, 'Fit')
+  assert.equal(index.dimensions.find(dimension => dimension.kind === 'size').code, '@size')
+  const selection = { '@size': '"M"', '@color': '"black"', size: '"LONG"', color: '"COOL"' }
+  assert.equal(evaluateVariantSelection(index, selection).selectedVariant.id, 2)
+})
+
 test('定义失败时从实际 SKU 建维度，缺值有可选且不碰撞的 token', () => {
   const index = buildVariantIndex([
     variant(1, [{ code: 'cup', value: 'A' }]),

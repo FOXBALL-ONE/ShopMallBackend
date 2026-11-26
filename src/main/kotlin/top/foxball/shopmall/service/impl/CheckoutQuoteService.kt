@@ -9,6 +9,7 @@ import top.foxball.shopmall.service.CheckoutAmounts
 import top.foxball.shopmall.service.CheckoutCurrency
 import top.foxball.shopmall.service.CheckoutQuote
 import top.foxball.shopmall.service.CheckoutQuoteItem
+import top.foxball.shopmall.service.CheckoutVariantOptions
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
 import top.foxball.shopmall.service.payMent.stripe.StripeUsdAmount
@@ -113,15 +114,18 @@ class CheckoutQuoteService(
         mobile: Boolean,
         pricing: CheckoutPricing,
         availableOptions: List<CheckoutCurrency>,
+        variantOptions: Map<Long, CheckoutVariantOptions>,
     ): CheckoutQuote {
         val quoteId = UUID.randomUUID()
         val expiresAt = LocalDateTime.ofInstant(clock.instant().plus(QUOTE_TTL), ZoneOffset.UTC)
         val expiry = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(expiresAt)
-        val stored = "$expiry|$mobile|${fingerprint(addressId, address, pricing)}"
+        val stored = "$expiry|$mobile|${fingerprint(addressId, address, pricing, variantOptions)}"
         redis.opsForValue().set(redisKey(customerId, quoteId), stored, QUOTE_TTL)
         return CheckoutQuote(
             quoteId, pricing.currency, pricing.amounts, expiresAt, availableOptions,
-            pricing.lines.map { CheckoutQuoteItem(it.variantId, it.quantity, it.unitPrice, it.lineTotal) },
+            pricing.lines.map {
+                CheckoutQuoteItem(it.variantId, it.quantity, it.unitPrice, it.lineTotal, variantOptions.getValue(it.variantId))
+            },
         )
     }
 
@@ -133,6 +137,7 @@ class CheckoutQuoteService(
         currency: CheckoutCurrency,
         lines: List<OrderLineCommand>,
         sourcePrices: Map<Long, BigDecimal>,
+        variantOptions: Map<Long, CheckoutVariantOptions>,
     ): CheckoutPricing {
         val serialized = redis.opsForValue().get(redisKey(customerId, quoteId)) ?: throw CheckoutQuoteConflictException()
         val fields = serialized.split('|', limit = 3)
@@ -155,16 +160,26 @@ class CheckoutQuoteService(
         } catch (_: CheckoutAmountOutOfRangeException) {
             throw CheckoutQuoteConflictException()
         }
-        if (storedFingerprint != fingerprint(addressId, address, pricing)) throw CheckoutQuoteConflictException()
+        if (storedFingerprint != fingerprint(addressId, address, pricing, variantOptions)) throw CheckoutQuoteConflictException()
         return pricing
     }
 
-    private fun fingerprint(addressId: UUID, address: OrderShippingAddress, pricing: CheckoutPricing): String =
-        HexFormat.of().formatHex(
+    private fun fingerprint(
+        addressId: UUID,
+        address: OrderShippingAddress,
+        pricing: CheckoutPricing,
+        variantOptions: Map<Long, CheckoutVariantOptions>,
+    ): String {
+        val pricedOptions = pricing.lines.map { line ->
+            val options = variantOptions.getValue(line.variantId)
+            options.copy(attributes = options.attributes.toSortedMap())
+        }
+        return HexFormat.of().formatHex(
             MessageDigest.getInstance("SHA-256").digest(
-                objectMapper.writeValueAsBytes(listOf(addressId, address, pricing.currency.paymentProvider, pricing)),
+                objectMapper.writeValueAsBytes(listOf(addressId, address, pricing.currency.paymentProvider, pricing, pricedOptions)),
             ),
         )
+    }
 
     private fun redisKey(customerId: Long, quoteId: UUID): String = "order:quote:$customerId:$quoteId"
 

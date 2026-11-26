@@ -22,6 +22,15 @@ interface OrderItemRepository : JpaRepository<OrderItem, Long> {
     fun findAllByOrder_IdOrderByVariantIdAsc(orderId: Long): List<OrderItem>
 
     @Query(
+        "select i.variantId as variantId, sum(i.quantity) as quantity " +
+            "from OrderItem i join i.order o where i.variantId in :variantIds and o.refundInventoryApplied = false and " +
+            "(o.status not in ('CANCELLED', 'REFUNDED', 'DELETED') or " +
+            "(o.status = 'DELETED' and o.deletedPreviousStatus in ('PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'))) " +
+            "group by i.variantId",
+    )
+    fun findPotentialRestockQuantities(@Param("variantIds") variantIds: Collection<Long>): List<PotentialRestockQuantity>
+
+    @Query(
         "select i from OrderItem i where i.order.id in :orderIds " +
             "order by i.order.id, i.variantId, i.id",
     )
@@ -34,4 +43,9 @@ interface OrderItemRepository : JpaRepository<OrderItem, Long> {
     @Modifying(flushAutomatically = true)
     @Query("delete from OrderItem i where i.order.id in :orderIds")
     fun deleteAllByOrderIdIn(@Param("orderIds") orderIds: Collection<Long>): Int
+}
+
+interface PotentialRestockQuantity {
+    val variantId: Long
+    val quantity: Long
 }

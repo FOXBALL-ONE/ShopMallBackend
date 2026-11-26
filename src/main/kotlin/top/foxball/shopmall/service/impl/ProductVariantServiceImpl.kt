@@ -1,6 +1,7 @@
 package top.foxball.shopmall.service.impl
 
 import org.springframework.stereotype.Service
+import org.springframework.orm.ObjectOptimisticLockingFailureException
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductVariant
@@ -48,12 +49,17 @@ class ProductVariantServiceImpl(
     }
 
     @Transactional
-    override fun update(variantId: Long, input: ProductVariantInput): ProductVariant? {
+    override fun update(variantId: Long, version: Long, input: ProductVariantInput): ProductVariant? {
         val product = lockProductForVariant(variantId) ?: return null
+        if (version < 0) throw ParamErrorException("商品版本必须是大于或等于 0 的整数")
+        if (product.version != version) {
+            throw ObjectOptimisticLockingFailureException(Product::class.java, requireNotNull(product.id))
+        }
         val variant = variantRepository.findDetailedById(variantId) ?: return null
         if (input.sku.trim().uppercase() != variant.sku) throw ParamErrorException("SKU 创建后不能修改")
         if (product.deletedAt != null) throw ParamErrorException("已删除商品不能编辑 SKU")
         val normalized = normalize(input, requireNotNull(product.productType?.id), variant)
+        requireUnchangedStockIdentity(variant, normalized)
         if (normalized.status == ProductVariant.Status.INACTIVE && variant.status == ProductVariant.Status.ACTIVE &&
             product.status == Product.Status.ACTIVE &&
             variantRepository.countByProduct_IdAndStatus(requireNotNull(product.id), ProductVariant.Status.ACTIVE) <= 1
@@ -125,6 +131,8 @@ class ProductVariantServiceImpl(
                 if (variantRepository.existsBySku(target.sku)) throw ParamErrorException("SKU 已存在: ${target.sku}")
             } else if (current.sku != target.sku) {
                 throw ParamErrorException("SKU 创建后不能修改")
+            } else {
+                requireUnchangedStockIdentity(current, target)
             }
         }
 
@@ -223,6 +231,14 @@ class ProductVariantServiceImpl(
 
     private fun lockProductForVariant(variantId: Long) =
         variantRepository.findProductIdById(variantId)?.let(::lockProduct)
+
+    private fun requireUnchangedStockIdentity(current: ProductVariant, target: ProductVariant) {
+        val changed = current.color != target.color || current.size != target.size ||
+            current.attributes.associate { it.code to it.value } != target.attributes.associate { it.code to it.value }
+        if (changed && (current.warehouseVolume > 0 || orderItemRepository.existsByVariantId(requireNotNull(current.id)))) {
+            throw ParamErrorException("有库存或已被订单引用的 SKU 不能修改颜色、尺码或规格属性，请新建 SKU")
+        }
+    }
 
     private fun lockProduct(productId: Long): Product? {
         val typeId = productRepository.findProductTypeIdById(productId) ?: return null

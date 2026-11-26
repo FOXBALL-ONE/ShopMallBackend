@@ -47,8 +47,8 @@ interface ShoppingCartService {
     /** 设置明细的绝对数量；明细不存在时返回 `null`，属于其他用户时拒绝访问。 */
     fun updateItem(customerId: Long, itemId: Long, quantity: Int): ShoppingCartView?
 
-    /** 删除当前用户的一条明细；不存在时返回 `null`，属于其他用户时拒绝访问。 */
-    fun removeItem(customerId: Long, itemId: Long): ShoppingCartView?
+    /** 条件清理仅删除数量仍匹配的明细，已移除或数量变化时返回当前购物车；不带数量的手动删除保持原有语义。 */
+    fun removeItem(customerId: Long, itemId: Long, expectedQuantity: Int? = null): ShoppingCartView?
 
     /** 清空购物车；尚未创建购物车时同样返回空购物车。 */
     fun clearCart(customerId: Long): ShoppingCartView

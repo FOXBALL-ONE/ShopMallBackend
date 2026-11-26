@@ -102,6 +102,29 @@ class ShoppingCartControllerTest {
         verifyNoInteractions(shoppingCartService)
     }
 
+    @Test
+    fun `conditional cleanup forwards expected quantity and returns unchanged cart`() {
+        authenticate(7)
+        `when`(shoppingCartService.removeItem(7, 10, 1)).thenReturn(cartView())
+
+        mockMvc.perform(delete("/api/cart/items/10").param("expected_quantity", "1"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.items[0].quantity").value(2))
+
+        verify(shoppingCartService).removeItem(7, 10, 1)
+    }
+
+    @Test
+    fun `conditional cleanup rejects a nonpositive expected quantity`() {
+        authenticate(7)
+
+        mockMvc.perform(delete("/api/cart/items/10").param("expected_quantity", "0"))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.message").value("预期商品数量必须是正整数"))
+
+        verifyNoInteractions(shoppingCartService)
+    }
+
     private fun authenticate(userId: Long) {
         val context = SecurityContextHolder.createEmptyContext()
         context.authentication = TestingAuthenticationToken(userId, null)

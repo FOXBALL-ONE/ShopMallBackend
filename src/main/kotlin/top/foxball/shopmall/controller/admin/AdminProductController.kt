@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.PatchMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.PutMapping
+import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
@@ -345,12 +346,13 @@ class AdminProductController(
             @param:JsonProperty("option_signature") val optionSignature: String,
             val attributes: List<AttributeData>,
         )
-        data class Response(val list: List<VariantData>)
+        data class Response(val version: Long, val list: List<VariantData>)
 
         adminAccessService.requireAdmin(adminId)
-        if (productService.getAdmin(productId) == null) return builder.notFound().build()
+        val product = productService.getAdmin(productId) ?: return builder.notFound().build()
         val rs = Response(
-            productVariantService.list(productId).map {
+            product.version,
+            product.variants.sortedWith(compareBy<ProductVariant> { it.displayOrder }.thenBy { it.id }).map {
                 VariantData(
                     id = requireNotNull(it.id),
                     sku = it.sku,
@@ -407,6 +409,7 @@ class AdminProductController(
     fun updateVariant(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("variant_id") @Min(1) variantId: Long,
+        @RequestParam("version") @Min(0) version: Long,
         @RequestParam("sku") @Size(min = 1, max = 64) sku: String,
         @RequestParam("size", required = false) @Size(max = 30) size: String?,
         @RequestParam("color") @Size(min = 1, max = 50) color: String,
@@ -416,11 +419,12 @@ class AdminProductController(
         @RequestParam("display_order", defaultValue = "0") @Min(0) displayOrder: Int,
         @RequestParam("attributes", defaultValue = "[]") attributes: String,
     ): ResponseEntity<Response> {
-        data class Response(@param:JsonProperty("variant_id") val variantId: Long, val status: String)
+        data class Response(@param:JsonProperty("variant_id") val variantId: Long, val status: String, val version: Long)
 
         adminAccessService.requireAdmin(adminId)
         val variant = productVariantService.update(
             variantId,
+            version,
             ProductVariantInput(
                 sku,
                 size,
@@ -432,7 +436,7 @@ class AdminProductController(
                 objectMapper.readValue<List<ProductAttributeInput>>(attributes),
             ),
         ) ?: return builder.notFound().build()
-        val rs = Response(requireNotNull(variant.id), variant.status.name)
+        val rs = Response(requireNotNull(variant.id), variant.status.name, requireNotNull(variant.product).version)
         return builder.ok().data(rs).build()
     }
 
@@ -481,13 +485,14 @@ class AdminProductController(
     fun adjustVariantStock(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("variant_id") @Min(1) variantId: Long,
+        @RequestHeader("Idempotency-Key") @NotBlank @Size(max = 128) operationKey: String,
         @RequestParam("adjustment") @Min(-1_000_000) @Max(1_000_000) adjustment: Int,
         @RequestParam("reason") @NotBlank @Size(max = 500) reason: String,
     ): ResponseEntity<Response> {
         data class Response(@param:JsonProperty("variant_id") val variantId: Long, val adjustment: Int, @param:JsonProperty("warehouse_volume") val warehouseVolume: Int)
 
-        adminAccessService.requireAdmin(adminId)
-        val warehouseVolume = adminProductService.adjustStock(variantId, adjustment, reason, adminId) ?: return builder.notFound().build()
+        val warehouseVolume = adminProductService.adjustStock(variantId, adjustment, reason, adminId, operationKey)
+            ?: return builder.notFound().build()
         val rs = Response(variantId, adjustment, warehouseVolume)
         return builder.ok().data(rs).build()
     }
@@ -531,6 +536,38 @@ class AdminProductController(
         return builder.ok().data(rs).build()
     }
 
+    @GetMapping("/variants/{variant_id}/stock-movements")
+    fun getOrderStockMovements(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("variant_id") @Min(1) variantId: Long,
+        @RequestParam("page", defaultValue = "1") @Min(1) page: Int,
+        @RequestParam("size", defaultValue = "20") @Min(1) @Max(100) size: Int,
+    ): ResponseEntity<Response> {
+        data class MovementData(
+            val id: Long,
+            @param:JsonProperty("variant_id") val variantId: Long,
+            @param:JsonProperty("order_no") val orderNo: String,
+            @param:JsonProperty("quantity_change") val quantityChange: Int,
+            val kind: String,
+            @param:JsonProperty("created_at") val createdAt: LocalDateTime,
+        )
+        data class Pagination(
+            val page: Int,
+            val size: Int,
+            @param:JsonProperty("total_items") val totalItems: Long,
+            @param:JsonProperty("total_pages") val totalPages: Int,
+        )
+        data class Response(val list: List<MovementData>, val pagination: Pagination)
+
+        adminAccessService.requireAdmin(adminId)
+        val movements = adminProductService.listOrderStockMovements(variantId, page - 1, size)
+        val rs = Response(
+            movements.content.map { MovementData(it.id, it.variantId, it.orderNo, it.quantityChange, it.kind.name, it.createdAt) },
+            Pagination(page, size, movements.totalElements, movements.totalPages),
+        )
+        return builder.ok().data(rs).build()
+    }
+
     @PatchMapping("/variants/batch/status")
     fun updateVariantStatuses(
         @AuthenticationPrincipal adminId: Long,
@@ -548,6 +585,7 @@ class AdminProductController(
     @PatchMapping("/variants/batch/stock")
     fun adjustVariantStocks(
         @AuthenticationPrincipal adminId: Long,
+        @RequestHeader("Idempotency-Key") @NotBlank @Size(max = 128) operationKey: String,
         @RequestParam("variant_ids") @Size(min = 1, max = 100) variantIds: Set<Long>,
         @RequestParam("adjustment") @Min(-1_000_000) @Max(1_000_000) adjustment: Int,
         @RequestParam("reason") @NotBlank @Size(max = 500) reason: String,
@@ -555,8 +593,7 @@ class AdminProductController(
         data class StockData(@param:JsonProperty("variant_id") val variantId: Long, @param:JsonProperty("warehouse_volume") val warehouseVolume: Int)
         data class Response(val adjustment: Int, val list: List<StockData>)
 
-        adminAccessService.requireAdmin(adminId)
-        val stocks = adminProductService.adjustStocks(variantIds.sorted(), adjustment, reason, adminId)
+        val stocks = adminProductService.adjustStocks(variantIds, adjustment, reason, adminId, operationKey)
         val list = stocks.map { (variantId, warehouseVolume) -> StockData(variantId, warehouseVolume) }
         val rs = Response(adjustment, list)
         return builder.ok().data(rs).build()

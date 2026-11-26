@@ -22,6 +22,14 @@ data class CheckoutQuoteItem(
     val quantity: Int,
     val unitPrice: BigDecimal,
     val lineTotal: BigDecimal,
+    val options: CheckoutVariantOptions,
+)
+
+data class CheckoutVariantOptions(
+    val sku: String,
+    val color: String,
+    val size: String?,
+    val attributes: Map<String, String>,
 )
 
 data class CheckoutQuote(

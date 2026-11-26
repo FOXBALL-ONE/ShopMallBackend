@@ -24,6 +24,7 @@ import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.InsufficientStockException
 import top.foxball.shopmall.handler.OrderProcessingException
+import top.foxball.shopmall.handler.OrderSubmissionRejectedException
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
@@ -92,8 +93,12 @@ class OrderCheckoutQuotationTest {
         )
         val pricing = CheckoutPricing.calculate(CheckoutCurrency.CNY, BigDecimal("7.015"), command.items, sourcePrices)
         `when`(addresses.getDeliveryAddress(7, address.id)).thenReturn(address)
-        `when`(quotes.validate(7, requireNotNull(command.quoteId), address.id, shippingAddress, CheckoutCurrency.CNY, command.items, sourcePrices))
-            .thenReturn(pricing)
+        `when`(
+            quotes.validate(
+                7, requireNotNull(command.quoteId), address.id, shippingAddress, CheckoutCurrency.CNY, command.items,
+                sourcePrices, mapOf(10L to CheckoutVariantOptions("SKU-10", "Blue", null, emptyMap())),
+            ),
+        ).thenReturn(pricing)
         `when`(numberGenerator.next()).thenReturn("ORDER-CNY")
         `when`(orders.saveAndFlush(any(OrderEntity::class.java))).thenAnswer {
             it.getArgument<OrderEntity>(0).apply { id = 101 }
@@ -202,6 +207,21 @@ class OrderCheckoutQuotationTest {
         assertFailsWith<CheckoutQuoteConflictException> { service.placeOrder(7, command, "retry-key") }
         val mismatch = assertFailsWith<IdempotencyConflictException> { service.placeOrder(7, changed, "retry-key") }
         assertEquals(IdempotencyConflictException.REQUEST_MISMATCH_MESSAGE, mismatch.message)
+        verifyNoInteractions(quotes, issuedKeys, users, addresses, variants, products, orders, items, numberGenerator)
+    }
+
+    @Test
+    fun `terminal replay is classified only when its stored request matches`() {
+        val hash = OrderIdempotencyService.requestHash(command, CheckoutCurrency.CNY)
+        val reason = "收货地址不存在"
+        `when`(idempotency.acquire(7, "retry-key", hash)).thenReturn(
+            OrderIdempotencyService.Acquisition.Rejected(reason, hash),
+            OrderIdempotencyService.Acquisition.Rejected(reason, null),
+        )
+
+        val rejected = assertFailsWith<OrderSubmissionRejectedException> { service.placeOrder(7, command, "retry-key") }
+        assertEquals(reason, rejected.message)
+        assertFailsWith<IdempotencyConflictException> { service.placeOrder(7, command, "retry-key") }
         verifyNoInteractions(quotes, issuedKeys, users, addresses, variants, products, orders, items, numberGenerator)
     }
 

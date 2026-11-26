@@ -29,13 +29,32 @@ export function formatVariantAttributes(attributes: unknown, labels: Record<stri
     .join(' · ')
 }
 
-export function customerCartItemVariant(item: CustomerCartItem, labels: ProductSnapshotLabels = {}) {
-  const attributes = Object.fromEntries((item.variant_attributes || []).map(attribute => [attribute.code, attribute.value]))
-  const fallback = { color: item.color, size: item.size, top_size: item.top_size, bottom_size: item.bottom_size }
-  for (const [code, value] of Object.entries(fallback)) {
-    if (value && !attributes[code]) attributes[code] = value
+export function customerCartItemVariant(
+  item: Pick<CustomerCartItem, 'color' | 'size' | 'variant_attributes'> & Partial<Pick<CustomerCartItem, 'top_size' | 'bottom_size'>>,
+  labels: ProductSnapshotLabels = {},
+) {
+  const fallback = {
+    color: item.color,
+    size: item.size,
+    top_size: item.top_size ?? item.variant_attributes?.find(attribute => attribute.code === 'top_size')?.value,
+    bottom_size: item.bottom_size ?? item.variant_attributes?.find(attribute => attribute.code === 'bottom_size')?.value,
   }
-  return formatVariantAttributes(attributes, { color: labels.color, size: labels.size, top_size: labels.top, bottom_size: labels.bottom })
+  return formatProductVariant(fallback, item.variant_attributes, { color: labels.color, size: labels.size, top_size: labels.top, bottom_size: labels.bottom })
+}
+
+function formatProductVariant(base: Record<string, unknown>, attributes: unknown, labels: Record<string, string | undefined>) {
+  const custom = Array.isArray(attributes)
+    ? attributes.map(attribute => [attribute?.code, attribute?.value])
+    : attributes && typeof attributes === 'object' ? Object.entries(attributes) : []
+  const entries = Object.entries(base).filter(([code, value]) => {
+    if (code === 'size' && base.top_size && base.bottom_size && value === `${base.top_size}/${base.bottom_size}`) return false
+    return typeof value === 'string' && value.trim()
+  })
+  for (const [code, value] of custom) {
+    if (typeof code !== 'string' || typeof value !== 'string' || !value.trim()) continue
+    if (!entries.some(([existingCode, existingValue]) => existingCode === code && existingValue === value)) entries.push([code, value])
+  }
+  return formatVariantAttributes(entries.map(([code, value]) => ({ code, value })), labels)
 }
 
 type OrderPaymentState = Pick<CustomerOrder, 'status' | 'payment_status' | 'payment_cancellation_pending'>
@@ -152,14 +171,7 @@ export function parseProductSnapshot(snapshot: string | null | undefined, labels
     const topSize = parsed.top_size ?? parsed.topSize
     const bottomSize = parsed.bottom_size ?? parsed.bottomSize
     const sku = parsed.sku
-    const variantAttributes: Record<string, unknown> = Array.isArray(parsed.variantAttributes)
-      ? Object.fromEntries(parsed.variantAttributes.filter(attribute => attribute && typeof attribute.code === 'string').map(attribute => [attribute.code, attribute.value]))
-      : parsed.variantAttributes && typeof parsed.variantAttributes === 'object'
-      ? { ...parsed.variantAttributes as Record<string, unknown> }
-      : {}
-    for (const [code, value] of Object.entries({ color, size, top_size: topSize, bottom_size: bottomSize })) {
-      if (typeof value === 'string' && value && !variantAttributes[code]) variantAttributes[code] = value
-    }
+    const variantAttributes = parsed.variantAttributes ?? parsed.variant_attributes
     const attributeLabels: Record<string, string | undefined> = {
       color: labels.color, size: labels.size, top_size: labels.top, bottom_size: labels.bottom
     }
@@ -168,7 +180,7 @@ export function parseProductSnapshot(snapshot: string | null | undefined, labels
         if (typeof label === 'string' && label.trim()) attributeLabels[code] = label
       }
     }
-    const variant = formatVariantAttributes(variantAttributes, attributeLabels)
+    const variant = formatProductVariant({ color, size, top_size: topSize, bottom_size: bottomSize }, variantAttributes, attributeLabels)
 
     return {
       name: typeof name === 'string' && name.trim() ? name : fallback,

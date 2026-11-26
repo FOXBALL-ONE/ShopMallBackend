@@ -109,6 +109,11 @@ export interface ProductVariantMutation {
   attributes: ProductAttribute[]
 }
 
+export interface ProductVariantUpdateMutation extends ProductVariantMutation {
+  /** 商品详情的聚合版本，独立 SKU 编辑同样需要防止旧表单覆盖。 */
+  version: number
+}
+
 export interface ProductMutation {
   version?: number
   productTypeId: number
@@ -217,5 +222,19 @@ export interface StockAdjustment {
 
 export interface StockAdjustmentPage {
   list: StockAdjustment[]
+  pagination: ProductPage['pagination']
+}
+
+export interface StockMovement {
+  id: number
+  variantId: number
+  orderNo: string
+  quantityChange: number
+  kind: string
+  createdAt: string
+}
+
+export interface StockMovementPage {
+  list: StockMovement[]
   pagination: ProductPage['pagination']
 }

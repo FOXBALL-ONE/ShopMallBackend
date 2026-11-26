@@ -2,6 +2,8 @@ import type { AttributeDefinition, ProductAttribute } from '~/types/product'
 
 export const MAX_VARIANTS = 200
 export const INT_MAX = '2147483647'
+export const DEFAULT_LOW_STOCK_THRESHOLD = 10
+export const MAX_LOW_STOCK_THRESHOLD = '1000000'
 export const LONG_MIN = '-9223372036854775808'
 export const LONG_MAX = '9223372036854775807'
 
@@ -29,13 +31,12 @@ export function fixedPrice(value: string): string {
 
 export function validMaterialPercentages(values: string[]): boolean {
   const parts = values.map(value => value.trim())
-  if (!parts.every(value => /^\d+(?:\.\d+)?$/.test(value) && /[1-9]/.test(value))) return false
-  const scale = Math.max(0, ...parts.map(value => value.split('.')[1]?.length ?? 0))
+  if (!parts.every(value => /^\d+(?:\.\d{1,2})?$/.test(value) && /[1-9]/.test(value))) return false
   const total = parts.reduce((sum, value) => {
     const [whole = '0', fraction = ''] = value.split('.')
-    return sum + BigInt(whole + fraction.padEnd(scale, '0'))
+    return sum + BigInt(whole + fraction.padEnd(2, '0'))
   }, 0n)
-  return total === 100n * 10n ** BigInt(scale)
+  return total === 10_000n
 }
 
 export function attributeHint(definition: AttributeDefinition): string {

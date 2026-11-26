@@ -15,6 +15,7 @@ import type {
   DashboardRevenueAmount,
   DashboardSummary,
 } from '~/types/dashboard'
+import { DEFAULT_LOW_STOCK_THRESHOLD } from '~/utils/product-input'
 
 definePageMeta({ layout: 'default' })
 
@@ -149,7 +150,7 @@ async function loadDashboard() {
   loading.value = true
   error.value = ''
   const [summaryResult, operationsResult] = await Promise.allSettled([
-    api.summary(),
+    api.summary(DEFAULT_LOW_STOCK_THRESHOLD),
     api.operations(selectedDays.value),
   ] as const)
   const failures: string[] = []
@@ -330,7 +331,7 @@ onMounted(() => {
                 <span><LifeBuoy :size="16" />待处理工单</span>
                 <strong>{{ formatNumber(pendingTickets) }}</strong>
               </button>
-              <button class="operation-row" type="button" @click="navigateTo('/products')">
+              <button class="operation-row" type="button" @click="navigateTo({ path: '/products', query: { low_stock: 'true', low_stock_threshold: String(DEFAULT_LOW_STOCK_THRESHOLD) } })">
                 <span><Package :size="16" />低库存商品</span>
                 <strong>{{ formatNumber(summary?.products.low_stock ?? 0) }}</strong>
               </button>

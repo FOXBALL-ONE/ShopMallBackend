@@ -6,20 +6,28 @@ import org.springframework.data.domain.PageRequest
 import org.springframework.data.jpa.domain.Specification
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import tools.jackson.databind.json.JsonMapper
+import tools.jackson.module.kotlin.readValue
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductStockAdjustment
+import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.OrderItemRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductStockAdjustmentRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminProductService
 import top.foxball.shopmall.service.AdminProductListSummary
 import top.foxball.shopmall.service.AdminProductVariantSummary
+import top.foxball.shopmall.service.OrderStockMovement
 import java.math.BigDecimal
+import java.time.Instant
 import java.time.LocalDateTime
 
 @Service
@@ -30,7 +38,11 @@ class AdminProductServiceImpl(
     private val orderItemRepository: OrderItemRepository,
     private val stockAdjustmentRepository: ProductStockAdjustmentRepository,
     private val productTypeRepository: ProductTypeRepository,
+    private val adminAccessService: AdminAccessService,
+    private val outboxRepository: OutboxEventRepository,
 ) : AdminProductService {
+    private val stockOperationMapper = JsonMapper.builder().build()
+
     override fun list(
         productType: String?,
         status: Product.Status?,
@@ -60,10 +72,13 @@ class AdminProductServiceImpl(
                 predicates += criteriaBuilder.like(criteriaBuilder.lower(root.get("name")), "%$normalizedKeyword%")
             }
             if (lowStock) {
+                predicates += criteriaBuilder.equal(root.get<Product.Status>("status"), Product.Status.ACTIVE)
+                predicates += criteriaBuilder.isNull(root.get<LocalDateTime>("deletedAt"))
                 val lowStockVariant = query.subquery(Long::class.javaObjectType)
                 val variantRoot = lowStockVariant.from(ProductVariant::class.java)
                 lowStockVariant.select(variantRoot.get("id")).where(
                     criteriaBuilder.equal(variantRoot.get<Product>("product"), root),
+                    criteriaBuilder.equal(variantRoot.get<ProductVariant.Status>("status"), ProductVariant.Status.ACTIVE),
                     criteriaBuilder.lessThanOrEqualTo(variantRoot.get("warehouseVolume"), lowStockThreshold),
                 )
                 predicates += criteriaBuilder.exists(lowStockVariant)
@@ -246,33 +261,78 @@ class AdminProductServiceImpl(
     override fun restore(ids: Collection<Long>): Int = ids.distinct().sorted().count { restore(it) != null }
 
     @Transactional
-    override fun adjustStock(variantId: Long, adjustment: Int, reason: String, operatorId: Long): Int? {
-        if (variantRepository.findProductIdById(variantId) == null) return null
-        return adjustStocks(listOf(variantId), adjustment, reason, operatorId)[variantId]
-    }
+    override fun adjustStock(variantId: Long, adjustment: Int, reason: String, operatorId: Long, operationKey: String): Int? =
+        applyStockAdjustment(listOf(variantId), adjustment, reason, operatorId, operationKey, allowMissingVariant = true)[variantId]
 
     @Transactional
-    override fun adjustStocks(variantIds: Collection<Long>, adjustment: Int, reason: String, operatorId: Long): Map<Long, Int> {
+    override fun adjustStocks(
+        variantIds: Collection<Long>,
+        adjustment: Int,
+        reason: String,
+        operatorId: Long,
+        operationKey: String,
+    ): Map<Long, Int> = applyStockAdjustment(variantIds, adjustment, reason, operatorId, operationKey, allowMissingVariant = false)
+
+    private fun applyStockAdjustment(
+        variantIds: Collection<Long>,
+        adjustment: Int,
+        reason: String,
+        operatorId: Long,
+        operationKey: String,
+        allowMissingVariant: Boolean,
+    ): Map<Long, Int> {
         if (adjustment == 0 || adjustment !in -1_000_000..1_000_000) {
             throw ParamErrorException("库存调整量必须为 -1000000 至 1000000 之间的非零整数")
         }
         val normalizedReason = reason.trim()
         if (normalizedReason.isEmpty() || normalizedReason.length > 500) throw ParamErrorException("调账原因必须为 1 至 500 个字符")
         if (operatorId <= 0) throw ParamErrorException("调账操作人必须为有效管理员 ID")
+        if (operationKey.isBlank() || operationKey.length > 128) {
+            throw ParamErrorException("Idempotency-Key 必须为 1 至 128 个字符，不能只含空白")
+        }
         val distinctIds = variantIds.distinct().sorted()
         if (distinctIds.isEmpty()) return emptyMap()
         if (distinctIds.size > 100) throw ParamErrorException("一次最多调整 100 个 SKU")
+        adminAccessService.requireAdminForUpdate(operatorId)
+        // The completed event and its audit rows commit together. The stable JSON prefix scopes lookup to this request key.
+        val payloadPrefix = """{"operationKey":${stockOperationMapper.writeValueAsString(operationKey)},"""
+        val committed = outboxRepository.findCommittedStockAdjustment(operatorId, payloadPrefix)
+        if (committed != null) {
+            val payload = stockOperationMapper.readTree(committed.payload)
+            val adjustmentIds: List<Long> = stockOperationMapper.readValue(payload.required("adjustmentIds").toString())
+            val recorded = stockAdjustmentRepository.findAllById(adjustmentIds).sortedBy { it.variantId }
+            check(recorded.isNotEmpty() && recorded.size == adjustmentIds.size) { "库存调账幂等记录缺少对应流水" }
+            if (recorded.map { it.variantId } != distinctIds || recorded.any { it.adjustment != adjustment || it.reason != normalizedReason }) {
+                throw IdempotencyConflictException()
+            }
+            return recorded.associate { it.variantId to it.stockAfter }
+        }
         val productIds = distinctIds.map {
-            variantRepository.findProductIdById(it) ?: throw ParamErrorException("包含不存在的 SKU")
+            variantRepository.findProductIdById(it) ?: if (allowMissingVariant) {
+                return emptyMap()
+            } else {
+                throw ParamErrorException("包含不存在的 SKU")
+            }
         }.distinct().sorted()
         val products = productRepository.findAllByIdForUpdate(productIds)
         if (products.size != productIds.size) throw ParamErrorException("包含不存在的商品")
         if (products.any { it.deletedAt != null }) throw ParamErrorException("已删除商品不能调整库存")
         val variants = variantRepository.findAllByIdForUpdate(distinctIds)
-        if (variants.size != distinctIds.size) throw ParamErrorException("包含不存在的 SKU")
+        if (variants.size != distinctIds.size) {
+            if (allowMissingVariant) return emptyMap()
+            throw ParamErrorException("包含不存在的 SKU")
+        }
+        val reserved = if (adjustment > 0) {
+            orderItemRepository.findPotentialRestockQuantities(distinctIds).associate { it.variantId to it.quantity }
+        } else {
+            emptyMap()
+        }
         val adjustments = variants.map { variant ->
             val after = variant.warehouseVolume.toLong() + adjustment
             if (after !in 0L..Int.MAX_VALUE.toLong()) throw ParamErrorException("库存不足或已达到上限")
+            if (adjustment > 0 && (reserved[variant.id] ?: 0L) > Int.MAX_VALUE.toLong() - after) {
+                throw ParamErrorException("调整后库存与尚可回库的订单数量合计不能超过 ${Int.MAX_VALUE}")
+            }
             ProductStockAdjustment(
                 variantId = requireNotNull(variant.id),
                 operatorId = operatorId,
@@ -285,12 +345,33 @@ class AdminProductServiceImpl(
         variants.zip(adjustments).forEach { (variant, entry) -> variant.warehouseVolume = entry.stockAfter }
         products.forEach(Product::markUpdated)
         variantRepository.saveAllAndFlush(variants)
-        stockAdjustmentRepository.saveAllAndFlush(adjustments)
+        val saved = stockAdjustmentRepository.saveAllAndFlush(adjustments)
+        val adjustmentIds = stockOperationMapper.writeValueAsString(saved.map { requireNotNull(it.id) })
+        outboxRepository.save(
+            OutboxEvent(
+                aggregateType = "ADMIN_INVENTORY",
+                aggregateId = operatorId,
+                eventType = "STOCK_ADJUSTMENT_COMMITTED",
+                payload = """${payloadPrefix}"adjustmentIds":$adjustmentIds}""",
+                status = OutboxEvent.Status.ACKNOWLEDGED,
+                acknowledgedAt = Instant.now(),
+            ),
+        )
         return adjustments.associate { it.variantId to it.stockAfter }
     }
 
     override fun listStockAdjustments(variantId: Long, page: Int, size: Int): Page<ProductStockAdjustment> {
         if (variantId <= 0 || page < 0 || size !in 1..100) throw ParamErrorException("SKU ID 必须大于 0，页码不能小于 0，每页数量为 1 至 100")
         return stockAdjustmentRepository.findAllByVariantIdOrderByCreatedAtDescIdDesc(variantId, PageRequest.of(page, size))
+    }
+
+    override fun listOrderStockMovements(variantId: Long, page: Int, size: Int): Page<OrderStockMovement> {
+        if (variantId <= 0 || page < 0 || size !in 1..100) throw ParamErrorException("SKU ID 必须大于 0，页码不能小于 0，每页数量为 1 至 100")
+        return outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventTypeOrderByCreatedAtDescIdDesc(
+            OrderStockMovement.AGGREGATE_TYPE,
+            variantId,
+            OrderStockMovement.EVENT_TYPE,
+            PageRequest.of(page, size),
+        ).map(OrderStockMovement::from)
     }
 }

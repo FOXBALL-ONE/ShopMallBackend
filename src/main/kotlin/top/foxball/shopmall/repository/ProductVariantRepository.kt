@@ -64,7 +64,8 @@ interface ProductVariantRepository : JpaRepository<ProductVariant, Long> {
             "sum(case when v.status = :activeStatus then 1 else 0 end) as activeVariantCount, " +
             "min(v.price) as minimumPrice, sum(v.warehouseVolume) as totalStock, " +
             "sum(v.salesVolume) as totalSales, " +
-            "sum(case when v.warehouseVolume <= :lowStockThreshold then 1 else 0 end) as lowStockVariantCount " +
+            "sum(case when v.product.status = 'ACTIVE' and v.product.deletedAt is null " +
+            "and v.status = :activeStatus and v.warehouseVolume <= :lowStockThreshold then 1 else 0 end) as lowStockVariantCount " +
             "from ProductVariant v where v.product.id in :productIds group by v.product.id",
     )
     fun findListAggregatesByProductIds(
@@ -121,7 +122,11 @@ interface ProductVariantRepository : JpaRepository<ProductVariant, Long> {
 
     fun countByProduct_Id(productId: Long): Long
 
-    fun countByStatusAndWarehouseVolumeLessThanEqual(status: ProductVariant.Status, warehouseVolume: Int): Long
+    @Query(
+        "select count(distinct v.product.id) from ProductVariant v where v.product.status = 'ACTIVE' " +
+            "and v.product.deletedAt is null and v.status = 'ACTIVE' and v.warehouseVolume <= :threshold",
+    )
+    fun countListedProductsWithLowStock(@Param("threshold") threshold: Int): Long
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query(
@@ -135,8 +140,15 @@ interface ProductVariantRepository : JpaRepository<ProductVariant, Long> {
     ): Int
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
-    @Query("update ProductVariant v set v.warehouseVolume = v.warehouseVolume + :quantity where v.id = :variantId")
-    fun restock(@Param("variantId") variantId: Long, @Param("quantity") quantity: Int): Int
+    @Query(
+        "update ProductVariant v set v.warehouseVolume = v.warehouseVolume + :quantity " +
+            "where v.id = :variantId and :quantity > 0 and v.warehouseVolume <= :upperBound",
+    )
+    fun restock(
+        @Param("variantId") variantId: Long,
+        @Param("quantity") quantity: Int,
+        @Param("upperBound") upperBound: Int = Int.MAX_VALUE - quantity,
+    ): Int
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("update ProductVariant v set v.salesVolume = v.salesVolume + :quantity where v.id = :variantId")

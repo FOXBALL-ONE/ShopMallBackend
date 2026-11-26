@@ -92,6 +92,7 @@ class GlobalExceptionHandler {
     fun onBusinessException(ex: BusinessException): ResponseEntity<Response> {
         val error = when {
             ex is CheckoutQuoteConflictException -> "CHECKOUT_QUOTE_INVALID"
+            ex is OrderSubmissionRejectedException -> "ORDER_SUBMISSION_REJECTED"
             ex is IdempotencyKeyInvalidException -> "ORDER_IDEMPOTENCY_KEY_INVALID"
             ex is IdempotencyConflictException &&
                 ex.message == IdempotencyConflictException.REQUEST_MISMATCH_MESSAGE -> "IDEMPOTENCY_KEY_MISMATCH"

@@ -33,7 +33,7 @@ class AdminDashboardController(
     @GetMapping("/summary")
     fun getSummary(
         @AuthenticationPrincipal adminId: Long,
-        @RequestParam("low_stock_threshold", defaultValue = "10") @Min(0) @Max(10000) lowStockThreshold: Int,
+        @RequestParam("low_stock_threshold", defaultValue = "10") @Min(0) @Max(1_000_000) lowStockThreshold: Int,
     ): ResponseEntity<Response> {
         data class OrderData(
             @param:JsonProperty("pending_payment") val pendingPayment: Long,

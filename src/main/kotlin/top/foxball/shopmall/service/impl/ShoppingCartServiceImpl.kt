@@ -66,15 +66,17 @@ class ShoppingCartServiceImpl(
     }
 
     @Transactional
-    override fun removeItem(customerId: Long, itemId: Long): ShoppingCartView? {
+    override fun removeItem(customerId: Long, itemId: Long, expectedQuantity: Int?): ShoppingCartView? {
+        if (expectedQuantity != null && expectedQuantity < 1) throw ParamErrorException("预期商品数量必须是正整数")
         val cart = shoppingCartRepository.findByCustomerIdForUpdate(customerId) ?: run {
             requireItemOwner(customerId, itemId)
-            return null
+            return if (expectedQuantity == null) null else emptyCart(customerId)
         }
         val item = cart.items.firstOrNull { it.id == itemId } ?: run {
             requireItemOwner(customerId, itemId)
-            return null
+            return if (expectedQuantity == null) null else toView(cart)
         }
+        if (expectedQuantity != null && item.quantity != expectedQuantity) return toView(cart)
         cart.remove(item)
         return toView(shoppingCartRepository.saveAndFlush(cart))
     }

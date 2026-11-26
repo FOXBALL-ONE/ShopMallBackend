@@ -275,6 +275,12 @@ export interface CustomerPaymentOption {
   payment_provider: CustomerPaymentProvider
 }
 
+export interface CustomerOrderQuoteItem extends Pick<CustomerOrderItem, 'variant_id' | 'quantity' | 'unit_price' | 'line_total' | 'sku'> {
+  color: string
+  size: string | null
+  variant_attributes: CustomerVariantAttribute[]
+}
+
 export interface CustomerOrderQuote extends CustomerPaymentOption {
   quote_id: string
   items_subtotal: NullableNumber
@@ -284,7 +290,7 @@ export interface CustomerOrderQuote extends CustomerPaymentOption {
   total_amount: NullableNumber
   expires_at: string
   available_options: CustomerPaymentOption[]
-  items: Array<Pick<CustomerOrderItem, 'variant_id' | 'quantity' | 'unit_price' | 'line_total'>>
+  items: CustomerOrderQuoteItem[]
 }
 
 export interface CustomerPlaceOrderInput extends CustomerOrderSelection {

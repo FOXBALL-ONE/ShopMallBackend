@@ -124,8 +124,9 @@ export function useCustomerAccountApi() {
       return http.put<CustomerCart, { quantity: number }>(`/cart/items/${itemId}`, { quantity })
     },
 
-    removeCartItem(itemId: number) {
-      return http.delete<CustomerCart>(`/cart/items/${itemId}`)
+    removeCartItem(itemId: number, expectedQuantity?: number) {
+      return http.delete<CustomerCart>(`/cart/items/${itemId}`,
+        expectedQuantity === undefined ? undefined : { expected_quantity: expectedQuantity })
     },
 
     clearCart() {

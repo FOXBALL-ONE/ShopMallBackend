@@ -4,7 +4,6 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.Product
-import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
@@ -62,10 +61,7 @@ class AdminDashboardServiceImpl(
             activeProducts = productRepository.countByStatusAndDeletedAtIsNull(Product.Status.ACTIVE),
             inactiveProducts = productRepository.countByStatusAndDeletedAtIsNull(Product.Status.INACTIVE),
             deletedProducts = productRepository.countByDeletedAtIsNotNull(),
-            lowStockProducts = variantRepository.countByStatusAndWarehouseVolumeLessThanEqual(
-                ProductVariant.Status.ACTIVE,
-                lowStockThreshold,
-            ),
+            lowStockProducts = variantRepository.countListedProductsWithLowStock(lowStockThreshold),
         )
     }
 

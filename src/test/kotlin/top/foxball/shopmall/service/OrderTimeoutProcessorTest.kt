@@ -27,7 +27,6 @@ import java.time.ZoneOffset
 import java.util.Optional
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 
 class OrderTimeoutProcessorTest {
     private val orderRepository = mock(OrderRepository::class.java)
@@ -70,6 +69,7 @@ class OrderTimeoutProcessorTest {
         verify(orderRepository).markExpiredUnpaidCancelled(10, clock.instant(), "PAYMENT_TIMEOUT")
         verify(productVariantRepository).restock(3, 2)
         verify(paymentService).cancelOrRefund(order, "timeout-refund")
+        verify(eventPublisher).recordStockMovement("ORDER-10", 3, 2, OrderStockMovementKind.ORDER_TIMEOUT)
         verify(eventPublisher).publishInTx("ORDER", 10, "TIMEOUT", "{\"orderId\":10}")
         verify(eventPublisher).publishInTx("ORDER", 10, "CANCELLED", "{\"orderId\":10}")
         verifyNoMoreInteractions(productVariantRepository, paymentService, eventPublisher)
@@ -215,6 +215,7 @@ class OrderTimeoutProcessorTest {
         verify(productVariantRepository).restock(4, 1)
         verify(checkoutGuard, times(3)).canRelease(11, null, "pi_11")
         verify(paymentService).cancelOrRefund(order, "timeout-refund")
+        verify(eventPublisher).recordStockMovement("ORDER-11", 4, 1, OrderStockMovementKind.ORDER_TIMEOUT)
         verify(eventPublisher).publishInTx("ORDER", 11, "TIMEOUT", "{\"orderId\":11}")
         verify(eventPublisher).publishInTx("ORDER", 11, "CANCELLED", "{\"orderId\":11}")
         verifyNoMoreInteractions(itemRepository, productVariantRepository, paymentService, eventPublisher)
@@ -273,18 +274,21 @@ class OrderTimeoutProcessorTest {
     }
 
     @Test
-    fun `failed restock aborts before publishing timeout or scheduling compensation`() {
+    fun `failed restock records a review and completes timeout`() {
         val order = OrderEntity(id = 11, orderNo = "ORDER-11", expiresAt = clock.instant().minusSeconds(1))
+        val item = OrderItem(productId = 40, variantId = 4, sku = "TIMEOUT-4", quantity = 1)
         `when`(orderRepository.lockById(11)).thenReturn(order)
         `when`(orderRepository.markExpiredUnpaidCancelled(11, clock.instant(), "PAYMENT_TIMEOUT")).thenReturn(1)
         `when`(itemRepository.findAllByOrder_IdOrderByVariantIdAsc(11)).thenReturn(
-            listOf(OrderItem(productId = 40, variantId = 4, sku = "TIMEOUT-4", quantity = 1)),
+            listOf(item),
         )
         `when`(productVariantRepository.restock(4, 1)).thenReturn(0)
 
-        val failure = assertFailsWith<IllegalStateException> { processor.cancelExpired(11) }
+        processor.cancelExpired(11)
 
-        assertEquals("Unable to restock expired order SKU: 4", failure.message)
-        verifyNoInteractions(paymentService, eventPublisher)
+        verify(eventPublisher).recordRestockReview(order, item)
+        verify(eventPublisher).publishInTx("ORDER", 11, "TIMEOUT", """{"orderId":11}""")
+        verify(eventPublisher).publishInTx("ORDER", 11, "CANCELLED", """{"orderId":11}""")
+        verify(paymentService).cancelOrRefund(order, "timeout-refund")
     }
 }

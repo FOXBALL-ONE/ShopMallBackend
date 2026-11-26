@@ -33,6 +33,7 @@ const sourceOrderId = computed(() => {
 })
 const resolvingInventory = computed(() => retryTask.value?.event_type === 'PAYMENT_INVENTORY_REVIEW')
 const actionLabel = computed(() => resolvingInventory.value ? '确认处理' : '重试')
+const CARRIER_CUSTODY_ERROR = 'PAYMENT_INVENTORY_CARRIER_CUSTODY_UNCONFIRMED'
 const inventoryOperationLabels: Record<string, string> = {
   RESTOCK: '回补库存',
   INCREMENT_SALES: '增加销量',
@@ -67,12 +68,20 @@ function errorMessage(error: unknown): string {
 }
 
 function canRetryTask(task: PaymentTask): boolean {
-  return task.event_type !== 'PAYMENT_INVENTORY_REVIEW' && task.event_type !== 'PAYMENT_DISPUTE'
+  return task.last_error_code !== CARRIER_CUSTODY_ERROR
+    && task.event_type !== 'PAYMENT_INVENTORY_REVIEW' && task.event_type !== 'PAYMENT_DISPUTE'
     && (task.status === 'NEEDS_REPLAY' || task.status === 'DEAD')
 }
 
 function canResolveTask(task: PaymentTask): boolean {
   return task.event_type === 'PAYMENT_INVENTORY_REVIEW' && task.status === 'NEEDS_REPLAY'
+}
+
+function inventoryReviewGuidance(task: PaymentTask): string {
+  if (task.last_error_code === CARRIER_CUSTODY_ERROR) {
+    return '承运商交回情况尚未确认。请核对对应 SKU 和数量，确认货品实际在库后再进行库存调账，随后填写核查结果和处理记录并结案。'
+  }
+  return '请先核查订单与实际库存，并完成所需调整。填写处理结果后关闭任务。'
 }
 
 function statusTagType(value: PaymentTaskStatus): TagProps['type'] {
@@ -220,6 +229,7 @@ const columns: DataTableColumns<PaymentTask> = [
         return h('div', [
           h('div', `${inventoryOperationLabels[inventory.operation] ?? inventory.operation} × ${inventory.quantity} · SKU ID ${inventory.variant_id}`),
           h('div', `订单 ID ${inventory.order_id} · 订单行 ID ${inventory.order_item_id ?? '—'}`),
+          canResolveTask(row) && row.last_error_code === CARRIER_CUSTODY_ERROR ? h('div', inventoryReviewGuidance(row)) : null,
           row.resolved_at || row.resolved_by != null
             ? h('div', `处理时间 ${row.resolved_at ?? '—'} · 管理员 ID ${row.resolved_by ?? '—'}`)
             : null,
@@ -387,7 +397,7 @@ watch(sourceOrderId, () => {
     >
       <NSpace v-if="retryTask" vertical :size="16">
         <NAlert v-if="resolvingInventory" type="warning" :bordered="false">
-          请先核查订单与实际库存，并完成所需调整。填写处理结果后关闭任务。
+          {{ inventoryReviewGuidance(retryTask) }}
         </NAlert>
         <NAlert v-else type="warning" :bordered="false">
           重新安排任务 #{{ retryTask.id }}（{{ retryTask.event_type }}）。

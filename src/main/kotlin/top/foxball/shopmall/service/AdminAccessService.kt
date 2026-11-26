@@ -3,6 +3,7 @@ package top.foxball.shopmall.service
 import org.springframework.stereotype.Service
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
+import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.repository.UserRepository
 
@@ -14,6 +15,13 @@ class AdminAccessService(
     /** 要求指定用户具有管理员角色，否则拒绝访问。 */
     fun requireAdmin(userId: Long) {
         if (!isAdmin(userId)) {
+            throw ForbiddenException("仅管理员可以执行此操作")
+        }
+    }
+
+    /** 在同一事务内按管理员串行化库存调整，并在获得锁后验证权限。 */
+    fun requireAdminForUpdate(userId: Long) {
+        if (userRepository.findByIdForUpdate(userId)?.isActiveAdmin() != true) {
             throw ForbiddenException("仅管理员可以执行此操作")
         }
     }
@@ -38,7 +46,7 @@ class AdminAccessService(
 
     /** 判断指定用户是否是允许登录且状态正常的管理员。 */
     fun isAdmin(userId: Long): Boolean =
-        userRepository.findById(userId).orElse(null)?.let { user ->
-            user.role == Role.ADMIN && user.enabled && user.status == Status.ACTIVE
-        } == true
+        userRepository.findById(userId).orElse(null)?.isActiveAdmin() == true
+
+    private fun User.isActiveAdmin(): Boolean = role == Role.ADMIN && enabled && status == Status.ACTIVE
 }

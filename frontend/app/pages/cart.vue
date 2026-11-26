@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import type { CustomerCartItem, CustomerProfile } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
-import { customerCartQuantityTarget } from '~/utils/customer-display'
+import { customerCartQuantityTarget, customerCartItemVariant, customerCartItemPurchasable } from '~/utils/customer-display'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -32,14 +32,14 @@ const cartLabel = computed(() => {
   const count = cart.value?.total_quantity || 0
   return t('cartPage.pieces', count)
 })
-const subtotalLabel = computed(() => formatMoney(cart.value?.subtotal, currency))
+const subtotalLabel = computed(() => formatMoney(customerCart.selectedSubtotal.value, currency))
 
 function isPurchasable(item: CustomerCartItem) {
-  return Boolean(item.purchasable && item.stock > 0 && item.quantity <= item.stock)
+  return customerCartItemPurchasable(item)
 }
 
 function itemVariant(item: CustomerCartItem) {
-  return [item.color, item.size || item.top_size, item.bottom_size].filter(Boolean).join(' · ')
+  return customerCartItemVariant(item, { color: t('productDetail.color'), size: t('productDetail.size') })
 }
 
 function maxQuantity(item: CustomerCartItem) {
@@ -188,6 +188,10 @@ onMounted(() => {
                 <span v-else>P°</span>
               </NuxtLink>
               <div class="cart-item-copy">
+                <label class="cart-item-selection">
+                  <input type="checkbox" :checked="!customerCart.pendingCleanupIds.value.has(item.id) && customerCart.selectedItemIds.value?.includes(item.id)" :disabled="customerCart.isBusy.value || !isPurchasable(item) || customerCart.pendingCleanupIds.value.has(item.id)" @change="customerCart.selectItem(item.id, ($event.target as HTMLInputElement).checked)">
+                  {{ t(customerCart.pendingCleanupIds.value.has(item.id) ? 'cartPage.orderedItem' : 'cartPage.selectItem') }}
+                </label>
                 <span class="cart-item-type">{{ item.product_type || t('cartPage.productFallback') }}</span>
                 <NuxtLink :to="`/product/${item.product_id}`">
                   <h3>{{ item.name }}</h3>
@@ -201,9 +205,9 @@ onMounted(() => {
                 <strong>{{ formatMoney(item.line_total, currency) }}</strong>
               </div>
               <div class="quantity-control" :class="{ disabled: !isPurchasable(item) && !canDecreaseQuantity(item) || busyItemId === item.id }">
-                <button type="button" :disabled="!canDecreaseQuantity(item) || busyItemId === item.id" :aria-label="t('cartPage.decrease')" @click="updateQuantity(item, item.quantity - 1)"><UIcon name="i-lucide-minus" /></button>
+                <button type="button" :disabled="!canDecreaseQuantity(item) || busyItemId === item.id || customerCart.pendingCleanupIds.value.has(item.id)" :aria-label="t('cartPage.decrease')" @click="updateQuantity(item, item.quantity - 1)"><UIcon name="i-lucide-minus" /></button>
                 <span>{{ busyItemId === item.id ? '…' : item.quantity }}</span>
-                <button type="button" :disabled="customerCartQuantityTarget(item, item.quantity + 1) === null || busyItemId === item.id || item.quantity >= maxQuantity(item)" :aria-label="t('cartPage.increase')" @click="updateQuantity(item, item.quantity + 1)"><UIcon name="i-lucide-plus" /></button>
+                <button type="button" :disabled="customerCartQuantityTarget(item, item.quantity + 1) === null || busyItemId === item.id || item.quantity >= maxQuantity(item) || customerCart.pendingCleanupIds.value.has(item.id)" :aria-label="t('cartPage.increase')" @click="updateQuantity(item, item.quantity + 1)"><UIcon name="i-lucide-plus" /></button>
               </div>
               <button class="cart-remove" type="button" :disabled="busyItemId === item.id" :aria-label="t('cartPage.remove')" @click="removeItem(item)">
                 <UIcon :name="busyItemId === item.id ? 'i-lucide-loader-circle' : 'i-lucide-x'" :class="{ 'is-spinning': busyItemId === item.id }" />
@@ -228,16 +232,17 @@ onMounted(() => {
             <p class="panel-kicker">{{ t('cartPage.summarySection') }}</p>
             <h2>{{ t('cartPage.almostYours') }}</h2>
             <div class="summary-lines">
-              <div><span>{{ t('cartPage.piecesLabel') }}</span><strong>{{ cart?.total_quantity || 0 }}</strong></div>
+              <div><span>{{ t('cartPage.selectedItems') }}</span><strong>{{ customerCart.selectedItems.value.length }} / {{ cartItems.length }}</strong></div>
               <div><span>{{ t('cartPage.subtotal') }}</span><strong>{{ subtotalLabel }}</strong></div>
               <div><span>{{ t('cartPage.shipping') }}</span><strong>{{ t('cartPage.shippingNext') }}</strong></div>
             </div>
             <div class="summary-total"><span>{{ t('cartPage.estimatedTotal') }}</span><strong>{{ subtotalLabel }}</strong></div>
+            <p v-if="customerCart.selectedItems.value.length > 10" class="cart-warning" role="status">{{ t('checkoutPage.lineLimit') }}</p>
             <NuxtLink
               class="store-button summary-button"
-              :class="{ disabled: unavailableItems.length > 0 }"
-              :to="unavailableItems.length ? '/cart' : '/checkout'"
-              :aria-disabled="unavailableItems.length > 0"
+              :class="{ disabled: !customerCart.canCheckout.value }"
+              :to="customerCart.canCheckout.value ? '/checkout' : '/cart'"
+              :aria-disabled="!customerCart.canCheckout.value"
             >
               <UIcon name="i-lucide-lock-keyhole" /> {{ t('cartPage.secureCheckout') }}
             </NuxtLink>
@@ -262,6 +267,8 @@ onMounted(() => {
   </CustomerAccountShell>
 </template>
 <style scoped>
+.cart-item-selection { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; cursor: pointer; }
+.cart-item-selection input { width: 16px; height: 16px; accent-color: var(--store-ink, #241d21); }
 .cart-loading { display: grid; grid-template-columns: minmax(0,1.4fr) minmax(260px,.7fr); gap: 18px; }
 .cart-loading-main,
 .cart-loading-side { position: relative; min-height: 500px; overflow: hidden; border: 1px solid rgba(36,29,33,.08); background: rgba(255,255,255,.52); }

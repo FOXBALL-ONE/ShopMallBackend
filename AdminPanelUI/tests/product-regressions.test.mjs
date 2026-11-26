@@ -19,9 +19,14 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Execute the real setup/API code with Vue reactivity and deferred HTTP responses.
 // No Nuxt server, browser, database, or network is needed.
-function load(relative, { api = {}, props = {}, http = {}, expose = '', emit = () => {} } = {}) {
+function load(relative, {
+  api = {}, props = {}, http = {}, cookies = {}, sessionStorage = { getItem: () => null, removeItem() {} },
+  localStorage = memoryStore(), navigator = lockManager(), query = {}, expose = '', emit = () => {},
+  fetch, confirm = () => {},
+} = {}) {
   let source = readFileSync(new URL(relative, root), 'utf8')
   if (relative.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
+  source = source.replaceAll('import.meta.client', 'true').replaceAll('import.meta.server', 'false')
   const code = ts.transpileModule(`${source}\n${expose ? `exports.exposed = { ${expose} };` : ''}`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText
@@ -30,15 +35,18 @@ function load(relative, { api = {}, props = {}, http = {}, expose = '', emit = (
   const scope = vue.effectScope()
   const exports = {}
   const context = {
-    exports, FormData, File, console, setTimeout, clearTimeout,
+    exports, FormData, File, Headers, atob, console, crypto: globalThis.crypto, setTimeout, clearTimeout, sessionStorage, localStorage, navigator,
     ...vue, onMounted: () => {}, onBeforeUnmount: () => {},
     defineProps: () => props, defineEmits: () => emit, defineModel: () => props.model,
     definePageMeta: () => {}, useProductApi: () => api,
+    useRoute: () => ({ query }), createError: error => Object.assign(new Error(error.statusMessage), error),
     useRuntimeConfig: () => ({ public: {} }), useHttp: () => http,
+    useCookie: name => cookies[name] ?? vue.ref(null),
     useDeleteConfirmation: () => ({ confirmDeleteRequest() {} }),
     require: name => {
       if (name === 'vue') return { ...vue, onMounted: () => {}, onBeforeUnmount: () => {} }
-      if (name === 'naive-ui') return { useMessage: () => message }
+      if (name === 'naive-ui') return { useMessage: () => message, useDialog: () => ({ warning: confirm }), createDiscreteApi: () => ({ message }) }
+      if (name === 'ofetch') return { createFetch: () => fetch }
       if (name === '@lucide/vue') return {}
       if (name.startsWith('~/')) return load(`${name.slice(2)}.ts`).exports
       throw new Error(`Unexpected import: ${name}`)
@@ -46,6 +54,24 @@ function load(relative, { api = {}, props = {}, http = {}, expose = '', emit = (
   }
   scope.run(() => vm.runInNewContext(code, context, { filename: fileURLToPath(new URL(relative, root)) }))
   return { ...exports.exposed, exports, messages, stop: () => scope.stop() }
+}
+
+function lockManager() {
+  const locks = new Map()
+  return { locks: { request(key, perform) {
+    const done = (locks.get(key) ?? Promise.resolve()).then(perform)
+    locks.set(key, done.catch(() => {}))
+    return done
+  } } }
+}
+
+function memoryStore() {
+  const storage = new Map()
+  return {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  }
 }
 
 test('late edit detail cannot replace an already opened create form', async t => {
@@ -128,7 +154,7 @@ function drawer(options = {}) {
     ...load('components/ProductFormDrawer.vue', {
       ...options, props, emit: (...args) => emitted.push(args),
       api: { getProductTypeDefinitions: async () => [], ...options.api },
-      expose: 'model, attributeValues, definitions, submit, formRef, formTarget, formSession, submitting, versionConflict, pendingUploads, definitionsReady, definitionsError, definitionsLoading, loadDefinitions, validateDynamicFields, uploadImage, uploadVideo',
+      expose: 'model, attributeValues, definitions, submit, requestClose, formRef, formTarget, formSession, submitting, versionConflict, reloadConflictingProduct, conflictingFields, conflictDraft, pendingUploads, definitionsReady, definitionsError, definitionsLoading, loadDefinitions, validateDynamicFields, uploadImage, uploadVideo',
     }),
     props, emitted,
   }
@@ -259,13 +285,14 @@ test('form save uses its original ID/version and retains disabled product and SK
   assert.deepEqual(plain(saved.input.variants[0].attributes), [{ code: 'old_sku', value: ' 1.2300 ' }])
 })
 
-test('409 preserves the edit draft and blocks resubmission until the latest detail is reopened', async t => {
+test('an inventory version conflict keeps the draft and updates the baseline without overwriting remote edits', async t => {
   const attempts = []
   const form = drawer({
     props: { product: product() },
     api: {
+      getProduct: async () => product({ version: 5, description: '后台最新描述' }),
       updateProduct: async (id, input) => {
-        attempts.push({ id, version: input.version, name: input.name })
+        attempts.push({ id, version: input.version, name: input.name, description: input.description })
         if (attempts.length === 1) throw { statusCode: 409 }
       },
     },
@@ -279,16 +306,109 @@ test('409 preserves the edit draft and blocks resubmission until the latest deta
   assert.equal(form.submitting.value, false)
   assert.deepEqual(form.emitted, [])
   await form.submit()
-  assert.deepEqual(attempts, [{ id: 7, version: 4, name: '保留草稿' }])
+  assert.deepEqual(attempts, [{ id: 7, version: 4, name: '保留草稿', description: null }])
 
-  form.props.open = false
-  form.props.product = product({ version: 5, name: '最新详情' })
-  form.props.open = true
+  await form.reloadConflictingProduct()
   await tick()
   assert.equal(form.versionConflict.value, false)
   await form.submit()
-  assert.deepEqual(attempts[1], { id: 7, version: 5, name: '最新详情' })
+  assert.deepEqual(attempts[1], { id: 7, version: 5, name: '保留草稿', description: '后台最新描述' })
   assert.deepEqual(form.emitted, [['submitted'], ['update:open', false]])
+})
+
+test('a conflicting field starts with the latest edit and retains the previous draft for comparison', async t => {
+  const form = drawer({
+    props: { product: product() },
+    api: {
+      getProduct: async () => product({ version: 5, name: '后台新名称' }),
+      updateProduct: async () => { throw { statusCode: 409 } },
+    },
+  })
+  t.after(form.stop)
+  await tick()
+  form.model.name = '我的草稿名称'
+  await form.submit()
+  await form.reloadConflictingProduct()
+  assert.equal(form.model.name, '后台新名称')
+  assert.deepEqual(plain(form.conflictingFields.value), ['商品名称'])
+  assert.match(form.conflictDraft.value, /我的草稿名称/)
+})
+
+test('closing a conflicting draft requires confirmation, and repeated conflicts keep prior drafts', async t => {
+  const confirmations = []
+  let version = 4
+  const form = drawer({
+    props: { product: product() },
+    confirm: options => confirmations.push(options),
+    api: {
+      getProduct: async () => product({ version: ++version, name: `后台第 ${version} 版`, variants: [variant({ id: 10, warehouseVolume: version + 2 })] }),
+      updateProduct: async () => { throw { statusCode: 409 } },
+    },
+  })
+  t.after(form.stop)
+  await tick()
+  form.model.name = '一次草稿'
+  await form.submit()
+  form.requestClose()
+  assert.equal(confirmations.length, 1)
+  assert.deepEqual(form.emitted, [])
+  await form.reloadConflictingProduct()
+  form.model.name = '二次草稿'
+  await form.submit()
+  await form.reloadConflictingProduct()
+  assert.match(form.conflictDraft.value, /一次草稿/)
+  assert.match(form.conflictDraft.value, /二次草稿/)
+  assert.equal(form.model.name, '后台第 6 版')
+  assert.equal(form.model.variants[0].warehouseVolume, '8')
+  form.requestClose()
+  confirmations[1].onPositiveClick()
+  assert.deepEqual(form.emitted, [['update:open', false]])
+})
+
+test('a different product type leaves the conflicted draft intact and blocks saving the old schema', async t => {
+  let attempts = 0
+  const form = drawer({
+    props: { product: product() },
+    api: {
+      getProduct: async () => product({ version: 5, productTypeId: 2, name: '最新商品' }),
+      updateProduct: async () => { attempts++; throw { statusCode: 409 } },
+    },
+  })
+  t.after(form.stop)
+  await tick()
+  form.model.name = '旧类型草稿'
+  await form.submit()
+  await form.reloadConflictingProduct()
+  await form.submit()
+  assert.equal(attempts, 1)
+  assert.equal(form.versionConflict.value, true)
+  assert.equal(form.model.name, '旧类型草稿')
+  assert.match(form.messages.at(-1), /商品类型已变化/)
+})
+
+test('dashboard low-stock query is applied, bounded and preserved during rejected filter input', async t => {
+  const calls = []
+  const page = load('pages/products/index.vue', {
+    query: { low_stock: 'true', low_stock_threshold: '0' },
+    api: { listProducts: async query => {
+      calls.push(plain(query))
+      return { list: [product()], pagination: { totalItems: 1, totalPages: 1 } }
+    } },
+    expose: 'filters, search, pagination, products, appliedLowStockThreshold',
+  })
+  t.after(page.stop)
+  await page.search()
+  assert.equal(calls[0].low_stock, true)
+  assert.equal(calls[0].low_stock_threshold, 0)
+  assert.equal(calls[0].status, 'ACTIVE')
+  assert.equal(calls[0].deleted, false)
+  page.filters.lowStockThreshold = '1000001'
+  await page.search()
+  assert.equal(calls.length, 1)
+  assert.equal(page.products.value.length, 1)
+  assert.equal(page.pagination.totalItems, 1)
+  assert.match(page.messages.at(-1), /0 至 1000000/)
+  assert.equal(page.appliedLowStockThreshold.value, 0)
 })
 
 test('a late 409 from a previous edit cannot block the current drawer', async t => {
@@ -431,7 +551,8 @@ test('pure numeric rules preserve Long and arbitrary decimal precision without N
   assert.equal(tools.fixedPrice('00000001.2'), '1.20')
   assert.equal(tools.fixedPrice('99999999.99'), '99999999.99')
   for (const invalid of ['0', '0.00', '1.005', '100000000', '1e2', '-1']) assert.equal(tools.validPrice(invalid), false)
-  assert.equal(tools.validMaterialPercentages(['33.333333333333333333', '66.666666666666666667']), true)
+  assert.equal(tools.validMaterialPercentages(['33.33', '66.67']), true)
+  assert.equal(tools.validMaterialPercentages(['33.333333333333333333', '66.666666666666666667']), false)
   assert.equal(tools.validMaterialPercentages(['99.999999999999999999']), false)
   assert.equal(tools.validMaterialPercentages(['50.00001', '50']), false)
   assert.equal(tools.validMaterialPercentages(['1e2']), false)
@@ -544,8 +665,26 @@ test('aggregate SKU updates satisfy the required stock field while independent s
   const variants = JSON.parse(calls[0].body.get('variants'))
   assert.equal(variants[0].warehouse_volume, 999)
   assert.equal(variants[1].warehouse_volume, 12)
-  await api.updateVariant(10, variant({ id: 10 }))
+  await api.updateVariant(10, variant({ id: 10, version: 17 }))
   assert.equal(calls[1].body.has('warehouse_volume'), false)
+  assert.equal(calls[1].body.get('version'), '17')
+})
+
+test('independent SKU updates require the loaded aggregate version and return its next version', async () => {
+  const calls = []
+  const next = { variant_id: 10, status: 'ACTIVE', version: 18 }
+  const { exports } = load('composables/useProductApi.ts', {
+    http: { put: async (path, body) => { calls.push({ path, body }); return next } },
+  })
+  const api = exports.useProductApi()
+  for (const version of [undefined, -1, 1.5, Number.NaN]) {
+    assert.throws(() => api.updateVariant(10, variant({ version })), /缺少有效版本/)
+  }
+  assert.equal(calls.length, 0)
+  assert.equal(await api.updateVariant(10, variant({ version: 17 })), next)
+  assert.equal(calls[0].path, '/products/variants/10')
+  assert.equal(calls[0].body.get('version'), '17')
+  assert.equal(calls[0].body.has('warehouse_volume'), false)
 })
 
 test('attribute definition loading distinguishes an empty list from a missing list', async () => {
@@ -585,7 +724,7 @@ test('tag mutations send snake_case without leaking model field names', async ()
   assert.deepEqual(plain(calls), [{ path: '/tags', query }, { path: '/tags/7', query }])
 })
 
-test('stock audit endpoint maps all fields and sends page, size, and adjustment reason', async () => {
+test('stock endpoints send the same operation header for single and batch adjustments', async () => {
   const calls = []
   const { exports } = load('composables/useProductApi.ts', {
     http: {
@@ -593,7 +732,7 @@ test('stock audit endpoint maps all fields and sends page, size, and adjustment 
         calls.push({ path, query })
         return { list: [{ id: 1, variant_id: 10, operator_id: 6, reason: '盘点', adjustment: -2, stock_before: 7, stock_after: 5, created_at: '2026-11-21T10:00:00' }], pagination: { page: 2, size: 10, total_items: 11, total_pages: 2 } }
       },
-      patch: async (path, body) => { calls.push({ path, body }); return { variant_id: 10, adjustment: -2, warehouse_volume: 5 } },
+      patch: async (path, body, options) => { calls.push({ path, body, options }); return { variant_id: 10, adjustment: -2, warehouse_volume: 5 } },
     },
   })
   const api = exports.useProductApi()
@@ -601,30 +740,47 @@ test('stock audit endpoint maps all fields and sends page, size, and adjustment 
   assert.deepEqual(plain(calls[0]), { path: '/products/variants/10/stock-adjustments', query: { page: 2, size: 10 } })
   assert.deepEqual(plain(result.list[0]), { id: 1, variantId: 10, operatorId: 6, reason: '盘点', adjustment: -2, stockBefore: 7, stockAfter: 5, createdAt: '2026-11-21T10:00:00' })
   assert.equal(result.pagination.totalItems, 11)
-  await api.adjustVariantStock(10, -2, ' 盘点 ')
-  assert.equal(calls[1].body.reason, '盘点')
-  await api.adjustVariantStocks([10], 1, ' 入库 ')
-  assert.equal(calls[2].body.reason, '入库')
+  await api.adjustVariantStock(10, -2, ' 盘点 ', 'adjustment-1')
+  assert.deepEqual(plain(calls[1]), {
+    path: '/products/variants/10/stock', body: { adjustment: -2, reason: '盘点' },
+    options: { headers: { 'Idempotency-Key': 'adjustment-1' } },
+  })
+  await api.adjustVariantStocks([10], 1, ' 入库 ', 'adjustment-2')
+  assert.deepEqual(plain(calls[2]), {
+    path: '/products/variants/batch/stock', body: { variant_ids: [10], adjustment: 1, reason: '入库' },
+    options: { headers: { 'Idempotency-Key': 'adjustment-2' } },
+  })
 })
 
 test('stock history ignores old SKU response; adjustment requires reason and refreshes current stock/history', async t => {
   const first = deferred(), second = deferred()
+  const firstProduct = deferred()
+  let productReads = 0
+  let stock = 5
   let adjusted = 0
+  const row = () => product({ variants: [variant({ id: 10, warehouseVolume: 5 }), variant({ id: 20, warehouseVolume: stock })] })
   const page = load('pages/products/index.vue', {
+    cookies: { admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
     api: {
       listStockAdjustments: id => id === 10 ? first.promise : second.promise,
-      adjustVariantStock: async () => { adjusted++; return { warehouseVolume: 8 } },
+      getProduct: async () => ++productReads === 1 ? firstProduct.promise : row(),
+      adjustVariantStock: async () => { adjusted++; stock += 1; return { warehouseVolume: stock } },
       listProducts: async () => ({ list: [], pagination: { totalItems: 0, totalPages: 0 } }),
     },
-    expose: 'openStock, selectedVariantId, stockHistory, stockReason, stockAdjustment, submitStock, selectedVariant',
+    expose: 'openStock, loadStockHistory, selectedVariantId, stockHistory, stockReason, stockAdjustment, submitStock, selectedVariant',
   })
   t.after(page.stop)
-  page.openStock(product({ variants: [variant({ id: 10 }), variant({ id: 20 })] }))
+  const old = row()
+  page.openStock(old)
   page.selectedVariantId.value = 20
+  stock = 7
   second.resolve({ list: [{ id: 200 }], pagination: { totalItems: 1 } })
+  await page.loadStockHistory()
   await tick()
   first.resolve({ list: [{ id: 100 }], pagination: { totalItems: 1 } })
+  firstProduct.resolve(old)
   await tick()
+  assert.equal(page.selectedVariant.value.warehouseVolume, 7)
   assert.equal(page.stockHistory.value[0].id, 200)
   await page.submitStock()
   assert.equal(adjusted, 0)
@@ -641,6 +797,325 @@ test('stock history ignores old SKU response; adjustment requires reason and ref
   assert.equal(adjusted, 1)
   assert.equal(page.selectedVariant.value.warehouseVolume, 8)
   assert.equal(page.stockHistory.value[0].id, 200)
+})
+
+test('stock history failure still renders authoritative current stock and allows a manual adjustment', async t => {
+  let stock = 8
+  const row = stock => product({ variants: [variant({ id: 10, warehouseVolume: stock })] })
+  const page = load('pages/products/index.vue', {
+    api: {
+      getProduct: async () => row(stock),
+      listStockAdjustments: async () => { throw new Error('history unavailable') },
+      adjustVariantStock: async (_id, delta) => { stock += delta; return { warehouseVolume: stock } },
+      listProducts: async () => ({ list: [row(stock)], pagination: { totalItems: 1, totalPages: 1 } }),
+    },
+    cookies: { admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
+    expose: 'openStock, loadStockHistory, selectedVariant, stockHistoryError, stockReason, submitStock',
+  })
+  t.after(page.stop)
+  page.openStock(row(10))
+  await page.loadStockHistory()
+  assert.equal(page.selectedVariant.value.warehouseVolume, 8)
+  assert.match(page.stockHistoryError.value, /history unavailable/)
+  page.stockReason.value = '盘点'
+  await page.submitStock()
+  assert.equal(page.selectedVariant.value.warehouseVolume, 9)
+})
+
+test('reopening and retrying one unconfirmed adjustment reuses its key and reloads current stock', async t => {
+  const calls = []
+  const applied = new Map()
+  let stock = 10
+  const row = () => product({ variants: [variant({ id: 10, warehouseVolume: stock })] })
+  const page = load('pages/products/index.vue', {
+    cookies: { admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
+    api: {
+      getProduct: async () => row(),
+      listStockAdjustments: async () => ({ list: [], pagination: { totalItems: 0 } }),
+      adjustVariantStock: async (id, delta, reason, key) => {
+        calls.push({ id, delta, reason, key })
+        if (applied.has(key)) return { warehouseVolume: applied.get(key) }
+        stock += delta
+        applied.set(key, stock)
+        if (calls.length === 1) throw new Error('response lost after commit')
+        return { warehouseVolume: stock }
+      },
+      listProducts: async () => ({ list: [row()], pagination: { totalItems: 1, totalPages: 1 } }),
+    },
+    expose: 'openStock, loadStockHistory, stockOpen, stockAdjustment, stockReason, pendingStockRequest, submitStock, selectedVariant',
+  })
+  t.after(page.stop)
+  page.openStock(row())
+  await page.loadStockHistory()
+  page.stockAdjustment.value = '5'
+  page.stockReason.value = ' Delivery '
+  await page.submitStock()
+  assert.equal(stock, 15)
+  assert.match(page.messages.at(-1), /结果尚未确认/)
+
+  page.stockOpen.value = false
+  stock = 13
+  page.openStock(row())
+  assert.equal(page.stockReason.value, 'Delivery')
+  assert.equal(page.stockAdjustment.value, '5')
+  await page.submitStock()
+  assert.deepEqual(calls[1], calls[0])
+  assert.ok(calls[0].key.length >= 16)
+  assert.equal(page.selectedVariant.value.warehouseVolume, 13)
+  assert.equal(page.pendingStockRequest.value, undefined)
+
+  page.stockReason.value = 'Delivery'
+  await page.submitStock()
+  assert.notEqual(calls[2].key, calls[0].key)
+  assert.equal(stock, 18)
+})
+
+test('a pending stock operation survives a new tab and stays scoped to the same admin and product', async t => {
+  const storage = new Map()
+  const localStorage = {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  }
+  const adminUser = vue.ref({ id: 99, role: 'ADMIN' })
+  const calls = []
+  const api = {
+    getProduct: async () => product(),
+    listStockAdjustments: async () => ({ list: [], pagination: { totalItems: 0 } }),
+    adjustVariantStock: async (...request) => {
+      calls.push(request)
+      if (calls.length === 1) throw new Error('response lost after commit')
+      return { warehouseVolume: 10 }
+    },
+    listProducts: async () => ({ list: [product()], pagination: { totalItems: 1, totalPages: 1 } }),
+  }
+  const options = {
+    api, localStorage, cookies: { admin_user_info: adminUser },
+    expose: 'openStock, loadStockHistory, stockOpen, stockAdjustment, stockReason, pendingStockRequest, submitStock',
+  }
+  const original = load('pages/products/index.vue', options)
+  original.openStock(product())
+  await original.loadStockHistory()
+  original.stockAdjustment.value = '5'
+  original.stockReason.value = 'Delivery'
+  await original.submitStock()
+  original.stop()
+
+  adminUser.value = { id: 100, role: 'ADMIN' }
+  const reloaded = load('pages/products/index.vue', options)
+  t.after(reloaded.stop)
+  reloaded.openStock(product())
+  assert.equal(reloaded.pendingStockRequest.value, undefined)
+  assert.equal(reloaded.stockReason.value, '')
+
+  adminUser.value = { id: 99, role: 'ADMIN' }
+  assert.equal(reloaded.stockOpen.value, false)
+  reloaded.openStock(product({ id: 8 }))
+  assert.equal(reloaded.pendingStockRequest.value, undefined)
+  reloaded.openStock(product())
+  assert.equal(reloaded.stockReason.value, 'Delivery')
+  await reloaded.submitStock()
+  assert.deepEqual(calls[1], calls[0])
+  assert.equal(storage.size, 0)
+})
+
+test('a second tab preserves the in-flight stock request and cannot create a concurrent operation', async t => {
+  const sent = deferred()
+  const received = deferred()
+  const calls = []
+  const options = {
+    api: {
+      getProduct: async () => product(),
+      listStockAdjustments: async () => ({ list: [], pagination: { totalItems: 0 } }),
+      listStockMovements: async () => ({ list: [], pagination: { totalItems: 0 } }),
+      adjustVariantStock: async (...request) => { calls.push(request); sent.resolve(); return received.promise },
+      listProducts: async () => ({ list: [product()], pagination: { totalItems: 1, totalPages: 1 } }),
+    },
+    navigator: lockManager(),
+    localStorage: memoryStore(),
+    cookies: { admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
+    expose: 'openStock, loadStockHistory, stockReason, pendingStockRequest, submitStock',
+  }
+  const first = load('pages/products/index.vue', options)
+  const second = load('pages/products/index.vue', options)
+  t.after(first.stop)
+  t.after(second.stop)
+  first.openStock(product())
+  second.openStock(product())
+  await Promise.all([first.loadStockHistory(), second.loadStockHistory()])
+  first.stockReason.value = '第一次盘点'
+  second.stockReason.value = '其他操作'
+  const saving = first.submitStock()
+  await sent.promise
+  await second.submitStock()
+  assert.equal(calls.length, 1)
+  assert.equal(second.pendingStockRequest.value.key, calls[0][3])
+  assert.match(second.messages.at(-1), /核对后重试/)
+  received.resolve({ warehouseVolume: 6 })
+  await saving
+  await second.submitStock()
+  assert.equal(calls.length, 1)
+  assert.equal(second.pendingStockRequest.value, undefined)
+  assert.match(second.messages.at(-1), /已在其他页面处理/)
+  second.stockReason.value = '其他操作'
+  await second.submitStock()
+  assert.equal(calls.length, 2)
+  assert.notEqual(calls[1][3], calls[0][3])
+  assert.equal(calls[1][2], '其他操作')
+})
+
+test('stock adjustment is not sent if its retry key cannot be persisted', async t => {
+  let attempts = 0
+  const page = load('pages/products/index.vue', {
+    api: {
+      getProduct: async () => product(),
+      listStockAdjustments: async () => ({ list: [], pagination: { totalItems: 0 } }),
+      listStockMovements: async () => ({ list: [], pagination: { totalItems: 0 } }),
+      adjustVariantStock: async () => { attempts++ },
+    },
+    localStorage: { ...memoryStore(), setItem() { throw new Error('storage full') } },
+    cookies: { admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
+    expose: 'openStock, loadStockHistory, stockReason, selectedVariant, submitStock',
+  })
+  t.after(page.stop)
+  page.openStock(product())
+  await page.loadStockHistory()
+  assert.equal(page.selectedVariant.value.warehouseVolume, 5)
+  page.stockReason.value = '盘点'
+  await page.submitStock()
+  assert.equal(attempts, 0)
+  assert.equal(page.stockReason.value, '盘点')
+  assert.match(page.messages.at(-1), /无法保存待确认的调整/)
+})
+
+test('an authentication rejection in the first stock tab keeps the key while another tab is replaying', async t => {
+  for (const statusCode of [401, 403]) {
+    const firstSent = deferred()
+    const firstResult = deferred()
+    const secondSent = deferred()
+    const secondResult = deferred()
+    const calls = []
+    const options = {
+      api: {
+        getProduct: async () => product(),
+        listStockAdjustments: async () => ({ list: [], pagination: { totalItems: 0 } }),
+        listStockMovements: async () => ({ list: [], pagination: { totalItems: 0 } }),
+        adjustVariantStock: async (...request) => {
+          calls.push(request)
+          if (calls.length === 1) { firstSent.resolve(); return firstResult.promise }
+          secondSent.resolve()
+          return secondResult.promise
+        },
+        listProducts: async () => ({ list: [product()], pagination: { totalItems: 1, totalPages: 1 } }),
+      },
+      navigator: lockManager(),
+      localStorage: memoryStore(),
+      cookies: { admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
+      expose: 'openStock, loadStockHistory, stockReason, pendingStockRequest, submitStock',
+    }
+    const first = load('pages/products/index.vue', options)
+    const second = load('pages/products/index.vue', options)
+    const third = load('pages/products/index.vue', options)
+    for (const tab of [first, second, third]) t.after(tab.stop)
+    first.openStock(product())
+    await first.loadStockHistory()
+    first.stockReason.value = '盘点'
+    const initial = first.submitStock()
+    await firstSent.promise
+    second.openStock(product())
+    const replay = second.submitStock()
+    await secondSent.promise
+    firstResult.reject({ statusCode })
+    await initial
+    third.openStock(product())
+    const pendingKey = third.pendingStockRequest.value?.key
+    secondResult.resolve({ warehouseVolume: 6 })
+    await replay
+    assert.equal(pendingKey, calls[0][3], `keep the key through HTTP ${statusCode}`)
+    assert.deepEqual(calls[0], calls[1])
+    third.openStock(product())
+    assert.equal(third.pendingStockRequest.value, undefined)
+  }
+})
+
+test('stock mutation cannot replay under an access token refreshed for a different administrator', async t => {
+  const token = (id, nonce) => `header.${Buffer.from(JSON.stringify({ sub: String(id), typ: 'access', role: 'ADMIN', jti: nonce })).toString('base64url')}.signature`
+  const starting = token(99, 'start')
+  let refreshed = token(100, 'switched')
+  const authToken = vue.ref(starting)
+  const stockCalls = []
+  const page = load('composables/useHttp.ts', {
+    cookies: { admin_auth_token: authToken, admin_user_info: vue.ref({ id: 99, role: 'ADMIN' }) },
+    fetch: async (url, options) => {
+      if (url === '/auth/refresh') return { status: 200, data: { access_token: refreshed } }
+      const bearer = options.headers.get('Authorization')
+      stockCalls.push(bearer)
+      return bearer === `Bearer ${starting}` ? { status: 401 } : { status: 200, data: 'applied' }
+    },
+  })
+  t.after(page.stop)
+  const http = page.exports.useHttp()
+  const adjust = () => http.patch('/products/variants/10/stock', { adjustment: 1 }, {
+    expectedAdminUserId: 99, headers: { Authorization: `Bearer ${token(100, 'old')}` },
+  })
+  await assert.rejects(adjust(), { statusCode: 403 })
+  assert.deepEqual(stockCalls, [`Bearer ${starting}`])
+  assert.equal(authToken.value, starting)
+  refreshed = token(99, 'renewed')
+  assert.equal(await adjust(), 'applied')
+  assert.deepEqual(stockCalls.slice(1), [`Bearer ${starting}`, `Bearer ${refreshed}`])
+})
+
+test('removed SKU inventory history loads each source independently and discards late entries', async t => {
+  const firstMovement = deferred()
+  const movementCalls = []
+  const adjustmentCalls = []
+  const page = load('pages/products/index.vue', {
+    api: {
+      listStockAdjustments: async (id, number) => {
+        adjustmentCalls.push([id, number])
+        if (id === 20) throw new Error('manual history unavailable')
+        return { list: [{ id }], pagination: { totalItems: 1 } }
+      },
+      listStockMovements: async (id, number) => {
+        movementCalls.push([id, number])
+        if (id === 10) return firstMovement.promise
+        return { list: [{ id, orderNo: 'ORDER-20' }], pagination: { totalItems: 15 } }
+      },
+    },
+    expose: 'openStock, archivedVariantId, searchArchivedStockHistory, stockHistoryError, stockMovements, stockMovementPagination, stockPagination, loadOrderStockMovements',
+  })
+  t.after(page.stop)
+  page.openStock(null)
+  page.archivedVariantId.value = '10'
+  page.searchArchivedStockHistory()
+  page.archivedVariantId.value = '20'
+  page.searchArchivedStockHistory()
+  await tick()
+  firstMovement.resolve({ list: [{ id: 10 }], pagination: { totalItems: 1 } })
+  await tick()
+  assert.match(page.stockHistoryError.value, /manual history unavailable/)
+  assert.equal(page.stockMovements.value[0].orderNo, 'ORDER-20')
+  assert.equal(page.stockMovementPagination.totalItems, 15)
+  page.stockMovementPagination.page = 2
+  await page.loadOrderStockMovements()
+  assert.deepEqual(movementCalls, [[10, 1], [20, 1], [20, 2]])
+  assert.deepEqual(adjustmentCalls, [[10, 1], [20, 1]])
+  assert.equal(page.stockPagination.page, 1)
+})
+
+test('product form rejects three-decimal material values and accepts exact two-decimal percentages', async t => {
+  const form = drawer()
+  t.after(form.stop)
+  await form.loadDefinitions(form.model.productTypeId)
+  form.model.name = 'Fine fabric'
+  form.model.variants.push(variant())
+  form.model.materials = [{ name: 'Nylon', percentage: '33.333' }, { name: 'Cotton', percentage: '66.667' }]
+
+  assert.match(form.validateDynamicFields(), /小数最多 2 位/)
+  form.model.materials[0].percentage = '33.33'
+  form.model.materials[1].percentage = '66.67'
+  assert.equal(form.validateDynamicFields(), null)
 })
 
 test('changed Vue scripts and templates compile locally', () => {

@@ -1,8 +1,6 @@
 package top.foxball.shopmall.repository
 
 import jakarta.persistence.EntityManager
-import jakarta.persistence.EntityManagerFactory
-import org.hibernate.SessionFactory
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -16,12 +14,16 @@ import top.foxball.shopmall.entity.jdbc.ProductCategory
 import top.foxball.shopmall.entity.jdbc.ProductImage
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.service.ProductDetailStatementInspector
 import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-@SpringBootTest(properties = ["spring.jpa.properties.hibernate.generate_statistics=true"])
+@SpringBootTest(properties = [
+    "spring.datasource.url=jdbc:h2:mem:product-read-performance;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE",
+    "spring.jpa.properties.hibernate.session_factory.statement_inspector=top.foxball.shopmall.service.ProductDetailStatementInspector",
+])
 @ActiveProfiles("test")
 @MockitoBean(name = "redisMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 @MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])
@@ -30,7 +32,6 @@ class ProductReadPerformanceIntegrationTest @Autowired constructor(
     private val productCategoryRepository: ProductCategoryRepository,
     private val productTypeRepository: ProductTypeRepository,
     private val entityManager: EntityManager,
-    private val entityManagerFactory: EntityManagerFactory,
 ) {
     @Test
     fun `recursive category lookup returns only the selected subtree`() {
@@ -87,28 +88,34 @@ class ProductReadPerformanceIntegrationTest @Autowired constructor(
         entityManager.flush()
         entityManager.clear()
 
-        val statistics = entityManagerFactory.unwrap(SessionFactory::class.java).statistics
-        statistics.clear()
-        val products = productRepository.findLatestRecommendationCandidates(
-            Product.Status.ACTIVE,
-            ProductVariant.Status.ACTIVE,
-            1,
-            null,
-            null,
-            null,
-            PageRequest.of(0, 10),
-        )
-        products.forEach { product ->
-            product.productType?.code
-            product.category?.id
-            product.images.size
-            product.variants.forEach { it.attributes.size }
+        val statements = mutableListOf<String>()
+        ProductDetailStatementInspector.captured.set(statements)
+        val products = try {
+            productRepository.findLatestRecommendationCandidates(
+                Product.Status.ACTIVE,
+                ProductVariant.Status.ACTIVE,
+                1,
+                null,
+                null,
+                null,
+                PageRequest.of(0, 10),
+            ).also { candidates ->
+                candidates.forEach { product ->
+                    product.productType?.code
+                    product.category?.id
+                    product.images.size
+                    product.variants.forEach { it.attributes.size }
+                }
+            }
+        } finally {
+            ProductDetailStatementInspector.captured.remove()
         }
 
         assertEquals(3, products.size)
+        assertTrue(statements.isNotEmpty(), "The current thread must capture the candidate query")
         assertTrue(
-            statistics.prepareStatementCount <= 5,
-            "Expected candidate relationships to load in a bounded number of statements, got ${statistics.prepareStatementCount}",
+            statements.size <= 5,
+            "Expected candidate relationships to load in a bounded number of statements, got ${statements.size}: $statements",
         )
     }
 }

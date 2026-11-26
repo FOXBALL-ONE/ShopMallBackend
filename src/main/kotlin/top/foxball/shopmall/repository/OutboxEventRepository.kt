@@ -35,6 +35,22 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         eventType: String,
     ): List<OutboxEvent>
 
+    fun findAllByAggregateTypeAndAggregateIdAndEventTypeOrderByCreatedAtDescIdDesc(
+        aggregateType: String,
+        aggregateId: Long,
+        eventType: String,
+        pageable: Pageable,
+    ): Page<OutboxEvent>
+
+    @Query(
+        "select e from OutboxEvent e where e.aggregateType = 'ADMIN_INVENTORY' and e.aggregateId = :operatorId " +
+            "and e.eventType = 'STOCK_ADJUSTMENT_COMMITTED' and locate(:payloadPrefix, e.payload) = 1",
+    )
+    fun findCommittedStockAdjustment(
+        @Param("operatorId") operatorId: Long,
+        @Param("payloadPrefix") payloadPrefix: String,
+    ): OutboxEvent?
+
     fun existsByAggregateTypeAndAggregateIdAndEventTypeAndStatus(
         aggregateType: String,
         aggregateId: Long,
@@ -110,7 +126,7 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         """
         delete from OutboxEvent e
         where e.status = :status
-          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED')
+          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED', 'STOCK_ADJUSTMENT_COMMITTED', 'ORDER_STOCK_MOVEMENT')
           and e.acknowledgedAt is not null and e.acknowledgedAt < :before
           and not exists (
               select 1 from OrderEntity o

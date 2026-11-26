@@ -86,6 +86,22 @@ class ProductServiceImplTest {
     }
 
     @Test
+    fun `creating a product rejects material percentages that exceed database precision`() {
+        `when`(productTypeRepository.findByIdForUpdate(1)).thenReturn(ProductType(id = 1, code = "DRESS", name = "Dress"))
+        val command = createCommand(Product.Status.INACTIVE, ProductVariant.Status.ACTIVE).copy(
+            materials = listOf(
+                ProductMaterialInput("Nylon", BigDecimal("33.333")),
+                ProductMaterialInput("Cotton", BigDecimal("66.667")),
+            ),
+        )
+
+        val error = assertFailsWith<ParamErrorException> { service.create(command) }
+
+        assertEquals("面料占比须大于 0 且不超过 100%，小数最多 2 位", error.message)
+        verify(productRepository, never()).saveAndFlush(any(Product::class.java))
+    }
+
+    @Test
     fun `creating a published product requires an active variant`() {
         val type = ProductType(id = 1, code = "DRESS", name = "Dress")
         `when`(productTypeRepository.findByIdForUpdate(1)).thenReturn(type)

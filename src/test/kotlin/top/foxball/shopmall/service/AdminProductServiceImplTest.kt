@@ -16,6 +16,7 @@ import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.OrderItemRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ProductImageSummary
 import top.foxball.shopmall.repository.ProductListRow
 import top.foxball.shopmall.repository.ProductRepository
@@ -40,6 +41,7 @@ class AdminProductServiceImplTest {
     private val productTypeRepository = mock(ProductTypeRepository::class.java)
     private val service = AdminProductServiceImpl(
         productRepository, variantRepository, orderItemRepository, stockAdjustmentRepository, productTypeRepository,
+        mock(AdminAccessService::class.java), mock(OutboxEventRepository::class.java),
     )
 
     @Test

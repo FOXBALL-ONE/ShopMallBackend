@@ -27,6 +27,7 @@ import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
+import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
@@ -36,6 +37,9 @@ import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.entity.jdbc.Shipment
+import top.foxball.shopmall.entity.jdbc.ShipmentItem
+import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.StripeWebhookEvent
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
@@ -44,7 +48,10 @@ import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.DomainEventPublisher
+import top.foxball.shopmall.service.OrderStockMovement
 import top.foxball.shopmall.service.PaymentDisputeCase
+import top.foxball.shopmall.service.PaymentInventoryOperation
+import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.impl.OrderPaymentServiceImpl
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentQueryRequest
@@ -65,6 +72,7 @@ import java.util.Optional
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -110,6 +118,9 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
 
     @MockitoSpyBean
     private lateinit var webhookRepository: StripeWebhookEventRepository
+
+    @MockitoSpyBean
+    private lateinit var inventoryVariants: ProductVariantRepository
 
     @Test
     fun `full dispute loss and late checkout persist the closed order and release inventory once`() {
@@ -329,6 +340,49 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `full refund holds remote allocations for review and returns unallocated stock once`() {
+        val order = createOrder("REMOTE", OrderStatus.PAID, OrderPaymentStatus.PAID)
+        val (allocatedVariant, unallocatedVariant) = createInventory(order, sales = 1)
+        val orderId = requireNotNull(order.id)
+        val shipmentId = requireNotNull(transactions.execute {
+            val item = itemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).first()
+            val shipment = Shipment(
+                shipmentNo = "SHIP-REMOTE-$orderId", orderId = orderId, carrierCode = CarrierCode.FOUR_PX,
+                status = ShipmentStatus.LABEL_CREATED, trackingNo = "REMOTE-$orderId",
+                shippingAddress = order.shippingAddress, createdBy = 99,
+            )
+            entityManager.persist(shipment)
+            entityManager.persist(ShipmentItem(shipment = shipment, orderItemId = requireNotNull(item.id), quantity = 1))
+            entityManager.flush()
+            requireNotNull(shipment.id)
+        })
+        `when`(stripeService.listPaymentRefunds("pi_REMOTE")).thenReturn(
+            listOf(refundDetails(order, "re_remote", PaymentRefundStatus.SUCCEEDED)),
+        )
+
+        processWebhook(webhook("evt_remote_refunded", "refund.updated", stripeRefund(order, "re_remote", "succeeded")))
+        processWebhook(webhook("evt_remote_replayed", "refund.updated", stripeRefund(order, "re_remote", "succeeded")))
+
+        assertEquals(OrderStatus.REFUNDED, reload(orderId).status)
+        assertEquals(ShipmentStatus.CANCEL_PENDING, transactions.execute {
+            entityManager.find(Shipment::class.java, shipmentId).status
+        })
+        assertInventory(listOf(allocatedVariant), stock = 5, sales = 0)
+        assertInventory(listOf(unallocatedVariant), stock = 6, sales = 0)
+        val review = orderEvents(orderId).single { it.eventType == PaymentInventoryReview.EVENT_TYPE }
+        assertEquals(PaymentInventoryReview.CARRIER_CUSTODY_ERROR, review.lastErrorCode)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, review.status)
+        val pending = requireNotNull(PaymentInventoryReview.decodeOrNull(review.payload, orderId))
+        assertEquals(PaymentInventoryOperation.RESTOCK, pending.operation)
+        assertEquals(allocatedVariant, pending.variantId)
+        assertEquals(1, pending.quantity)
+        assertEquals(0, outboxRepository
+            .findAllByAggregateTypeAndAggregateIdAndEventType(OrderStockMovement.AGGREGATE_TYPE, allocatedVariant, OrderStockMovement.EVENT_TYPE).size)
+        assertEquals(1, outboxRepository
+            .findAllByAggregateTypeAndAggregateIdAndEventType(OrderStockMovement.AGGREGATE_TYPE, unallocatedVariant, OrderStockMovement.EVENT_TYPE).size)
+    }
+
+    @Test
     fun `fulfilled refund persists terminal state without restocking shipped inventory`() {
         val order = createOrder("SHIPPED", OrderStatus.REFUNDING, OrderPaymentStatus.REFUNDING).apply {
             refundPreviousStatus = OrderStatus.SHIPPED
@@ -519,6 +573,99 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         val inventoryReview = events.single { it.eventType == "PAYMENT_INVENTORY_REVIEW" }.payload
         assertTrue(inventoryReview.contains("\"variantId\":${variantIds.first()}"))
         assertTrue(inventoryReview.contains("\"operation\":\"INCREMENT_SALES\""))
+    }
+
+    @Test
+    fun `deleted fulfilled partial then full refund reverses sales once across callbacks and reversal`() {
+        for (previous in listOf(OrderStatus.DELIVERED, OrderStatus.COMPLETED)) {
+            val order = createOrder("DELETED-REFUND-$previous", OrderStatus.DELETED, OrderPaymentStatus.PAID).apply {
+                deletedPreviousStatus = previous
+                // 老订单仅保留删除前履约状态，不能因缺少运单和时间戳回补库存。
+            }.let(orderRepository::saveAndFlush)
+            val orderId = requireNotNull(order.id)
+            val variants = createInventory(order, sales = 3)
+            val first = refundDetails(order, "re_deleted_first_$previous", PaymentRefundStatus.SUCCEEDED, "5.00")
+            val second = refundDetails(order, "re_deleted_second_$previous", PaymentRefundStatus.SUCCEEDED, "15.00")
+            `when`(stripeService.listPaymentRefunds(requireNotNull(order.paymentIntentId))).thenReturn(listOf(first))
+
+            processWebhook(webhook("evt_deleted_partial_$previous", "refund.updated", stripeRefund(order, first.refund.providerRefundId, "succeeded")))
+            assertEquals(OrderPaymentStatus.PARTIALLY_REFUNDED, reload(orderId).paymentStatus)
+            assertFalse(reload(orderId).refundInventoryApplied)
+            assertInventory(variants, stock = 5, sales = 3)
+
+            `when`(stripeService.listPaymentRefunds(requireNotNull(order.paymentIntentId))).thenReturn(listOf(second, first))
+            repeat(2) { service.queryAdminRefundStatus(99, order.orderNo) }
+            processWebhook(webhook("evt_deleted_refund_$previous", "refund.updated", stripeRefund(order, second.refund.providerRefundId, "succeeded")))
+            assertEquals(OrderStatus.DELETED, reload(orderId).status)
+            assertEquals(previous, reload(orderId).deletedPreviousStatus)
+            assertEquals(OrderPaymentStatus.REFUNDED, reload(orderId).paymentStatus)
+            assertTrue(reload(orderId).refundInventoryApplied)
+            assertInventory(variants, stock = 5, sales = 2)
+
+            val reversed = refundDetails(order, second.refund.providerRefundId, PaymentRefundStatus.FAILED, "15.00")
+            `when`(stripeService.listPaymentRefunds(requireNotNull(order.paymentIntentId))).thenReturn(listOf(first, reversed))
+            service.queryAdminRefundStatus(99, order.orderNo)
+            assertEquals(OrderPaymentStatus.REFUND_FAILED, reload(orderId).paymentStatus)
+            val replacement = refundDetails(order, "re_deleted_replacement_$previous", PaymentRefundStatus.SUCCEEDED, "15.00")
+            `when`(stripeService.listPaymentRefunds(requireNotNull(order.paymentIntentId))).thenReturn(listOf(first, reversed, replacement))
+            repeat(2) { service.queryAdminRefundStatus(99, order.orderNo) }
+            assertInventory(variants, stock = 5, sales = 2)
+            assertEquals(previous, reload(orderId).deletedPreviousStatus)
+            assertEquals(1, orderEvents(orderId).count { it.eventType == "REFUNDED" })
+        }
+    }
+
+    @Test
+    fun `deleted cancelled and already refunded orders do not alter other sales on refund reconciliation`() {
+        for (previous in listOf(OrderStatus.CANCELLED, OrderStatus.REFUNDED)) {
+            val order = createOrder("DEL-SETTLED-$previous", OrderStatus.DELETED, OrderPaymentStatus.REFUNDING).apply {
+                deletedPreviousStatus = previous
+                refundPreviousStatus = OrderStatus.DELETED
+                refundAttemptKey = "deleted-settled-$previous"
+            }.let(orderRepository::saveAndFlush)
+            val variants = createInventory(order, sales = 3)
+            `when`(stripeService.listPaymentRefunds(requireNotNull(order.paymentIntentId))).thenReturn(
+                listOf(refundDetails(order, "re_deleted_settled_$previous", PaymentRefundStatus.SUCCEEDED)),
+            )
+
+            repeat(2) { service.queryAdminRefundStatus(99, order.orderNo) }
+
+            assertEquals(OrderStatus.DELETED, reload(requireNotNull(order.id)).status)
+            assertEquals(previous, reload(requireNotNull(order.id)).deletedPreviousStatus)
+            assertEquals(OrderPaymentStatus.REFUNDED, reload(requireNotNull(order.id)).paymentStatus)
+            assertInventory(variants, stock = 5, sales = 3)
+            assertTrue(orderEvents(requireNotNull(order.id)).none { it.eventType == "REFUNDED" })
+        }
+    }
+
+    @Test
+    fun `deleted refund inventory failure rolls back financial state marker and earlier sku changes`() {
+        val order = createOrder("DELETED-REFUND-ROLLBACK", OrderStatus.DELETED, OrderPaymentStatus.REFUNDING).apply {
+            deletedPreviousStatus = OrderStatus.COMPLETED
+            refundPreviousStatus = OrderStatus.DELETED
+            refundAttemptKey = "deleted-refund-rollback"
+        }.let(orderRepository::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val variants = createInventory(order, sales = 3)
+        `when`(stripeService.listPaymentRefunds(requireNotNull(order.paymentIntentId))).thenReturn(
+            listOf(refundDetails(order, "re_deleted_rollback", PaymentRefundStatus.SUCCEEDED)),
+        )
+        doAnswer {
+            // 第一条 SKU 已通过真实仓储执行并 flush；第二条注入失败验证整个事务回滚。
+            assertEquals(2L, variantRepository.findById(variants.first()).orElseThrow().salesVolume)
+            throw IllegalStateException("review fixture: second inventory update failed")
+        }.`when`(inventoryVariants).decrementSales(variants.last(), 1)
+
+        assertFailsWith<IllegalStateException> { service.queryAdminRefundStatus(99, order.orderNo) }
+
+        val unchanged = reload(orderId)
+        assertEquals(OrderStatus.DELETED, unchanged.status)
+        assertEquals(OrderStatus.COMPLETED, unchanged.deletedPreviousStatus)
+        assertEquals(OrderPaymentStatus.REFUNDING, unchanged.paymentStatus)
+        assertFalse(unchanged.refundInventoryApplied)
+        assertEquals(BigDecimal("0.00"), unchanged.refundedAmount)
+        assertInventory(variants, stock = 5, sales = 3)
+        assertTrue(orderEvents(orderId).isEmpty())
     }
 
     private fun createOrder(

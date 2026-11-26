@@ -13,6 +13,7 @@ import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.OrderPaymentService
+import top.foxball.shopmall.service.OrderStockMovementKind
 import java.time.Clock
 
 @Service
@@ -46,9 +47,11 @@ class OrderTimeoutProcessor(
                 if (payment != verifiedPayment) return@execute payment
                 if (orderRepository.markExpiredUnpaidCancelled(orderId, now, "PAYMENT_TIMEOUT") == 0) return@execute null
 
-                orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
-                    check(productVariantRepository.restock(it.variantId, it.quantity) == 1) {
-                        "Unable to restock expired order SKU: ${it.variantId}"
+                orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach { item ->
+                    if (productVariantRepository.restock(item.variantId, item.quantity) == 1) {
+                        eventPublisher.recordStockMovement(order.orderNo, item.variantId, item.quantity, OrderStockMovementKind.ORDER_TIMEOUT)
+                    } else {
+                        eventPublisher.recordRestockReview(order, item)
                     }
                 }
                 eventPublisher.publishInTx("ORDER", orderId, "TIMEOUT", "{\"orderId\":$orderId}")

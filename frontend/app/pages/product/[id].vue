@@ -46,8 +46,8 @@ const variants = computed(() => [...variantIndex.value.variants.values()])
 const variantState = computed(() => evaluateVariantSelection(variantIndex.value, selection.value))
 const dimensions = computed(() => variantIndex.value.dimensions.map(dimension => ({
   ...dimension,
-  label: dimension.code === 'size' ? t('productDetail.size')
-    : dimension.code === 'color' ? t('productDetail.color')
+  label: dimension.kind === 'size' ? t('productDetail.size')
+    : dimension.kind === 'color' ? t('productDetail.color')
       : dimension.code === SKU_DIMENSION ? t('productDetail.sku') : dimension.name || displayCode(dimension.code),
 })))
 const selectedVariant = computed(() => variantState.value.selectedVariant)
@@ -61,9 +61,22 @@ const displayedPrice = computed(() => {
   const max = Math.max(...prices)
   return min === max ? formatMoney(min, 'USD') : `${formatMoney(min, 'USD')} – ${formatMoney(max, 'USD')}`
 })
-const availableStock = computed(() => selectedVariant.value?.warehouse_volume ?? 0)
-const maximumQuantity = computed(() => Math.min(availableStock.value, 99))
-const canAddToCart = computed(() => Boolean(selectedVariant.value && availableStock.value > 0 && !isAdding.value))
+const cartLine = computed(() => customerCart.cart.value?.customer_id === session.userId.value
+  ? customerCart.items.value.find(item => item.variant_id === selectedVariant.value?.id)
+  : undefined)
+const availableStock = computed(() => Math.min(selectedVariant.value?.warehouse_volume ?? 0, cartLine.value?.stock ?? Infinity))
+const maximumQuantity = computed(() => Math.max(0, Math.min(availableStock.value, 99) - (cartLine.value?.quantity ?? 0)))
+const checkoutCleanupPending = computed(() => selectedVariant.value
+  && customerCart.pendingCleanupVariantIds.value.has(selectedVariant.value.id))
+const canAddToCart = computed(() => Boolean(selectedVariant.value && quantity.value <= maximumQuantity.value
+  && !checkoutCleanupPending.value && !isAdding.value))
+const addButtonLabel = computed(() => {
+  if (isAdded.value) return 'productDetail.added'
+  if (!variants.value.some(variant => variant.warehouse_volume > 0) || (selectedVariant.value && availableStock.value <= 0)) return 'productDetail.soldOut'
+  if (!selectedVariant.value) return 'productDetail.selectOptions'
+  if (checkoutCleanupPending.value) return 'cartPage.orderedItem'
+  return maximumQuantity.value > 0 ? 'productDetail.addToCart' : 'productDetail.cartLimitReached'
+})
 const images = computed(() => {
   const images = product.value ? catalogImages(product.value) : []
   return images.length ? images : [{ url: '/lingerie/hero-corset.jpg', alt_text: product.value?.name ?? '', is_primary: true }]
@@ -85,6 +98,10 @@ watch(product, () => {
   if (feedbackTimer) clearTimeout(feedbackTimer)
 }, { immediate: true })
 watch(selectedVariant, () => { quantity.value = 1 })
+watch(maximumQuantity, max => { quantity.value = Math.min(quantity.value, Math.max(1, max)) })
+watch(() => session.isAuthenticated.value ? session.userId.value : null, customerId => {
+  if (import.meta.client && customerId) void customerCart.refresh().catch(() => {})
+}, { immediate: true })
 
 function selectionWithout(code: string): Record<string, string> {
   return Object.fromEntries(Object.entries(selection.value).filter(([selectedCode]) => selectedCode !== code))
@@ -144,18 +161,27 @@ function changeQuantity(delta: number) {
 }
 
 async function addToCart() {
+  const currentProduct = product.value
   const variant = selectedVariant.value
-  if (!product.value || !variant || !canAddToCart.value) return
-  const userId = await session.requireSignIn(route.fullPath)
-  if (!userId) return
+  const count = quantity.value
+  if (!currentProduct || !variant || !canAddToCart.value) return
   isAdding.value = true
   addError.value = ''
   try {
-    await customerCart.addItem(variant.id, quantity.value)
+    const userId = await session.requireSignIn(route.fullPath)
+    if (!userId) return
+    const context = customerCart.captureContext()
+    await customerCart.refresh(true)
+    if (!customerCart.isCurrent(context) || selectedVariant.value?.id !== variant.id || product.value?.id !== currentProduct.id) return
+    if (count > maximumQuantity.value) {
+      addError.value = t('productDetail.cartQuantityChanged')
+      return
+    }
+    await customerCart.addItem(variant.id, count)
     isAdded.value = true
     toast.add({
       title: t('productDetail.addedTitle'),
-      description: t('productDetail.addedCopy', { count: quantity.value, name: product.value.name }),
+      description: t('productDetail.addedCopy', { count, name: currentProduct.name }),
       color: 'success',
     })
     if (feedbackTimer) clearTimeout(feedbackTimer)
@@ -307,14 +333,14 @@ useHead(() => ({
                   v-for="value in dimension.values"
                   :key="value"
                   type="button"
-                  :class="{ active: selection[dimension.code] === value, color: dimension.code === 'color' }"
+                  :class="{ active: selection[dimension.code] === value, color: dimension.kind === 'color' }"
                   :aria-pressed="selection[dimension.code] === value"
                   :aria-label="`${dimension.label}: ${formatOption(value)}. ${getOptionAvailability(dimension.code, value).title}`"
                   :title="getOptionAvailability(dimension.code, value).title"
                   :disabled="!getOptionAvailability(dimension.code, value).available"
                   @click="selectOption(dimension.code, value)"
                 >
-                  <span v-if="dimension.code === 'color' && value !== MISSING_OPTION" class="option-swatch" :style="{ backgroundColor: colorSwatch(value) }" />
+                  <span v-if="dimension.kind === 'color' && value !== MISSING_OPTION" class="option-swatch" :style="{ backgroundColor: colorSwatch(value) }" />
                   {{ formatOption(value) }}
                 </button>
               </div>
@@ -331,7 +357,7 @@ useHead(() => ({
               <UIcon v-if="isAdding" name="i-lucide-loader-circle" class="is-spinning" />
               <UIcon v-else-if="isAdded" name="i-lucide-check" />
               <UIcon v-else name="i-lucide-shopping-cart" />
-              {{ t(isAdded ? 'productDetail.added' : selectedVariant ? (availableStock > 0 ? 'productDetail.addToCart' : 'productDetail.soldOut') : 'productDetail.selectOptions') }}
+              {{ t(addButtonLabel) }}
             </button>
           </div>
           <p v-if="selectedVariant && availableStock > 0" class="stock-line">{{ t('productDetail.stock', { count: availableStock, sku: selectedVariant.sku }) }}</p>

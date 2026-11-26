@@ -79,7 +79,7 @@ class ProductVariantServiceImplTest {
         ).thenReturn(1)
 
         assertFailsWith<ParamErrorException> {
-            service.update(20, input(sku = variant.sku, status = ProductVariant.Status.INACTIVE))
+            service.update(20, product.version, input(sku = variant.sku, status = ProductVariant.Status.INACTIVE))
         }
 
         verify(productRepository).findByIdForUpdate(10)

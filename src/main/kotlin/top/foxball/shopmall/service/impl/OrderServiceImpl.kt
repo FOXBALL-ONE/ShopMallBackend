@@ -34,6 +34,7 @@ import top.foxball.shopmall.handler.InsufficientStockException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderProcessingException
 import top.foxball.shopmall.handler.OrderStatusException
+import top.foxball.shopmall.handler.OrderSubmissionRejectedException
 import top.foxball.shopmall.handler.OrderWindowLimitException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.ResourceNotFoundException
@@ -51,6 +52,7 @@ import top.foxball.shopmall.service.AdminOrderDetails
 import top.foxball.shopmall.service.AdminOrderQuery
 import top.foxball.shopmall.service.CheckoutCurrency
 import top.foxball.shopmall.service.CheckoutQuote
+import top.foxball.shopmall.service.CheckoutVariantOptions
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.OrderPageQuery
@@ -58,6 +60,7 @@ import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.OrderPaymentView
 import top.foxball.shopmall.service.OrderRefundView
 import top.foxball.shopmall.service.OrderService
+import top.foxball.shopmall.service.OrderStockMovementKind
 import top.foxball.shopmall.service.OrderView
 import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.PlaceOrderCommand
@@ -129,7 +132,13 @@ class OrderServiceImpl(
         }.toMap()
         val pricing = pricingByCurrency[currency] ?: throw CheckoutQuoteConflictException()
         return quoteService.issue(
-            customerId, command.addressId, address, command.mobile, pricing, pricingByCurrency.keys.toList(),
+            customerId,
+            command.addressId,
+            address,
+            command.mobile,
+            pricing,
+            pricingByCurrency.keys.toList(),
+            variants.mapValues { (_, variant) -> variant.checkoutOptions() },
         )
     }
 
@@ -223,6 +232,7 @@ class OrderServiceImpl(
                                 currency,
                                 normalizedLines,
                                 sourcePrices,
+                                variantsById.mapValues { (_, variant) -> variant.checkoutOptions() },
                             )
                         } else {
                             CheckoutPricing.calculate(currency, null, normalizedLines, sourcePrices)
@@ -293,6 +303,7 @@ class OrderServiceImpl(
                                 ) throw ResourceNotFoundException("SKU 不存在或已下架: ${line.variantId}")
                                 throw InsufficientStockException("SKU 库存不足: ${line.variantId}")
                             }
+                            eventPublisher.recordStockMovement(order.orderNo, line.variantId, -line.quantity, OrderStockMovementKind.ORDER_RESERVATION)
                         }
                         OrderView(order, orderItems)
                     }
@@ -354,8 +365,9 @@ class OrderServiceImpl(
                     throw IdempotencyConflictException()
                 }
                 val staleQuote = CheckoutQuoteConflictException()
-                if (acquisition.requestHash == dbRequestHash && acquisition.message == staleQuote.message) {
-                    throw staleQuote
+                if (acquisition.requestHash == dbRequestHash) {
+                    if (acquisition.message == staleQuote.message) throw staleQuote
+                    throw OrderSubmissionRejectedException(acquisition.message)
                 }
                 throw IdempotencyConflictException(acquisition.message)
             }
@@ -412,6 +424,13 @@ class OrderServiceImpl(
             deliveryInstructions = address.deliveryInstructions,
         )
     }
+
+    private fun ProductVariant.checkoutOptions() = CheckoutVariantOptions(
+        sku = sku,
+        color = color,
+        size = size,
+        attributes = attributes.associate { it.code to it.value },
+    )
 
     private fun requireCheckoutProduct(
         variantId: Long,
@@ -563,7 +582,13 @@ class OrderServiceImpl(
                 )
                 if (changed == 0) throw OrderStatusException("只有待支付订单可以取消")
                 publishOrderEvent(orderId, "CANCELLED")
-                restock(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId))
+                orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach { item ->
+                    if (productVariantRepository.restock(item.variantId, item.quantity) == 1) {
+                        eventPublisher.recordStockMovement(order.orderNo, item.variantId, item.quantity, OrderStockMovementKind.ORDER_CANCELLATION)
+                    } else {
+                        eventPublisher.recordRestockReview(order, item)
+                    }
+                }
                 paymentService.cancelOrRefund(order, "customer-cancel")
                 view(reload(orderId))
             }
@@ -905,14 +930,6 @@ class OrderServiceImpl(
             throw ParamErrorException("原因不能超过 $maxLength 个字符")
         }
         return normalized
-    }
-
-    private fun restock(items: List<OrderItem>) {
-        items.sortedBy(OrderItem::variantId).forEach { item ->
-            check(productVariantRepository.restock(item.variantId, item.quantity) == 1) {
-                "无法回补订单 SKU 库存: ${item.variantId}"
-            }
-        }
     }
 
     private fun toViewPage(orders: Page<OrderEntity>): Page<OrderView> {

@@ -41,6 +41,10 @@ class CheckoutQuoteServiceTest {
     private val address = OrderShippingAddress(country = "US", city = "Seattle", address1 = "1 Market Street")
     private val lines = listOf(OrderLineCommand(10, 3), OrderLineCommand(20, 2))
     private val prices = mapOf(10L to BigDecimal("1.00"), 20L to BigDecimal("2.50"))
+    private val variantOptions = mapOf(
+        10L to CheckoutVariantOptions("SKU-10", "Blue", "S/M", mapOf("top_size" to "S", "bottom_size" to "M")),
+        20L to CheckoutVariantOptions("SKU-20", "Red", null, emptyMap()),
+    )
 
     init {
         `when`(clock.zone).thenReturn(ZoneOffset.ofHours(8))
@@ -66,14 +70,14 @@ class CheckoutQuoteServiceTest {
         assertEquals(listOf(BigDecimal("21.06"), BigDecimal("35.08")), pricing.lines.map { it.lineTotal })
         assertEquals(
             listOf(
-                CheckoutQuoteItem(10, 3, BigDecimal("7.02"), BigDecimal("21.06")),
-                CheckoutQuoteItem(20, 2, BigDecimal("17.54"), BigDecimal("35.08")),
+                CheckoutQuoteItem(10, 3, BigDecimal("7.02"), BigDecimal("21.06"), variantOptions.getValue(10L)),
+                CheckoutQuoteItem(20, 2, BigDecimal("17.54"), BigDecimal("35.08"), variantOptions.getValue(20L)),
             ),
             quote.items,
         )
         assertEquals(BigDecimal("56.14"), quote.amounts.totalAmount)
         assertEquals(LocalDateTime.parse("2026-11-22T03:05:00"), quote.expiresAt)
-        assertEquals(pricing, service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices))
+        assertEquals(pricing, validate(quote))
         assertEquals(
             BigDecimal("8.00"),
             CheckoutPricing.calculate(CheckoutCurrency.USD, null, lines, prices).amounts.totalAmount,
@@ -84,23 +88,23 @@ class CheckoutQuoteServiceTest {
     fun `quote validates customer address items currency and expiry before pricing can be used`() {
         val quote = issue(CheckoutPricing.calculate(CheckoutCurrency.CNY, service.alipayRate(false), lines, prices))
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(8, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices)
+            validate(quote, customerId = 8)
         }
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, UUID.randomUUID(), address, CheckoutCurrency.CNY, lines, prices)
+            validate(quote, addressId = UUID.randomUUID())
         }
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address.copy(city = "Portland"), CheckoutCurrency.CNY, lines, prices)
+            validate(quote, address = address.copy(city = "Portland"))
         }
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines.dropLast(1), prices)
+            validate(quote, lines = lines.dropLast(1))
         }
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.USD, lines, prices)
+            validate(quote, currency = CheckoutCurrency.USD)
         }
         now = now.plus(Duration.ofMinutes(5))
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices)
+            validate(quote)
         }
     }
 
@@ -114,7 +118,23 @@ class CheckoutQuoteServiceTest {
 
         assertEquals(pricing.amounts, repriced.amounts)
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, newPrices)
+            validate(quote, prices = newPrices)
+        }
+    }
+
+    @Test
+    fun `purchasing attribute changes invalidate both currencies while reordering attributes preserves a quote`() {
+        val original = variantOptions.getValue(10L)
+        val reordered = original.copy(attributes = mapOf("bottom_size" to "M", "top_size" to "S"))
+        val resized = original.copy(attributes = original.attributes + ("top_size" to "L"))
+        for (currency in CheckoutCurrency.entries) {
+            val rate = if (currency == CheckoutCurrency.CNY) service.alipayRate(false) else null
+            val pricing = CheckoutPricing.calculate(currency, rate, lines, prices)
+            val quote = issue(pricing)
+            assertEquals(pricing, validate(quote, variantOptions = variantOptions + (10L to reordered)))
+            assertFailsWith<CheckoutQuoteConflictException> {
+                validate(quote, variantOptions = variantOptions + (10L to resized))
+            }
         }
     }
 
@@ -126,7 +146,7 @@ class CheckoutQuoteServiceTest {
         for (value in listOf("invalid", "invalid|false|$fingerprint", "${quote.expiresAt}|unknown|$fingerprint")) {
             entries[key] = value
             assertFailsWith<CheckoutQuoteConflictException> {
-                service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices)
+                validate(quote)
             }
         }
     }
@@ -140,16 +160,16 @@ class CheckoutQuoteServiceTest {
         properties.usdToCnyRateText = "7.0150000"
         assertEquals(
             quote.amounts,
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices).amounts,
+            validate(quote).amounts,
         )
         properties.usdToCnyRateText = "7.015001"
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices)
+            validate(quote)
         }
         properties.usdToCnyRateText = "7.0150"
         properties.wapEnabled = false
         assertFailsWith<CheckoutQuoteConflictException> {
-            service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices)
+            validate(quote)
         }
         assertEquals(BigDecimal("7.015"), service.alipayRate(false))
         properties.checkoutEnabled = false
@@ -166,12 +186,12 @@ class CheckoutQuoteServiceTest {
             properties.usdToCnyRateText = rate
             assertNull(service.alipayRate(false))
             assertFailsWith<CheckoutQuoteConflictException> {
-                service.validate(7, cny.quoteId, addressId, address, CheckoutCurrency.CNY, lines, prices)
+                validate(cny)
             }
             val pricing = CheckoutPricing.calculate(CheckoutCurrency.USD, null, lines, prices)
-            val usd = service.issue(7, addressId, address, false, pricing, listOf(CheckoutCurrency.USD))
+            val usd = service.issue(7, addressId, address, false, pricing, listOf(CheckoutCurrency.USD), variantOptions)
             assertEquals(listOf(CheckoutCurrency.USD), usd.availableOptions)
-            assertEquals(pricing, service.validate(7, usd.quoteId, addressId, address, CheckoutCurrency.USD, lines, prices))
+            assertEquals(pricing, validate(usd))
         }
     }
 
@@ -220,13 +240,13 @@ class CheckoutQuoteServiceTest {
         val quote = issue(pricing)
         assertEquals(
             listOf(
-                CheckoutQuoteItem(10, 3, BigDecimal("0.00"), BigDecimal("0.00")),
-                CheckoutQuoteItem(20, 2, BigDecimal("0.01"), BigDecimal("0.02")),
+                CheckoutQuoteItem(10, 3, BigDecimal("0.00"), BigDecimal("0.00"), variantOptions.getValue(10L)),
+                CheckoutQuoteItem(20, 2, BigDecimal("0.01"), BigDecimal("0.02"), variantOptions.getValue(20L)),
             ),
             quote.items,
         )
         assertEquals(BigDecimal("0.02"), quote.amounts.totalAmount)
-        assertEquals(pricing, service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, sourcePrices))
+        assertEquals(pricing, validate(quote, prices = sourcePrices))
     }
 
     @Test
@@ -241,5 +261,17 @@ class CheckoutQuoteServiceTest {
     }
 
     private fun issue(pricing: CheckoutPricing, mobile: Boolean = false): CheckoutQuote =
-        service.issue(7, addressId, address, mobile, pricing, CheckoutCurrency.entries)
+        service.issue(7, addressId, address, mobile, pricing, CheckoutCurrency.entries, variantOptions)
+
+    private fun validate(
+        quote: CheckoutQuote,
+        customerId: Long = 7,
+        addressId: UUID = this.addressId,
+        address: OrderShippingAddress = this.address,
+        currency: CheckoutCurrency = quote.currency,
+        lines: List<OrderLineCommand> = this.lines,
+        prices: Map<Long, BigDecimal> = this.prices,
+        variantOptions: Map<Long, CheckoutVariantOptions> = this.variantOptions,
+    ): CheckoutPricing =
+        service.validate(customerId, quote.quoteId, addressId, address, currency, lines, prices, variantOptions)
 }

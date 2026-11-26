@@ -12,6 +12,7 @@ import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.InsufficientStockException
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShoppingCartRepository
 import top.foxball.shopmall.repository.UserRepository
@@ -21,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ShoppingCartServiceImplTest {
@@ -107,6 +109,49 @@ class ShoppingCartServiceImplTest {
             service.removeItem(customerId = 5, itemId = 999)
         }
         verify(cartRepository).findByCustomerIdForUpdate(5)
+    }
+
+    @Test
+    fun `conditional cleanup preserves changed quantities and removes only a matching line once`() {
+        val cart = ShoppingCart(id = 1, customer = User(id = 5)).apply {
+            add(CartItem(id = 101, variant = variant(11, "10.00", 8), quantity = 3))
+        }
+        `when`(cartRepository.findByCustomerIdForUpdate(5)).thenReturn(cart)
+        `when`(cartRepository.saveAndFlush(cart)).thenReturn(cart)
+        `when`(cartRepository.findCustomerIdByItemId(101)).thenReturn(null)
+
+        val changed = assertNotNull(service.removeItem(5, 101, expectedQuantity = 2))
+        assertEquals(3, changed.items.single().quantity)
+        val removed = assertNotNull(service.removeItem(5, 101, expectedQuantity = 3))
+        assertTrue(removed.items.isEmpty())
+        val repeated = assertNotNull(service.removeItem(5, 101, expectedQuantity = 3))
+        assertTrue(repeated.items.isEmpty())
+        verify(cartRepository).saveAndFlush(cart)
+    }
+
+    @Test
+    fun `conditional cleanup returns an empty cart when no cart or item remains`() {
+        `when`(cartRepository.findCustomerIdByItemId(101)).thenReturn(null)
+        assertTrue(assertNotNull(service.removeItem(5, 101, expectedQuantity = 1)).items.isEmpty())
+        assertNull(service.removeItem(5, 101))
+    }
+
+    @Test
+    fun `conditional cleanup still rejects another users item and nonpositive quantity`() {
+        `when`(cartRepository.findCustomerIdByItemId(999)).thenReturn(6)
+        assertFailsWith<ForbiddenException> { service.removeItem(5, 999, expectedQuantity = 1) }
+        assertFailsWith<ParamErrorException> { service.removeItem(5, 999, expectedQuantity = 0) }
+    }
+
+    @Test
+    fun `manual deletion removes current quantity without an expected quantity`() {
+        val cart = ShoppingCart(id = 1, customer = User(id = 5)).apply {
+            add(CartItem(id = 101, variant = variant(11, "10.00", 8), quantity = 3))
+        }
+        `when`(cartRepository.findByCustomerIdForUpdate(5)).thenReturn(cart)
+        `when`(cartRepository.saveAndFlush(cart)).thenReturn(cart)
+
+        assertTrue(assertNotNull(service.removeItem(5, 101)).items.isEmpty())
     }
 
     private fun variant(id: Long, price: String, stock: Int): ProductVariant {

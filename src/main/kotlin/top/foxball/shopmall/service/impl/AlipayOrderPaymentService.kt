@@ -579,7 +579,13 @@ class AlipayOrderPaymentService(
     private fun applyConfirmedRefund(order: OrderEntity, attempt: String, tradeNo: String, amount: BigDecimal) {
         val orderId = requireNotNull(order.id)
         val cancelled = order.status in CLOSED_ORDERS
-        val wasCollected = order.paidAt != null && order.refundPreviousStatus != OrderStatus.REFUNDED
+        val fulfilledBeforeDeletion = order.status == OrderStatus.DELETED && order.deletedPreviousStatus in setOf(
+            OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED,
+        )
+        val previouslyFullyRefunded = order.refundInventoryApplied || order.status == OrderStatus.REFUNDED ||
+            order.deletedPreviousStatus == OrderStatus.REFUNDED || order.paymentStatus == OrderPaymentStatus.REFUNDED
+        val applyRefundInventory = !previouslyFullyRefunded && (!cancelled || fulfilledBeforeDeletion)
+        val wasCollected = fulfilledBeforeDeletion || (order.paidAt != null && order.refundPreviousStatus != OrderStatus.REFUNDED)
         order.alipayTradeNo = tradeNo
         order.refundAttemptKey = attempt
         order.refundedAmount = order.totalAmount
@@ -590,13 +596,14 @@ class AlipayOrderPaymentService(
         order.alipayCancellationReason = null
         order.alipayNoticePendingAt = null
         if (!cancelled) order.status = OrderStatus.REFUNDED
+        if (applyRefundInventory) order.refundInventoryApplied = true
         finish(order)
         val notice = PaymentRefundNotice(
             orderId, attempt, PaymentRefund(attempt, tradeNo, PaymentAmount(amount, "CNY"), PaymentRefundStatus.SUCCEEDED),
             order.refundRequestedAt, order.refundedAt, order.refundReason, order.refundReasonDetail,
         )
         events.publishInTx("ORDER", orderId, "REFUND_CONFIRMED", PaymentRefundNoticeCodec.encode(notice))
-        if (!cancelled) {
+        if (applyRefundInventory) {
             inventory.applyFullRefund(order, wasCollected)
             events.publishInTx("ORDER", orderId, "REFUNDED", """{"orderId":$orderId}""")
         }

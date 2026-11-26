@@ -754,6 +754,32 @@ test('inventory review resolves through the manual endpoint and dispute stays in
   assert.equal(page.retryOpen.value, false)
 })
 
+test('unconfirmed carrier custody directs staff to verify physical stock, adjust and resolve without retry', async t => {
+  const calls = []
+  const page = load('pages/payment-tasks/index.vue', {
+    api: {
+      retry: async (...args) => { calls.push(['retry', ...args]) },
+      resolve: async (...args) => { calls.push(['resolve', ...args]) },
+      list: async () => ({ items: [], total: 0, page: 0, size: 20 }),
+      summary: async () => null,
+    },
+    expose: 'canRetryTask, canResolveTask, inventoryReviewGuidance, openRetry, retryForm, submitRetry',
+  })
+  t.after(page.stop)
+  const task = {
+    id: 3, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY',
+    last_error_code: 'PAYMENT_INVENTORY_CARRIER_CUSTODY_UNCONFIRMED',
+  }
+  assert.match(page.inventoryReviewGuidance(task), /确认货品实际在库后再.*库存调账.*结案/)
+  assert.equal(page.canRetryTask({ ...task, event_type: 'PAYMENT_REFUND' }), false)
+  assert.equal(page.canRetryTask(task), false)
+  assert.equal(page.canResolveTask(task), true)
+  page.openRetry(task)
+  page.retryForm.reason = '已核实实际在库，按 SKU 调账 2 件'
+  await page.submitRetry()
+  assert.deepEqual(calls, [['resolve', 3, '已核实实际在库，按 SKU 调账 2 件']])
+})
+
 test('split refund totals render as fully refunded and reversed amounts allow recovery', t => {
   const page = load('pages/orders/index.vue', { expose: 'selectedOrderDetail, refundStatus, refundAmountCheck, canRefundOrder' })
   t.after(page.stop)

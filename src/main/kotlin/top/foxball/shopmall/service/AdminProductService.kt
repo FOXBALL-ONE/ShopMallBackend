@@ -67,7 +67,14 @@ interface AdminProductService {
     fun permanentlyDelete(ids: Collection<Long>): Int
     fun restore(id: Long): Product.Status?
     fun restore(ids: Collection<Long>): Int
-    fun adjustStock(variantId: Long, adjustment: Int, reason: String, operatorId: Long): Int?
-    fun adjustStocks(variantIds: Collection<Long>, adjustment: Int, reason: String, operatorId: Long): Map<Long, Int>
+    fun adjustStock(variantId: Long, adjustment: Int, reason: String, operatorId: Long, operationKey: String): Int?
+    fun adjustStocks(
+        variantIds: Collection<Long>,
+        adjustment: Int,
+        reason: String,
+        operatorId: Long,
+        operationKey: String,
+    ): Map<Long, Int>
     fun listStockAdjustments(variantId: Long, page: Int, size: Int): Page<ProductStockAdjustment>
+    fun listOrderStockMovements(variantId: Long, page: Int, size: Int): Page<OrderStockMovement>
 }

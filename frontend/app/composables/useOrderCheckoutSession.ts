@@ -1,11 +1,15 @@
 import type { CustomerOrderQuote, CustomerPlaceOrderInput } from '~/types/customer-account'
 
+export type CheckoutCartItem = { id: number, variant_id: number, quantity: number }
+export type CheckoutCartCleanup = { orderNo: string, items: CheckoutCartItem[] }
+
 export interface OrderCheckoutSessionContext {
   customerId: number
   idempotencyKey: string
   orderNo: string | null
   startedAt: string
   retryAvailableAt?: number
+  cartItems?: CheckoutCartItem[]
   submission?: {
     input: CustomerPlaceOrderInput
     quote: CustomerOrderQuote
@@ -13,9 +17,11 @@ export interface OrderCheckoutSessionContext {
 }
 
 const STORAGE_KEY = 'pelissa_order_checkout'
+const CLEANUP_KEY = 'pelissa_order_cart_cleanup'
 
 export function useOrderCheckoutSession() {
   const session = useCustomerSession()
+  const cartCleanupRevision = useState('pelissa-order-cart-cleanup-revision', () => 0)
 
   function read(): OrderCheckoutSessionContext | null {
     const customerId = session.userId.value
@@ -74,5 +80,33 @@ export function useOrderCheckoutSession() {
     }
   }
 
-  return { read, write, clear }
+  function readCartCleanups(): CheckoutCartCleanup[] {
+    if (import.meta.server || !session.userId.value) return []
+    try {
+      const value = JSON.parse(sessionStorage.getItem(`${CLEANUP_KEY}:${session.userId.value}`) ?? '[]')
+      return Array.isArray(value) ? value.filter(entry => typeof entry?.orderNo === 'string'
+        && Array.isArray(entry.items) && entry.items.every((item: CheckoutCartItem) =>
+          Number.isInteger(item.id) && item.id > 0 && Number.isInteger(item.variant_id) && item.variant_id > 0
+          && Number.isInteger(item.quantity) && item.quantity > 0)) : []
+    } catch {
+      return []
+    }
+  }
+
+  function writeCartCleanup(customerId: number, orderNo: string, items: CheckoutCartItem[]) {
+    if (import.meta.server || customerId !== session.userId.value) return
+    const pending = readCartCleanups().filter(entry => entry.orderNo !== orderNo)
+    // Completed entries are receipts: never reapply an older order's snapshot
+    // after a user has edited the cart again or a delayed response arrives.
+    pending.push({ orderNo, items })
+    const key = `${CLEANUP_KEY}:${customerId}`
+    sessionStorage.setItem(key, JSON.stringify(pending))
+    cartCleanupRevision.value += 1
+  }
+
+  function queueCartCleanup(customerId: number, orderNo: string, items: CheckoutCartItem[]) {
+    if (!readCartCleanups().some(entry => entry.orderNo === orderNo)) writeCartCleanup(customerId, orderNo, items)
+  }
+
+  return { read, write, clear, cartCleanupRevision, readCartCleanups, writeCartCleanup, queueCartCleanup }
 }

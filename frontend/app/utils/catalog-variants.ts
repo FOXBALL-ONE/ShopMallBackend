@@ -4,7 +4,7 @@ import type { CatalogAttributeDefinition } from '../composables/useCatalogApi'
 // JSON encodes values so an actual string such as "null" cannot collide with absence.
 export const MISSING_OPTION = 'null'
 export const SKU_DIMENSION = '@sku'
-export type VariantDimension = { code: string; name?: string; values: string[] }
+export type VariantDimension = { code: string; name?: string; kind?: 'size' | 'color'; values: string[] }
 export type OptionAvailability = { available: boolean; soldOut: boolean }
 export type VariantIndex = {
   variants: Map<number, CatalogVariant>
@@ -25,32 +25,37 @@ export function buildVariantIndex(
   const variants = new Map([...source]
     .sort((a, b) => a.display_order - b.display_order || a.id - b.id)
     .map(variant => [variant.id, variant]))
+  // Attribute codes are snake_case, so reserved internal keys cannot collide with
+  // valid historical attributes named size or color. Keep legacy base keys otherwise.
+  const attributeCodes = new Set([...variants.values()].flatMap(variant => variant.attributes.map(attribute => attribute.code)))
+  const sizeCode = attributeCodes.has('size') ? '@size' : 'size'
+  const colorCode = attributeCodes.has('color') ? '@color' : 'color'
   const values = new Map([...variants].map(([id, variant]) => {
     const attributes = new Map(variant.attributes.map(attribute => [attribute.code, attribute.value]))
-    attributes.set('size', variant.size ?? '')
-    attributes.set('color', variant.color ?? '')
+    attributes.set(sizeCode, variant.size ?? '')
+    attributes.set(colorCode, variant.color ?? '')
     return [id, attributes] as const
   }))
   const dimensions = new Map<string, VariantDimension>()
-  if ([...values.values()].some(value => value.get('size'))) {
-    dimensions.set('size', { code: 'size', values: [] })
+  if ([...values.values()].some(value => value.get(sizeCode))) {
+    dimensions.set(sizeCode, { code: sizeCode, kind: 'size', values: [] })
   }
   for (const definition of [...definitions].filter(item => item.scope === 'VARIANT').sort((a, b) => a.display_order - b.display_order)) {
-    dimensions.set(definition.code, { code: definition.code, name: definition.name, values: [] })
+    dimensions.set(definition.code, { ...dimensions.get(definition.code), code: definition.code, name: definition.name, values: [] })
   }
   for (const variant of variants.values()) {
     for (const attribute of variant.attributes) {
       if (!dimensions.has(attribute.code)) dimensions.set(attribute.code, { code: attribute.code, values: [] })
     }
   }
-  if ([...values.values()].some(value => value.get('color'))) {
-    dimensions.set('color', { code: 'color', values: [] })
+  if ([...values.values()].some(value => value.get(colorCode))) {
+    dimensions.set(colorCode, { code: colorCode, kind: 'color', values: [] })
   }
   // The combined size is redundant only when every SKU actually has both parts.
   if (variants.size > 0 && [...values.values()].every(value =>
     value.get('top_size') && value.get('bottom_size')
-    && value.get('size') === `${value.get('top_size')}/${value.get('bottom_size')}`,
-  )) dimensions.delete('size')
+    && value.get(sizeCode) === `${value.get('top_size')}/${value.get('bottom_size')}`,
+  )) dimensions.delete(sizeCode)
 
   const signatures = new Set<string>()
   let duplicateCombination = false

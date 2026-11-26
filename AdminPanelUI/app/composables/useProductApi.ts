@@ -12,8 +12,10 @@ import type {
   ProductTypeMutation,
   ProductVariant,
   ProductVariantMutation,
+  ProductVariantUpdateMutation,
   StockAdjustmentResponse,
   StockAdjustmentPage,
+  StockMovementPage,
   Tag,
   TagMutation,
   VariantStatus,
@@ -209,12 +211,19 @@ export const useProductApi = () => {
   const createProduct = (input: ProductMutation) => post<{ id: number }, FormData>('/products', productFormData(input, true, true), { payloadMode: 'json' })
   const updateProduct = (id: number, input: ProductMutation) => put<{ id: number }, FormData>(`/products/${id}`, productFormData(input, false, true), { payloadMode: 'json' })
   const createVariant = (productId: number, input: ProductVariantMutation) => post<RawRecord, FormData>(`/products/${productId}/variants`, variantFormData(input), { payloadMode: 'json' })
-  const updateVariant = (variantId: number, input: ProductVariantMutation) => put<RawRecord, FormData>(`/products/variants/${variantId}`, variantFormData(input, false), { payloadMode: 'json' })
+  const updateVariant = (variantId: number, input: ProductVariantUpdateMutation) => {
+    const data = variantFormData(input, false)
+    data.append('version', String(mutationVersion(input.version)))
+    return put<{ variant_id: number, status: VariantStatus, version: number }, FormData>(`/products/variants/${variantId}`, data, { payloadMode: 'json' })
+  }
   const deleteVariant = (variantId: number) => del(`/products/variants/${variantId}`)
   const changeVariantStatus = (variantId: number, status: VariantStatus) => patch(`/products/variants/${variantId}/status`, { status })
   const changeStatus = (id: number, status: ProductStatus) => patch(`/products/${id}/status`, { status })
-  const adjustVariantStock = (variantId: number, adjustment: number, reason: string): Promise<StockAdjustmentResponse> =>
-    patch<RawRecord>(`/products/variants/${variantId}/stock`, { adjustment, reason: reason.trim() }).then(result => ({ variantId: result.variant_id, adjustment: result.adjustment, warehouseVolume: result.warehouse_volume }))
+  const adjustVariantStock = (variantId: number, adjustment: number, reason: string, operationKey: string, operatorId?: number): Promise<StockAdjustmentResponse> =>
+    patch<RawRecord>(`/products/variants/${variantId}/stock`, { adjustment, reason: reason.trim() }, {
+      headers: { 'Idempotency-Key': operationKey },
+      ...(operatorId == null ? {} : { expectedAdminUserId: operatorId }),
+    }).then(result => ({ variantId: result.variant_id, adjustment: result.adjustment, warehouseVolume: result.warehouse_volume }))
   const listStockAdjustments = async (variantId: number, page: number, size: number): Promise<StockAdjustmentPage> => {
     const data = await get<RawRecord>(`/products/variants/${variantId}/stock-adjustments`, { page, size })
     return {
@@ -229,10 +238,25 @@ export const useProductApi = () => {
       },
     }
   }
+  const listStockMovements = async (variantId: number, page: number, size: number): Promise<StockMovementPage> => {
+    const data = await get<RawRecord>(`/products/variants/${variantId}/stock-movements`, { page, size })
+    return {
+      list: (data.list ?? []).map((item: RawRecord) => ({
+        id: Number(item.id), variantId: Number(item.variant_id), orderNo: String(item.order_no),
+        quantityChange: Number(item.quantity_change), kind: String(item.kind), createdAt: String(item.created_at),
+      })),
+      pagination: {
+        page: Number(data.pagination?.page ?? page), size: Number(data.pagination?.size ?? size),
+        totalItems: Number(data.pagination?.total_items ?? 0), totalPages: Number(data.pagination?.total_pages ?? 0),
+      },
+    }
+  }
   const changeVariantStatuses = (variantIds: number[], status: VariantStatus) =>
     patch<RawRecord>('/products/variants/batch/status', { variant_ids: variantIds, status })
-  const adjustVariantStocks = (variantIds: number[], adjustment: number, reason: string) =>
-    patch<RawRecord>('/products/variants/batch/stock', { variant_ids: variantIds, adjustment, reason: reason.trim() })
+  const adjustVariantStocks = (variantIds: number[], adjustment: number, reason: string, operationKey: string) =>
+    patch<RawRecord>('/products/variants/batch/stock', { variant_ids: variantIds, adjustment, reason: reason.trim() }, {
+      headers: { 'Idempotency-Key': operationKey },
+    })
   const changeStatuses = (ids: number[], status: ProductStatus) => post<RawRecord>('/products/batch/status', { ids, status })
   const deleteProducts = (ids: number[]) => del<RawRecord>('/products/batch', { ids })
   const permanentlyDeleteProducts = (ids: number[]) => del<RawRecord>('/products/batch/permanent', { ids })
@@ -340,6 +364,7 @@ export const useProductApi = () => {
     changeStatus,
     adjustVariantStock,
     listStockAdjustments,
+    listStockMovements,
     changeVariantStatuses,
     adjustVariantStocks,
     changeStatuses,

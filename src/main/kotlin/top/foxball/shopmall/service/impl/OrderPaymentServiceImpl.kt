@@ -714,7 +714,7 @@ class OrderPaymentServiceImpl(
                 else -> OrderStatus.PAID
             }
         } else if (order.status == OrderStatus.PENDING_PAYMENT) OrderStatus.PAID else order.status
-        val previouslyFullyRefunded = previousStatus == OrderStatus.REFUNDED ||
+        val previouslyFullyRefunded = order.refundInventoryApplied || previousStatus == OrderStatus.REFUNDED ||
             order.deletedPreviousStatus == OrderStatus.REFUNDED || order.paymentStatus == OrderPaymentStatus.REFUNDED
         val previousRefundedAmount = order.refundedAmount
         order.refundedAmount = refunded
@@ -733,7 +733,11 @@ class OrderPaymentServiceImpl(
         if (order.hasFullDisputeLoss()) return
 
         if (successful.isNotEmpty() && refunded.compareTo(order.totalAmount) == 0) {
-            val wasCollected = order.paidAt != null || (order.status != OrderStatus.PENDING_PAYMENT && previousStatus in setOf(
+            val fulfilledBeforeDeletion = order.status == OrderStatus.DELETED && order.deletedPreviousStatus in setOf(
+                OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED,
+            )
+            val applyRefundInventory = !previouslyFullyRefunded && (!closed || fulfilledBeforeDeletion)
+            val wasCollected = fulfilledBeforeDeletion || order.paidAt != null || (order.status != OrderStatus.PENDING_PAYMENT && previousStatus in setOf(
                 OrderStatus.PAID, OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED,
             ))
             order.stripeRefundId = current?.takeIf { it.refund.status == PaymentRefundStatus.SUCCEEDED }
@@ -742,8 +746,10 @@ class OrderPaymentServiceImpl(
             if (!closed) order.status = OrderStatus.REFUNDED
             order.paymentCancellationPending = false
             order.refundedAt = order.refundedAt ?: LocalDateTime.now(clock)
+            // 同一订单锁和事务内保存幂等标记；后续 SKU 批量更新可能 clear 持久化上下文。
+            if (applyRefundInventory) order.refundInventoryApplied = true
             orderRepository.saveAndFlush(order)
-            if (!previouslyFullyRefunded && !closed) {
+            if (applyRefundInventory) {
                 val orderId = requireNotNull(order.id)
                 paymentInventoryService.applyFullRefund(order, wasCollected)
                 eventPublisher.publishInTx("ORDER", orderId, "REFUNDED", "{\"orderId\":$orderId}")

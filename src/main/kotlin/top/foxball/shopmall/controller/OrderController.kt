@@ -88,6 +88,8 @@ class OrderController(
             val paymentProvider: String,
         )
 
+        data class AttributeData(val code: String, val value: String)
+
         data class ItemData(
             @param:JsonProperty("variant_id")
             val variantId: Long,
@@ -96,6 +98,11 @@ class OrderController(
             val unitPrice: BigDecimal,
             @param:JsonProperty("line_total")
             val lineTotal: BigDecimal,
+            val sku: String,
+            val color: String,
+            val size: String?,
+            @param:JsonProperty("variant_attributes")
+            val variantAttributes: List<AttributeData>,
         )
 
         data class Response(
@@ -143,7 +150,18 @@ class OrderController(
             totalAmount = quote.amounts.totalAmount,
             expiresAt = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(quote.expiresAt),
             availableOptions = quote.availableOptions.map { OptionData(it.name, it.paymentProvider) },
-            items = quote.items.map { ItemData(it.variantId, it.quantity, it.unitPrice, it.lineTotal) },
+            items = quote.items.map {
+                ItemData(
+                    variantId = it.variantId,
+                    quantity = it.quantity,
+                    unitPrice = it.unitPrice,
+                    lineTotal = it.lineTotal,
+                    sku = it.options.sku,
+                    color = it.options.color,
+                    size = it.options.size,
+                    variantAttributes = it.options.attributes.map { (code, value) -> AttributeData(code, value) },
+                )
+            },
         )
         return builder.ok().data(rs).build()
     }

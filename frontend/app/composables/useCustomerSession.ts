@@ -42,7 +42,7 @@ export function useCustomerSession() {
   const route = useRoute()
   const router = useRouter()
 
-  const userId = computed(() => storedUserId.value || readUserIdFromToken(accessToken.value))
+  const userId = computed(() => readUserIdFromToken(accessToken.value) || storedUserId.value)
   const isAuthenticated = computed(() => Boolean(accessToken.value && userId.value))
 
   if (import.meta.client) {

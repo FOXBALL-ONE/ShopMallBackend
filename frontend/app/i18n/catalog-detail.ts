@@ -11,6 +11,7 @@ const en = {
   added: 'Added', addToCart: 'Add to cart', soldOut: 'Sold out', selectOptions: 'Select options',
   stock: '{count} in stock · {sku}', addedTitle: 'Added to cart', addedCopy: 'Added {count} × {name} to your cart.',
   addFailed: 'We could not add this item to your cart.', cartNotUpdated: 'Cart not updated',
+  cartLimitReached: 'Cart limit reached', cartQuantityChanged: 'Your cart quantity changed. Review how many you can still add.',
   details: 'Details', design: 'Design', care: 'Care', relatedEyebrow: 'More to explore', relatedTitle: 'You may also like',
   definitionsFallback: 'Options are shown from the available product variants.',
 }
@@ -30,6 +31,7 @@ const zh: DetailMessages = {
   added: '已添加', addToCart: '加入购物车', soldOut: '已售罄', selectOptions: '请选择规格',
   stock: '库存 {count} 件 · {sku}', addedTitle: '已加入购物车', addedCopy: '已将 {count} 件{name}加入购物车。',
   addFailed: '暂时无法将此商品加入购物车。', cartNotUpdated: '购物车未更新',
+  cartLimitReached: '购物车已达此规格上限', cartQuantityChanged: '购物车数量已变化，请确认该规格还能加入多少件。',
   details: '商品详情', design: '设计细节', care: '洗护说明', relatedEyebrow: '继续探索', relatedTitle: '你可能也喜欢',
   definitionsFallback: '当前按商品已有规格展示选项。',
 }
@@ -47,6 +49,7 @@ const ru: DetailMessages = {
   added: 'Добавлено', addToCart: 'В корзину', soldOut: 'Распродано', selectOptions: 'Выберите параметры',
   stock: 'В наличии: {count} · {sku}', addedTitle: 'Добавлено в корзину', addedCopy: 'В корзину добавлено: {name} × {count}.',
   addFailed: 'Не удалось добавить товар в корзину.', cartNotUpdated: 'Корзина не обновлена',
+  cartLimitReached: 'Достигнут лимит корзины', cartQuantityChanged: 'Количество в корзине изменилось. Проверьте, сколько единиц ещё можно добавить.',
   details: 'Описание', design: 'Детали дизайна', care: 'Уход', relatedEyebrow: 'Больше интересного', relatedTitle: 'Вам также может понравиться',
   definitionsFallback: 'Параметры показаны по доступным вариантам товара.',
 }

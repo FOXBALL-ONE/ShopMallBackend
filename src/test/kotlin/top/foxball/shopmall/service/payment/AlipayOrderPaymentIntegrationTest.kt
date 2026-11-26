@@ -692,6 +692,84 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `deleted fulfilled refund reverses sales once without restocking across queries and notifications`() {
+        for (previous in listOf(OrderStatus.DELIVERED, OrderStatus.COMPLETED)) {
+            val order = order().apply {
+                status = OrderStatus.DELETED
+                deletedPreviousStatus = previous
+                paymentStatus = OrderPaymentStatus.REFUNDING
+                refundPreviousStatus = OrderStatus.DELETED
+                refundAttemptKey = "deleted-fulfilled-$id"
+                alipayTradeNo = tradeNo(this)
+                paidAt = START.minusSeconds(300)
+                refundedAmount = BigDecimal("10.00")
+            }.let(orders::saveAndFlush)
+            val orderId = requireNotNull(order.id)
+            val variantId = stockFor(order)
+            transactions.executeWithoutResult { variants.findById(variantId).orElseThrow().salesVolume = 3 }
+            val attempt = requireNotNull(order.refundAttemptKey)
+            `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order))).thenAnswer {
+                assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+                AlipayRefundQuery.Confirmed(BigDecimal("40.00"))
+            }
+
+            repeat(2) { payments.reconcileRefund(orderId, attempt, submit = false) }
+            payments.queryRefund(orders.findById(orderId).orElseThrow())
+            val duplicateNotice = notification(order) + mapOf(
+                "notify_id" to "deleted-refund-$orderId",
+                "trade_status" to "TRADE_CLOSED",
+                "out_biz_no" to attempt,
+                "gmt_refund" to "2026-11-22 12:00:00",
+            )
+            `when`(gateway.verifyNotification(duplicateNotice)).thenReturn(true)
+            repeat(2) { assertTrue(payments.acceptWebhook(duplicateNotice)) }
+            `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_CLOSED"))
+            payments.queryPayment(orders.findById(orderId).orElseThrow(), synchronize = true)
+
+            val current = orders.findById(orderId).orElseThrow()
+            assertEquals(OrderStatus.DELETED, current.status)
+            assertEquals(previous, current.deletedPreviousStatus)
+            assertEquals(OrderPaymentStatus.REFUNDED, current.paymentStatus)
+            assertEquals(order.totalAmount, current.refundedAmount)
+            assertTrue(current.refundInventoryApplied)
+            assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+            assertEquals(2L, variants.findById(variantId).orElseThrow().salesVolume)
+            assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUNDED").size)
+        }
+    }
+
+    @Test
+    fun `deleted cancelled and already refunded alipay orders never account inventory again`() {
+        for (previous in listOf(OrderStatus.CANCELLED, OrderStatus.REFUNDED)) {
+            val order = order().apply {
+                status = OrderStatus.DELETED
+                deletedPreviousStatus = previous
+                paymentStatus = OrderPaymentStatus.REFUNDING
+                refundPreviousStatus = OrderStatus.DELETED
+                refundAttemptKey = "deleted-settled-$id"
+                alipayTradeNo = tradeNo(this)
+                paidAt = START.minusSeconds(300)
+            }.let(orders::saveAndFlush)
+            val orderId = requireNotNull(order.id)
+            val variantId = stockFor(order)
+            transactions.executeWithoutResult { variants.findById(variantId).orElseThrow().salesVolume = 3 }
+            val attempt = requireNotNull(order.refundAttemptKey)
+            `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+                .thenReturn(AlipayRefundQuery.Confirmed(order.totalAmount))
+
+            repeat(2) { payments.reconcileRefund(orderId, attempt, submit = false) }
+
+            val current = orders.findById(orderId).orElseThrow()
+            assertEquals(OrderStatus.DELETED, current.status)
+            assertEquals(previous, current.deletedPreviousStatus)
+            assertEquals(OrderPaymentStatus.REFUNDED, current.paymentStatus)
+            assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+            assertEquals(3L, variants.findById(variantId).orElseThrow().salesVolume)
+            assertTrue(outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUNDED").isEmpty())
+        }
+    }
+
+    @Test
     fun `conclusive refund rejection restores the order and recovery confirms with the original attempt`() {
         val order = order().apply {
             status = OrderStatus.REFUNDING

@@ -4,6 +4,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
+import top.foxball.shopmall.entity.jdbc.AllocationStatus
 import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
@@ -18,6 +19,7 @@ import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.service.DomainEventPublisher
+import top.foxball.shopmall.service.OrderStockMovementKind
 import top.foxball.shopmall.service.PaymentInventoryOperation
 import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
@@ -36,8 +38,9 @@ class PaymentInventoryService(
     private val clock: Clock,
 ) {
     /** 订单已加锁，运单锁顺序与发货、物流轨迹和远程面单回填一致。 */
-    fun applyFullRefund(order: OrderEntity, wasCollected: Boolean) =
+    fun applyFullRefund(order: OrderEntity, wasCollected: Boolean) {
         closeFulfillment(order, wasCollected, REFUND_CANCEL_REASON, REFUND_CANCEL_ERROR)
+    }
 
     fun applyFullDisputeLoss(order: OrderEntity, wasCollected: Boolean) =
         closeFulfillment(order, wasCollected, STRIPE_CHARGEBACK_LOST, "全额拒付，待确认承运商面单已作废")
@@ -59,10 +62,14 @@ class PaymentInventoryService(
         // 老订单可能只记录整单发货状态，缺少可核对的运单行。
         val shippedWithoutDetails = if (dispatchedIds.isEmpty()) {
             order.shippedAt != null || order.deliveredAt != null ||
-                order.refundPreviousStatus in setOf(OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED)
+                order.refundPreviousStatus in setOf(OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED) ||
+                (order.status == OrderStatus.DELETED && order.deletedPreviousStatus in setOf(
+                    OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED,
+                ))
         } else {
             !dispatchedItems.mapNotNull { it.shipment?.id }.toSet().containsAll(dispatchedIds)
         }
+        val remoteCancellationIds = mutableSetOf<Long>()
         for (shipment in shipments) {
             val shipmentId = requireNotNull(shipment.id)
             if (shipmentId in dispatchedIds || shipment.status !in activeLabelStatuses) continue
@@ -72,6 +79,7 @@ class PaymentInventoryService(
             if (needsRemoteCancel || shipment.status == ShipmentStatus.CANCEL_PENDING) {
                 shipment.status = ShipmentStatus.CANCEL_PENDING
                 shipment.lastTrackError = pendingMessage
+                remoteCancellationIds.add(shipmentId)
                 eventPublisher.publishInTx("SHIPMENT", shipmentId, "SHIPMENT_CANCEL_REQUESTED", """{"shipmentId":$shipmentId}""")
             } else {
                 shipment.status = ShipmentStatus.CANCELLED
@@ -79,11 +87,29 @@ class PaymentInventoryService(
                 eventPublisher.publishInTx("SHIPMENT", shipmentId, "SHIPMENT_CANCELLED", """{"shipmentId":$shipmentId}""")
             }
         }
+        // 面单作废结果不能证明承运商未揽收，已分配的货品由管理员核对实物后处理。
+        val uncertainQuantities = if (remoteCancellationIds.isEmpty()) {
+            emptyMap()
+        } else {
+            shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(remoteCancellationIds)
+                .filter { it.allocationStatus == AllocationStatus.ALLOCATED }
+                .groupingBy(ShipmentItem::orderItemId)
+                .fold(0L) { total, item -> total + item.quantity }
+        }
         for (item in orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId)) {
             val dispatchedQuantity = shippedQuantities[item.id] ?: 0L
             val unshippedQuantity = (item.quantity - dispatchedQuantity).coerceAtLeast(0).toInt()
-            if (unshippedQuantity > 0 && !shippedWithoutDetails) {
-                account(order, item, PaymentInventoryOperation.RESTOCK, unshippedQuantity)
+            val uncertainQuantity = minOf(uncertainQuantities[item.id] ?: 0L, unshippedQuantity.toLong()).toInt()
+            if (uncertainQuantity > 0) {
+                eventPublisher.recordRestockReview(order, item, uncertainQuantity, PaymentInventoryReview.CARRIER_CUSTODY_ERROR)
+            }
+            val immediatelyRestockable = unshippedQuantity - uncertainQuantity
+            if (immediatelyRestockable > 0 && !shippedWithoutDetails) {
+                account(
+                    order, item, PaymentInventoryOperation.RESTOCK, immediatelyRestockable,
+                    if (reason == REFUND_CANCEL_REASON) OrderStockMovementKind.REFUND_RESTOCK
+                    else OrderStockMovementKind.DISPUTE_RESTOCK,
+                )
             }
             if (wasCollected) account(order, item, PaymentInventoryOperation.DECREMENT_SALES)
         }
@@ -94,13 +120,19 @@ class PaymentInventoryService(
         item: OrderItem,
         operation: PaymentInventoryOperation,
         quantity: Int = item.quantity,
+        stockMovementKind: OrderStockMovementKind = OrderStockMovementKind.PAYMENT_STOCK_RELEASE,
     ) {
         val changed = when (operation) {
             PaymentInventoryOperation.RESTOCK -> productVariantRepository.restock(item.variantId, quantity)
             PaymentInventoryOperation.INCREMENT_SALES -> productVariantRepository.incrementSales(item.variantId, quantity)
             PaymentInventoryOperation.DECREMENT_SALES -> productVariantRepository.decrementSales(item.variantId, quantity)
         }
-        if (changed != 0) return
+        if (changed != 0) {
+            if (operation == PaymentInventoryOperation.RESTOCK) {
+                eventPublisher.recordStockMovement(order.orderNo, item.variantId, quantity, stockMovementKind)
+            }
+            return
+        }
 
         val orderId = requireNotNull(order.id)
         val review = PaymentInventoryReview(orderId, order.orderNo, item.id, item.variantId, quantity, operation)

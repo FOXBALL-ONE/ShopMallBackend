@@ -310,9 +310,13 @@ class ShoppingCartController(
     fun removeItem(
         @AuthenticationPrincipal userId: Long,
         @PathVariable("itemId") @Min(1) itemId: Long,
+        @RequestParam("expected_quantity", required = false) @Min(1) expectedQuantity: Int?,
     ): ResponseEntity<Response> {
         if (itemId < 1) {
             return builder.badRequest().message("购物车商品 ID 必须大于 0").build()
+        }
+        if (expectedQuantity != null && expectedQuantity < 1) {
+            return builder.badRequest().message("预期商品数量必须是正整数").build()
         }
 
         data class AttributeData(val code: String, val value: String)
@@ -364,7 +368,7 @@ class ShoppingCartController(
             val updatedAt: LocalDateTime?,
         )
 
-        val cart = shoppingCartService.removeItem(userId, itemId)
+        val cart = shoppingCartService.removeItem(userId, itemId, expectedQuantity)
             ?: return builder.notFound().message("购物车商品不存在").build()
         val list = cart.items.map { item ->
             ItemData(

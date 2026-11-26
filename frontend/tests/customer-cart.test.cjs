@@ -8,21 +8,22 @@ const vue = require('vue')
 
 const app = path.resolve(__dirname, '../app')
 
-function execute(file, globals = {}, imports = {}, probe = '') {
+function execute(file, globals = {}, imports = {}, probe = '', asyncSetup = false) {
   let source = fs.readFileSync(path.join(app, file), 'utf8')
   if (file.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   source = source.replaceAll('import.meta.server', 'false').replaceAll('import.meta.client', 'true')
   const module = { exports: {} }
-  vm.runInNewContext(ts.transpileModule(source + probe, {
+  const compiled = ts.transpileModule(source + probe, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText, {
+  }).outputText
+  const evaluation = vm.runInNewContext(asyncSetup ? `(async () => { ${compiled} })()` : compiled, {
     module, exports: module.exports,
     require: id => imports[id] ?? (id === 'vue'
       ? { ...vue, onMounted() {}, onBeforeUnmount() {} }
       : require(id)),
     ...globals,
   })
-  return module.exports
+  return asyncSetup ? evaluation.then(() => module.exports) : module.exports
 }
 
 function deferred() {
@@ -76,6 +77,7 @@ function quoteFor(input, quoteId = `quote-${input.currency}`) {
     ],
     items: input.variant_ids.map((variantId, index) => ({
       variant_id: variantId, quantity: input.quantities[index], unit_price: unitPrice, line_total: input.quantities[index] * unitPrice,
+      sku: `SKU-${variantId}`, color: 'BLACK', size: 'M', variant_attributes: [],
     })),
   }
 }
@@ -101,10 +103,6 @@ function harness(api, mobile = false) {
     },
   }
   let sessionForCart = session
-  const factory = execute('composables/useCustomerCart.ts', globals, {
-    '~/utils/customer-display': display,
-  })
-  const cart = factory.useCustomerCart()
   const storage = new Map()
   const checkoutSession = execute('composables/useOrderCheckoutSession.ts', {
     ...globals,
@@ -114,6 +112,11 @@ function harness(api, mobile = false) {
       removeItem: key => storage.delete(key),
     },
   }).useOrderCheckoutSession()
+  globals.useOrderCheckoutSession = () => checkoutSession
+  const factory = execute('composables/useCustomerCart.ts', globals, {
+    '~/utils/customer-display': display,
+  })
+  const cart = factory.useCustomerCart()
   const notices = []
   const redirects = []
   const openedTabs = []
@@ -150,24 +153,61 @@ function harness(api, mobile = false) {
         '~/utils/customer-display': display,
       }, '\nexport { updateQuantity };').updateQuantity
     },
-    checkout() {
-      return execute('pages/checkout/index.vue', {
+    checkout(orderNo, file = 'pages/checkout/index.vue') {
+      const checkoutGlobals = {
         ...globals,
         useCustomerCart: () => factory.useCustomerCart(),
         definePageMeta() {}, useHead() {},
+        useRoute: () => ({ query: { order: orderNo } }),
         useOrderCheckoutSession: () => checkoutSession,
         useToast: () => ({ add: notice => notices.push(notice) }),
         navigateTo: async () => {},
         window: browserWindow,
         URL,
-      }, {
+      }
+      const imports = {
         '~/composables/useCustomerAccountApi': {
           ...accountApi,
           useCustomerAccountApi: () => api,
         },
         '~/utils/customer-display': display,
         '~/utils/customer-payment': { ...browserPayment, isMobilePaymentDevice: () => mobile },
-      }, '\nmobile.value = isMobilePaymentDevice(); export const probe = { loadCheckout, openPaymentCheckout, canPay, selectedCurrency, currentQuote, lines, quoteNeedsReview, hasOrderConflict, pendingSubmission, submissionState, retrySeconds, requestError };').probe
+      }
+      const { useCustomerCheckout } = execute('composables/useCustomerCheckout.ts', checkoutGlobals, imports)
+      return execute(file, { ...checkoutGlobals, useCustomerCheckout }, imports, '\nexport { checkout as probe };').probe
+    },
+    async product(file, stock) {
+      const product = { id: 1, name: 'Product', variants: [{ id: 11, sku: 'SKU-11', color: 'BLACK', size: null, warehouse_volume: stock, attributes: [] }] }
+      const page = await execute(file, {
+        ...globals,
+        useRoute: () => ({ params: { id: '1' }, fullPath: '/product/1' }),
+        useRouter: () => ({}),
+        useHttp: () => ({}),
+        useCatalogApi: () => ({}),
+        useCustomerCart: () => factory.useCustomerCart(),
+        useAsyncData: key => {
+          const data = /definitions/.test(key()) ? [] : /reviews|related/.test(key()) ? { list: [] } : product
+          return { data: vue.ref(data), status: vue.ref('success'), error: vue.ref(null) }
+        },
+        useToast: () => ({ add: notice => notices.push(notice) }),
+        useHead() {},
+        setTimeout: () => 0,
+      }, {
+        '~/composables/useCustomerAccountApi': accountApi,
+        '~/utils/catalog-images': execute('utils/catalog-images.ts'),
+        '~/utils/catalog-variants': execute('utils/catalog-variants.ts'),
+      }, '\nexport const probe = { selectOption, quantity, maximumQuantity, canAddToCart, addButtonLabel, addToCart, addError };', true)
+      return page.probe
+    },
+    cancelled(orderNo, file = 'pages/orders/[orderNo]/payment/cancelled.vue') {
+      return execute(file, {
+        ...globals, definePageMeta() {}, useHead() {},
+        useRoute: () => ({ params: { orderNo } }),
+      }, {
+        '~/composables/useCustomerAccountApi': { ...accountApi, useCustomerAccountApi: () => api },
+        '~/utils/customer-display': display,
+        '~/utils/customer-payment': customerPayment,
+      }, '\nexport const probe = { loadPayment, paymentWindowOpen, checkoutTarget };').probe
     },
     logistics(orderNo) {
       const route = vue.reactive({ query: { order_no: orderNo } })
@@ -208,6 +248,823 @@ function harness(api, mobile = false) {
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const defaultAddresses = async () => ({ list: [{ id: 'address', is_default: true }] })
+const payableOrder = orderNo => ({
+  order_no: orderNo, status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT',
+  currency: 'USD', payment_provider: 'stripe', items: [],
+  expires_at: new Date(Date.now() + 300_000).toISOString(),
+})
+
+test('an unavailable cart refresh blocks pricing and payment until the customer retries', async () => {
+  let cartUnavailable = false
+  let quotes = 0
+  const orderKeys = []
+  const h = harness({
+    getCart: async () => {
+      if (cartUnavailable) throw new Error('Cart is unavailable')
+      return cartData(1, [11])
+    },
+    getAddresses: defaultAddresses,
+    quoteOrder: async input => quoteFor(input, `quote-${++quotes}`),
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: `key-${quotes}` }),
+    placeOrder: async (_input, key) => {
+      orderKeys.push(key)
+      throw orderError(409, 'Quote changed', { error: 'CHECKOUT_QUOTE_INVALID' })
+    },
+  })
+  const page = h.checkout()
+  await page.loadCheckout()
+  await tick()
+  assert.equal(page.canPay.value, true)
+  cartUnavailable = true
+  await page.openPaymentCheckout()
+  page.selectedCurrency.value = 'CNY'
+  await tick()
+  assert.equal(page.requestError.value, 'Cart is unavailable')
+  assert.equal(page.currentQuote.value, null)
+  assert.equal(page.canPay.value, false)
+  assert.equal(quotes, 1)
+  await page.openPaymentCheckout()
+  assert.deepEqual(orderKeys, ['key-1'])
+  cartUnavailable = false
+  await page.refreshCartForQuote()
+  await tick()
+  assert.equal(page.currentQuote.value.quote_id, 'quote-2')
+  assert.equal(page.currentQuote.value.currency, 'CNY')
+  assert.equal(page.canPay.value, true)
+})
+
+test('new checkout quotes only fresh items and pays while another receipt is blocked', async () => {
+  const blockedCleanup = deferred()
+  const removed = []
+  const additions = []
+  const newOrder = payableOrder('new-order')
+  const server = cartData(1, [11, 22])
+  const h = harness({
+    getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+    removeCartItem: async (id, expectedQuantity) => {
+      removed.push([id, expectedQuantity])
+      if (id === 11) await blockedCleanup.promise
+      server.items = server.items.filter(item => item.id !== id)
+      return structuredClone(server)
+    },
+    addCartItem: async (id) => { additions.push(id); return structuredClone(server) },
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'new-key' }),
+    placeOrder: async input => {
+      assert.deepEqual(Array.from(input.variant_ids), [22])
+      return { ...newOrder }
+    },
+    getOrderPayment: async () => ({ ...newOrder }),
+    openOrderCheckout: async () => ({ ...newOrder, checkout_url: 'https://checkout.stripe.com/c/pay/new' }),
+  })
+  h.checkoutSession.queueCartCleanup(1, 'old-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  const page = h.checkout()
+  await page.loadCheckout()
+  await tick()
+  assert.equal(page.canPay.value, true)
+  assert.deepEqual(Array.from(page.currentQuote.value.items, item => item.variant_id), [22])
+  await assert.rejects(h.cart.addItem(11, 1), /cartPage.orderedItem/)
+  assert.deepEqual(additions, [])
+  await page.openPaymentCheckout()
+  assert.deepEqual(h.redirects, ['https://checkout.stripe.com/c/pay/new'])
+  assert.deepEqual(removed, [[11, 1], [22, 1]])
+  assert.equal(h.checkoutSession.readCartCleanups().find(entry => entry.orderNo === newOrder.order_no).items.length, 0)
+  assert.equal(h.checkoutSession.readCartCleanups().find(entry => entry.orderNo === 'old-order').items.length, 1)
+  blockedCleanup.resolve()
+  await h.cart.completeCheckout()
+  assert.equal(h.cart.items.value.length, 0)
+})
+
+test('a late cart read cannot restore an item already removed by receipt cleanup', async () => {
+  const beginDelete = deferred()
+  const finishDelete = deferred()
+  const lateRead = deferred()
+  const h = harness({
+    getCart: async () => {
+      if (readOldSnapshot) {
+        readOldSnapshot = false
+        return lateRead.promise
+      }
+      return cartData(1, [11, 22])
+    },
+    removeCartItem: async () => {
+      beginDelete.resolve()
+      return finishDelete.promise
+    },
+  })
+  let readOldSnapshot = false
+  await h.cart.refresh(true)
+  h.checkoutSession.queueCartCleanup(1, 'paid-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  const cleanup = h.cart.completeCheckout()
+  await beginDelete.promise
+  readOldSnapshot = true
+  const refresh = h.cart.refresh(true)
+  await tick()
+  finishDelete.resolve(cartData(1, [22]))
+  await cleanup
+  lateRead.resolve(cartData(1, [11, 22]))
+  await refresh
+  assert.deepEqual(Array.from(h.cart.items.value, item => item.id), [22])
+  assert.deepEqual(Array.from(h.cart.selectedItems.value, item => item.id), [22])
+})
+
+test('a saved request replays its original order with a failed cart and address book', async () => {
+  const order = payableOrder('replayed-order')
+  const submissions = []
+  let addressReads = 0
+  const input = { variant_ids: [11], quantities: [1], address_id: 'saved-address', currency: 'USD', quote_id: 'saved-quote' }
+  const h = harness({
+    getCart: async () => { throw new Error('Cart unavailable') },
+    getAddresses: async () => { addressReads += 1; throw new Error('Address book unavailable') },
+    placeOrder: async (request, key) => { submissions.push([request, key]); return { ...order } },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/replayed' }),
+  })
+  h.setCheckoutContext({
+    customerId: 1, orderNo: null, idempotencyKey: 'original-key', startedAt: new Date().toISOString(),
+    cartItems: [{ id: 11, variant_id: 11, quantity: 1 }],
+    submission: { input, quote: quoteFor(input, input.quote_id) },
+  })
+  const page = h.checkout()
+  await page.loadCheckout()
+  assert.equal(page.canPay.value, true)
+  await page.openPaymentCheckout()
+  assert.deepEqual(JSON.parse(JSON.stringify(submissions)), [[input, 'original-key']])
+  assert.equal(addressReads, 0)
+  assert.deepEqual(h.redirects, ['https://checkout.stripe.com/c/pay/replayed'])
+  assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 1)
+})
+
+test('a confirmed order 404 clears its old context and allows a fresh checkout', async () => {
+  const orderReads = []
+  const h = harness({
+    getOrder: async orderNo => { orderReads.push(orderNo); throw orderError(404, 'Order not found') },
+    getCart: async () => cartData(1, [11]), getAddresses: defaultAddresses,
+  })
+  h.setCheckoutContext({ customerId: 1, orderNo: 'deleted-order', idempotencyKey: 'old-key', startedAt: new Date().toISOString() })
+  const page = h.checkout()
+  await page.loadCheckout()
+  await tick()
+  assert.deepEqual(orderReads, ['deleted-order'])
+  assert.equal(h.checkoutSession.read(), null)
+  assert.equal(page.pendingOrder.value, null)
+  assert.equal(page.canPay.value, true)
+})
+
+test('a replayed terminal business rejection clears uncertainty and shows the reason', async () => {
+  const submissions = []
+  const h = harness({
+    getCart: async () => cartData(1, [11]), getAddresses: defaultAddresses,
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'business-key' }),
+    placeOrder: async (_input, key) => {
+      submissions.push(key)
+      if (submissions.length === 1) throw orderError(503, 'Response lost', { transportFailure: true })
+      throw orderError(409, 'Verify your email to order.', { error: 'ORDER_SUBMISSION_REJECTED' })
+    },
+  })
+  const page = h.checkout()
+  await page.loadCheckout()
+  await tick()
+  await page.openPaymentCheckout()
+  assert.deepEqual(submissions, ['business-key', 'business-key'])
+  assert.equal(page.pendingSubmission.value, null)
+  assert.equal(h.checkoutSession.read(), null)
+  assert.equal(page.requestError.value, 'Verify your email to order.')
+})
+
+test('Stripe cancellation resumes the exact payable order', async () => {
+  const order = payableOrder('returned-order')
+  const orderReads = []
+  const h = harness({
+    getOrder: async orderNo => { orderReads.push(orderNo); return { ...order } },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/resumed' }),
+  })
+  const cancelled = h.cancelled(order.order_no)
+  await cancelled.loadPayment()
+  assert.equal(cancelled.paymentWindowOpen.value, true)
+  assert.equal(cancelled.checkoutTarget.value.path, '/checkout')
+  h.setCheckoutContext({
+    customerId: 1, orderNo: 'unrelated-do-not-touch', idempotencyKey: 'unrelated', startedAt: new Date().toISOString(),
+    cartItems: [{ id: 11, variant_id: 11, quantity: 1 }],
+  })
+  const page = h.checkout(cancelled.checkoutTarget.value.query.order)
+  await page.loadCheckout()
+  assert.deepEqual(orderReads, ['returned-order'])
+  assert.equal(page.pendingOrder.value.order_no, order.order_no)
+  assert.equal(page.canPay.value, true)
+  await page.openPaymentCheckout()
+  assert.deepEqual(h.redirects, ['https://checkout.stripe.com/c/pay/resumed'])
+  assert.equal(h.checkoutSession.read().orderNo, 'unrelated-do-not-touch')
+  assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+})
+
+test('product pages show sold out before selection and account for existing SKU quantities', async () => {
+  for (const file of ['pages/product/[id].vue']) {
+    const server = cartData(1, [11])
+    server.items[0].quantity = 98
+    server.items[0].stock = 150
+    const additions = []
+    const h = harness({
+      getCart: async () => structuredClone(server),
+      addCartItem: async (id, quantity) => {
+        additions.push([id, quantity])
+        server.items[0].quantity += quantity
+        return structuredClone(server)
+      },
+    })
+    const soldOut = await h.product(file, 0)
+    assert.equal(soldOut.addButtonLabel.value, 'productDetail.soldOut')
+    assert.equal(soldOut.canAddToCart.value, false)
+    await soldOut.addToCart()
+    assert.deepEqual(additions, [])
+
+    const inStock = await h.product(file, 150)
+    await tick()
+    inStock.selectOption('color', '"BLACK"')
+    assert.equal(inStock.maximumQuantity.value, 1)
+    assert.equal(inStock.canAddToCart.value, true)
+    await inStock.addToCart()
+    assert.deepEqual(additions, [[11, 1]])
+    assert.equal(inStock.maximumQuantity.value, 0)
+    assert.equal(inStock.canAddToCart.value, false)
+
+    server.items[0].quantity = 2
+    await h.cart.refresh(true)
+    const limitedStock = await h.product(file, 3)
+    await tick()
+    limitedStock.selectOption('color', '"BLACK"')
+    assert.equal(limitedStock.maximumQuantity.value, 1)
+    server.items[0].quantity = 3
+    await limitedStock.addToCart()
+    assert.equal(limitedStock.addError.value, 'productDetail.cartQuantityChanged')
+    assert.equal(limitedStock.addButtonLabel.value, 'productDetail.cartLimitReached')
+    assert.deepEqual(additions, [[11, 1]])
+  }
+})
+
+test('cart changes from another tab require review before the changed quantity can be ordered', async () => {
+  const server = cartData(1, [11])
+  const h = harness({ getCart: async () => structuredClone(server), getAddresses: defaultAddresses })
+  await h.cart.refresh()
+  server.items[0].quantity = 3
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.equal(checkout.lines.value[0].quantity, 3)
+  assert.equal(checkout.canPay.value, false)
+  h.cart.acknowledgeQuantityChanges()
+  await tick()
+  assert.equal(checkout.canPay.value, true)
+})
+
+test('stock invalidated during checkout is refreshed before the customer can quote the remaining items', async () => {
+  const server = cartData(1, [11, 22])
+  const requests = []
+  const h = harness({
+    getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+    quoteOrder: async input => {
+      requests.push(Array.from(input.variant_ids))
+      if (!server.items[0].purchasable && input.variant_ids.includes(11)) throw orderError(409, 'SKU 库存不足: 11')
+      return quoteFor(input)
+    },
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'first' }),
+    placeOrder: async () => { throw orderError(409, 'Quote changed', { error: 'CHECKOUT_QUOTE_INVALID' }) },
+  })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.equal(checkout.canPay.value, true)
+  server.items[0].purchasable = false
+  server.items[0].stock = 0
+  await checkout.openPaymentCheckout()
+  await tick()
+  assert.deepEqual(Array.from(h.cart.unavailableSelection.value, item => item.id), [11])
+  assert.deepEqual(requests, [[11, 22]])
+  assert.equal(checkout.canPay.value, false)
+  h.cart.acknowledgeUnavailableItems()
+  await tick()
+  assert.deepEqual(requests, [[11, 22], [22]])
+  assert.equal(checkout.canPay.value, true)
+})
+
+test('cart cleanup serializes expected quantity as a DELETE query while manual removal omits it', async () => {
+  const requests = []
+  const http = execute('composables/useHttp.ts', {
+    Headers, URL,
+    useCookie: () => vue.ref(null),
+    useToast: () => ({ add() {} }),
+    useRouter: () => ({}),
+    useRuntimeConfig: () => ({ public: { apiBase: 'https://shop.example.test/api' } }),
+    useStorefrontI18n: () => ({ currentLocale: vue.ref('en-US'), t: key => key }),
+    watch: vue.watch,
+    clearTimeout() {},
+  }, {
+    ofetch: { createFetch: () => async (url, options) => {
+      requests.push({ url, options })
+      return { status: 200, data: cartData(1, []) }
+    } },
+  }).useHttp()
+  const api = execute('composables/useCustomerAccountApi.ts', { useHttp: () => http }).useCustomerAccountApi()
+  await api.removeCartItem(11, 2)
+  await api.removeCartItem(22)
+  assert.equal(requests[0].url, '/cart/items/11')
+  assert.equal(requests[0].options.method, 'DELETE')
+  assert.equal(requests[0].options.query.expected_quantity, 2)
+  assert.deepEqual(Object.keys(requests[0].options.query), ['expected_quantity'])
+  assert.equal(requests[0].options.body, undefined)
+  assert.equal(requests[1].url, '/cart/items/22')
+  assert.equal(requests[1].options.query, undefined)
+})
+
+test('server quantity changed by another tab after refresh is preserved by conditional cleanup', async () => {
+  const server = cartData(1, [11])
+  const requests = []
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    removeCartItem: async (id, expectedQuantity) => {
+      requests.push([id, expectedQuantity])
+      // Another tab modifies the same persisted cart line after our GET response.
+      server.items[0].quantity = 2
+      server.items = server.items.filter(item => item.id !== id || (expectedQuantity !== undefined && item.quantity !== expectedQuantity))
+      return structuredClone(server)
+    },
+  })
+  h.checkoutSession.queueCartCleanup(1, 'confirmed-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  await h.cart.refresh(true)
+  await h.cart.completeCheckout()
+  assert.deepEqual(requests, [[11, 1]])
+  assert.equal(h.cart.items.value[0].quantity, 2)
+  assert.equal(h.checkoutSession.readCartCleanups().find(entry => entry.orderNo === 'confirmed-order').items.length, 0)
+  server.items[0].quantity = 1
+  h.checkoutSession.queueCartCleanup(1, 'confirmed-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  await h.cart.refresh(true)
+  assert.equal(requests.length, 1, 'a protected later edit must not be retried as an old purchase')
+  assert.equal(h.cart.items.value[0].quantity, 1)
+})
+
+test('manual cart deletion stays unconditional', async () => {
+  const requests = []
+  const h = harness({ removeCartItem: async (...args) => { requests.push(args); return cartData(1, []) } })
+  await h.cart.removeItem(11)
+  assert.deepEqual(requests, [[11]])
+})
+
+test('empty-cart reads and later additions remain selectable without overriding explicit deselection', async () => {
+  let server = cartData(1, [])
+  const h = harness({ getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+    addCartItem: async id => { server = cartData(1, [...server.items.map(item => item.id), id]); return structuredClone(server) } })
+  await h.cart.refresh(true)
+  await h.cart.addItem(11, 1)
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.equal(checkout.lines.value.length, 1)
+  assert.equal(checkout.canPay.value, true)
+  h.cart.selectItem(11, false)
+  await h.cart.addItem(22, 1)
+  assert.deepEqual(Array.from(h.cart.selectedItemIds.value), [22])
+  server.items[1].stock = 0
+  await h.cart.refresh(true)
+  assert.equal(h.cart.selectedItems.value.length, 0)
+  server.items[1].stock = 5
+  await h.cart.refresh(true)
+  assert.deepEqual(Array.from(h.cart.selectedItemIds.value), [22])
+})
+
+test('same-account token renewal preserves checkout selection and queued cart mutations', async () => {
+  let server = cartData(1, [11, 22])
+  const adding = deferred()
+  const requests = []
+  let h
+  h = harness({
+    getCart: async () => structuredClone(server),
+    getAddresses: defaultAddresses,
+    addCartItem: async id => {
+      requests.push(['add', id])
+      await adding.promise
+      h.session.accessToken.value = 'session-renewed'
+      server = cartData(1, [...server.items.map(item => item.id), id])
+      return structuredClone(server)
+    },
+    updateCartItem: async (id, quantity) => {
+      requests.push(['update', id, quantity])
+      server.items.find(item => item.id === id).quantity = quantity
+      return structuredClone(server)
+    },
+  })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  h.cart.selectItem(22, false)
+  await tick()
+  assert.equal(checkout.canPay.value, true)
+
+  const add = h.cart.addItem(33, 1)
+  const update = h.cart.updateItem(11, 2)
+  adding.resolve()
+  await Promise.all([add, update])
+  await h.cart.refresh(true)
+  await tick()
+  assert.deepEqual(requests, [['add', 33], ['update', 11, 2]])
+  assert.deepEqual(Array.from(h.cart.selectedItemIds.value), [11, 33])
+  assert.deepEqual(Array.from(checkout.currentQuote.value.items, item => item.variant_id), [11, 33])
+  assert.equal(checkout.canPay.value, true)
+})
+
+test('a switched access token identifies the new account while the remembered account cookie catches up', () => {
+  const tokenFor = id => `jwt.${Buffer.from(JSON.stringify({ sub: String(id) })).toString('base64url')}.signature`
+  const token = vue.ref(tokenFor(1))
+  const rememberedId = vue.ref(1)
+  const { useCustomerSession } = execute('composables/useCustomerSession.ts', {
+    atob, computed: vue.computed,
+    useCookie: key => key === 'chat_auth_token' ? token : rememberedId,
+    useRoute: () => ({}),
+    useRouter: () => ({}),
+    watch: vue.watch,
+  })
+  const session = useCustomerSession()
+  assert.equal(session.userId.value, 1)
+  token.value = tokenFor(2)
+  assert.equal(session.userId.value, 2)
+  assert.equal(session.isAuthenticated.value, true)
+  token.value = null
+  assert.equal(session.isAuthenticated.value, false)
+})
+
+test('a selected item that becomes unavailable or disappears blocks checkout until explicitly excluded', async () => {
+  let server = cartData(1, [11, 22, 33])
+  const quoteRequests = []
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    getAddresses: defaultAddresses,
+    quoteOrder: async input => {
+      quoteRequests.push(Array.from(input.variant_ids))
+      return quoteFor(input)
+    },
+  })
+  await h.cart.refresh(true)
+  server.items[1].stock = 0
+  server.items[1].purchasable = false
+  server.items.pop()
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.deepEqual(quoteRequests, [])
+  assert.equal(checkout.canPay.value, false)
+  await checkout.openPaymentCheckout()
+  assert.deepEqual(h.openedTabs, [])
+  assert.deepEqual(Array.from(h.cart.unavailableSelection.value, item => item.name), ['Product 22', 'Product 33'])
+
+  h.cart.acknowledgeUnavailableItems()
+  await tick()
+  assert.deepEqual(quoteRequests, [[11]])
+  assert.equal(checkout.canPay.value, true)
+  server = cartData(1, [11, 22])
+  await h.cart.refresh(true)
+  assert.deepEqual(Array.from(h.cart.selectedItemIds.value), [11], 'a restocked line still needs customer selection after explicit exclusion')
+})
+
+test('checkout preserves the reviewed selection when another tab adds a line or unselected stock returns', async () => {
+  let server = cartData(1, [11, 22, 44])
+  server.items[2].stock = 0
+  const submissions = []
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    getAddresses: defaultAddresses,
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'key' }),
+    placeOrder: async input => {
+      submissions.push(Array.from(input.variant_ids))
+      throw orderError(400, 'Captured input')
+    },
+  })
+  await h.cart.refresh(true)
+  h.cart.selectItem(22, false)
+  server = cartData(1, [11, 22, 33, 44])
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.deepEqual(Array.from(h.cart.items.value, item => item.id), [11, 22, 33, 44])
+  assert.deepEqual(Array.from(checkout.currentQuote.value.items, item => item.variant_id), [11])
+  await checkout.openPaymentCheckout()
+  assert.deepEqual(submissions, [[11]])
+
+  h.cart.selectItem(33, true)
+  await tick()
+  assert.deepEqual(Array.from(checkout.currentQuote.value.items, item => item.variant_id), [11, 33])
+})
+
+test('a confirmed unpaid order pays while cart cleanup is still running and retains its retry receipt on failure', async () => {
+  let reads = 0
+  let server = cartData(1, [11])
+  const cleanup = deferred()
+  const removals = []
+  const order = {
+    order_no: 'confirmed-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT',
+    currency: 'USD', payment_provider: 'stripe', items: [], expires_at: new Date(Date.now() + 300_000).toISOString(),
+  }
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    getAddresses: async () => { throw new Error('addresses temporarily unavailable') },
+    removeCartItem: async (id, expectedQuantity) => {
+      removals.push([id, expectedQuantity])
+      if (removals.length === 1) await cleanup.promise
+      server = cartData(1, [])
+      return structuredClone(server)
+    },
+    getOrder: async () => { reads++; return { ...order } },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/confirmed' }),
+  })
+  h.setCheckoutContext({
+    customerId: 1, idempotencyKey: 'confirmed-key', orderNo: order.order_no, startedAt: new Date().toISOString(),
+    cartItems: [{ id: 11, variant_id: 11, quantity: 1 }],
+  })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.equal(reads, 1)
+  assert.equal(checkout.pendingOrder.value.order_no, order.order_no)
+  assert.deepEqual(removals, [[11, 1]])
+  assert.equal(checkout.canPay.value, true)
+  await checkout.openPaymentCheckout()
+  assert.deepEqual(h.redirects, ['https://checkout.stripe.com/c/pay/confirmed'])
+  cleanup.reject(new Error('cart deletion temporarily unavailable'))
+  await tick()
+  assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 1)
+  await h.cart.refresh(true)
+  await h.cart.completeCheckout()
+  assert.deepEqual(removals, [[11, 1], [11, 1]])
+  assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+  assert.equal(checkout.canPay.value, true)
+})
+
+test('more than ten cart lines require visible selection rather than silently dropping a line', async () => {
+  const h = harness({ getCart: async () => cartData(1, Array.from({ length: 11 }, (_, index) => index + 1)) })
+  await h.cart.refresh(true)
+  assert.equal(h.cart.selectedItems.value.length, 11)
+  assert.equal(h.cart.canCheckout.value, false)
+  h.cart.selectItem(11, false)
+  assert.equal(h.cart.selectedSubtotal.value, 100)
+  assert.equal(h.cart.canCheckout.value, true)
+  for (const file of ['pages/cart.vue', 'components/StoreCartPopover.vue']) {
+    const source = fs.readFileSync(path.join(app, file), 'utf8')
+    const { parse, compileTemplate } = require('vue/compiler-sfc')
+    const { descriptor } = parse(source)
+    assert.deepEqual(compileTemplate({ source: descriptor.template.content, filename: file, id: file }).errors, [])
+    assert.match(descriptor.template.content, /type="checkbox"/)
+    assert.match(descriptor.template.content, /customerCart\.selectItem\(item.id/)
+    assert.match(descriptor.template.content, /checkoutPage.lineLimit/)
+    assert.match(source, /customerCart\.selectedSubtotal/)
+  }
+})
+
+test('actual cart, popover, checkout and saved-order summaries retain custom SKU attributes', async () => {
+  const server = cartData(1, [11])
+  server.items[0].variant_attributes = [{ code: 'cup', value: 'D' }, { code: 'color', value: 'BLACK' }]
+  const h = harness({
+    getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+    quoteOrder: async input => {
+      const quote = quoteFor(input)
+      quote.items[0].variant_attributes = [...server.items[0].variant_attributes].reverse()
+      return quote
+    },
+  })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.match(checkout.lines.value[0].detail, /cup: D/)
+  assert.equal(checkout.canPay.value, true, 'attribute ordering does not change what is being purchased')
+  for (const file of ['pages/cart.vue', 'components/StoreCartPopover.vue']) {
+    const page = execute(file, {
+      useCustomerCart: () => h.cart, useCustomerSession: () => h.session,
+      useToast: () => ({ add() {} }), useStorefrontI18n: () => ({ t: key => key, formatMoney: String }),
+      definePageMeta() {}, useHead() {}, defineEmits: () => () => {},
+    }, { '~/utils/customer-display': display,
+      '~/composables/useCustomerAccountApi': { useCustomerAccountApi: () => ({}), customerRequestMessage: String },
+    }, '\nexport { itemVariant };')
+    assert.match(page.itemVariant(server.items[0]), /cup: D/)
+    assert.equal(page.itemVariant(server.items[0]).match(/BLACK/g).length, 1)
+  }
+  h.setCheckoutContext({ customerId: 1, idempotencyKey: 'saved', orderNo: 'saved-order', startedAt: new Date().toISOString() })
+  const savedOrder = {
+    order_no: 'saved-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT',
+    currency: 'USD', items: [{ id: 1, quantity: 1, product_snapshot: JSON.stringify({ name: 'Piece', color: 'BLACK', size: 'M', variantAttributes: { cup: 'D' } }) }],
+  }
+  const restored = harness({ getCart: async () => server, getAddresses: defaultAddresses, getOrder: async () => savedOrder })
+  restored.setCheckoutContext(h.checkoutSession.read())
+  const page = restored.checkout()
+  await page.loadCheckout()
+  assert.match(page.lines.value[0].detail, /cup: D/)
+  assert.match(page.lines.value[0].detail, /size: M/)
+})
+
+test('a same-price quote uses current SKU options and requires explicit review before payment', async () => {
+  let server = cartData(1, [11])
+  const submissions = []
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    getAddresses: defaultAddresses,
+    quoteOrder: async input => {
+      const quote = quoteFor(input)
+      Object.assign(quote.items[0], { sku: 'SKU-NEW', color: 'RED', size: 'L', variant_attributes: [{ code: 'cup', value: 'D' }] })
+      return quote
+    },
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'key' }),
+    placeOrder: async input => {
+      submissions.push(input)
+      throw orderError(400, 'Captured purchase')
+    },
+  })
+  await h.cart.refresh(true)
+  server = cartData(1, [11])
+  Object.assign(server.items[0], { sku: 'SKU-NEW', color: 'RED', size: 'L', variant_attributes: [{ code: 'cup', value: 'D' }] })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.equal(checkout.currentQuote.value.total_amount, 10)
+  assert.match(checkout.lines.value[0].detail, /color: RED · size: L · cup: D/)
+  assert.deepEqual(Array.from(checkout.changedQuotedItems.value, item => item.sku), ['SKU-NEW'])
+  assert.equal(checkout.canPay.value, false)
+  await checkout.openPaymentCheckout()
+  assert.deepEqual(submissions, [])
+
+  checkout.confirmQuoteSpecifications()
+  assert.equal(checkout.canPay.value, true)
+  await checkout.openPaymentCheckout()
+  assert.equal(submissions[0].quote_id, 'quote-USD')
+})
+
+test('confirmed orders remove only submitted unchanged cart lines even when payment launch fails', async () => {
+  let server = cartData(1, [11, 22])
+  const removed = []
+  let submitted = 0
+  const order = { order_no: 'clean-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT', currency: 'USD', payment_provider: 'stripe', items: [], expires_at: new Date(Date.now() + 300000).toISOString() }
+  const h = harness({
+    getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'clean-key' }),
+    placeOrder: async () => { submitted++; return { ...order } },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => { throw new Error('payment temporarily unavailable') },
+    removeCartItem: async id => { removed.push(id); server.items = server.items.filter(item => item.id !== id); return structuredClone(server) },
+  })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  h.cart.selectItem(22, false)
+  await tick()
+  await checkout.openPaymentCheckout()
+  assert.deepEqual(removed, [11])
+  assert.deepEqual(server.items.map(item => item.id), [22])
+  assert.equal(h.checkoutSession.read().orderNo, order.order_no)
+  await checkout.openPaymentCheckout()
+  assert.equal(submitted, 1)
+  assert.deepEqual(removed, [11])
+})
+
+test('failed cleanup persists independently and retries safely after order context is cleared', async () => {
+  let server = cartData(1, [11])
+  let attempts = 0
+  const h = harness({ getCart: async () => structuredClone(server),
+    removeCartItem: async id => {
+      attempts++
+      if (attempts === 1) throw new Error('offline')
+      server.items = server.items.filter(item => item.id !== id)
+      return structuredClone(server)
+    } })
+  h.checkoutSession.queueCartCleanup(1, 'created', [{ id: 11, variant_id: 11, quantity: 1 }])
+  await h.cart.refresh(true)
+  await assert.rejects(h.cart.completeCheckout(), /offline/)
+  assert.equal(h.cart.isBusy.value, false)
+  h.checkoutSession.clear()
+  // Simulate a full app reload with the same per-account browser session storage.
+  const fresh = harness({ getCart: async () => structuredClone(server), removeCartItem: async id => {
+    attempts++; server.items = server.items.filter(item => item.id !== id); return structuredClone(server)
+  } })
+  for (const [key, value] of h.storage) fresh.storage.set(key, value)
+  await fresh.cart.refresh(true)
+  await fresh.cart.completeCheckout()
+  assert.equal(fresh.cart.items.value.length, 0)
+  assert.equal(attempts, 2)
+  server = cartData(1, [33])
+  fresh.checkoutSession.queueCartCleanup(1, 'created', [{ id: 33, variant_id: 33, quantity: 1 }])
+  await fresh.cart.refresh(true)
+  assert.equal(fresh.cart.items.value.length, 1, 'a completed order cannot be queued for cleanup a second time')
+  assert.equal(attempts, 2)
+})
+
+test('cleanup retains changed quantities and new same-SKU lines, and isolates accounts', async () => {
+  const server = cartData(1, [11, 22, 33])
+  server.items[0].quantity = 2
+  server.items[2].variant_id = 11
+  let removed = 0
+  const h = harness({ getCart: async () => structuredClone(server), removeCartItem: async () => { removed++; return server } })
+  h.checkoutSession.queueCartCleanup(1, 'earlier', [{ id: 11, variant_id: 11, quantity: 1 }, { id: 99, variant_id: 11, quantity: 1 }])
+  await h.cart.refresh(true)
+  assert.equal(removed, 0)
+  assert.equal(h.cart.items.value.length, 3)
+  server.items[0].quantity = 1
+  h.checkoutSession.queueCartCleanup(1, 'earlier', [{ id: 11, variant_id: 11, quantity: 1 }])
+  await h.cart.refresh(true)
+  assert.equal(removed, 0, 'an intentionally retained edit must not be removed by a later refresh')
+  h.checkoutSession.queueCartCleanup(1, 'pending-account-a', [{ id: 22, variant_id: 22, quantity: 1 }])
+  h.session.userId.value = 2
+  assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+  h.checkoutSession.writeCartCleanup(1, 'pending-account-a', [])
+  h.session.userId.value = 1
+  assert.equal(h.checkoutSession.readCartCleanups().find(item => item.orderNo === 'pending-account-a').items.length, 1)
+})
+
+test('queued cart additions finish before cleanup compares the original purchase snapshot', async () => {
+  let server = cartData(1, [11])
+  const read = deferred()
+  let reads = 0
+  let removed = 0
+  const h = harness({ getCart: async () => ++reads === 1 ? read.promise : structuredClone(server),
+    addCartItem: async () => { server.items[0].quantity++; return structuredClone(server) },
+    removeCartItem: async () => { removed++; return cartData(1, []) } })
+  const refresh = h.cart.refresh(true)
+  await tick()
+  const add = h.cart.addItem(11, 1)
+  h.checkoutSession.queueCartCleanup(1, 'created', [{ id: 11, variant_id: 11, quantity: 1 }])
+  read.resolve(cartData(1, [11]))
+  await Promise.all([refresh, add])
+  await h.cart.completeCheckout()
+  assert.equal(removed, 0)
+  assert.equal(h.cart.items.value[0].quantity, 2)
+})
+
+test('ambiguous order creation retains its cart until the original key confirms one order after reload', async () => {
+  let server = cartData(1, [11])
+  let removed = 0
+  let accepted = false
+  const keys = []
+  const order = { order_no: 'ambiguous-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT', currency: 'USD', payment_provider: 'stripe', items: [], expires_at: new Date(Date.now() + 300000).toISOString() }
+  const api = {
+    getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'original-key' }),
+    placeOrder: async (_input, key) => {
+      keys.push(key)
+      if (!accepted) throw orderError(503, 'unknown result', { transportFailure: true })
+      return { ...order }
+    },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/ambiguous' }),
+    removeCartItem: async id => { removed++; server.items = server.items.filter(item => item.id !== id); return structuredClone(server) },
+  }
+  const first = harness(api)
+  const page = first.checkout()
+  await page.loadCheckout()
+  await tick()
+  await page.openPaymentCheckout()
+  assert.equal(removed, 0)
+  assert.equal(server.items.length, 1)
+  assert.equal(first.checkoutSession.readCartCleanups().length, 0)
+  assert.deepEqual(Array.from(first.checkoutSession.read().cartItems, item => item.id), [11])
+  const restored = harness(api)
+  for (const [key, value] of first.storage) restored.storage.set(key, value)
+  accepted = true
+  const retry = restored.checkout()
+  await retry.loadCheckout()
+  await tick()
+  await retry.openPaymentCheckout()
+  assert.ok(keys.every(key => key === 'original-key'))
+  assert.equal(removed, 1)
+  assert.equal(server.items.length, 0)
+  assert.equal(restored.redirects.length, 1)
+})
+
+test('storage failure after order confirmation cannot make retry create a replacement order', async () => {
+  let created = 0
+  const order = { order_no: 'storage-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT', currency: 'USD', payment_provider: 'stripe', items: [], expires_at: new Date(Date.now() + 300000).toISOString() }
+  let h
+  h = harness({ getCart: async () => cartData(1, [11]), getAddresses: defaultAddresses,
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'storage-key' }),
+    placeOrder: async () => { created++; h.storage.set = () => { throw new Error('quota exceeded') }; return { ...order } },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/storage' }),
+  })
+  const page = h.checkout()
+  await page.loadCheckout()
+  await tick()
+  await page.openPaymentCheckout()
+  assert.equal(h.redirects.length, 1)
+  await page.openPaymentCheckout()
+  assert.equal(created, 1)
+  assert.equal(h.redirects.length, 2)
+  assert.equal(h.cart.isBusy.value, false)
+})
+
+test('base and custom size and color both survive cart and snapshot display without duplicate identical values', () => {
+  const item = cartData(1, [11]).items[0]
+  item.variant_attributes = [{ code: 'size', value: 'LONG' }, { code: 'color', value: 'WARM' }, { code: 'cup', value: 'D' }]
+  const text = display.customerCartItemVariant(item)
+  assert.match(text, /size: M/)
+  assert.match(text, /size: LONG/)
+  assert.match(text, /color: BLACK/)
+  assert.match(text, /color: WARM/)
+  const snapshot = display.parseProductSnapshot(JSON.stringify({ name: item.name, size: item.size, color: item.color, variant_attributes: item.variant_attributes }))
+  assert.equal(snapshot.variant, text)
+  item.variant_attributes[0].value = 'M'
+  assert.equal(display.customerCartItemVariant(item).match(/size: M/g).length, 1)
+})
 
 test('both cart quantity controls reduce an overstock line to the available quantity', async () => {
   const requests = []
@@ -483,6 +1340,7 @@ test('checkout restores the submitted quote, key and cooldown after an ambiguous
   assert.equal(reloaded.retrySeconds.value, 60)
   assert.equal(reloaded.lines.value.length, 1)
   assert.equal(reloaded.lines.value[0].lineTotal, 10)
+  assert.match(reloaded.lines.value[0].detail, /color: BLACK · size: M/)
   assert.match(reloaded.lines.value[0].key, /11$/)
   await reloaded.openPaymentCheckout()
   assert.equal(submissions.length, 2)

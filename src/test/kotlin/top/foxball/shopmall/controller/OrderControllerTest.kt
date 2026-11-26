@@ -31,6 +31,7 @@ import top.foxball.shopmall.controller.admin.AdminOrderController
 import top.foxball.shopmall.handler.GlobalExceptionHandler
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
+import top.foxball.shopmall.handler.OrderSubmissionRejectedException
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
 import top.foxball.shopmall.service.AdminOrderPaymentView
 import top.foxball.shopmall.service.AdminOrderCapabilities
@@ -40,6 +41,7 @@ import top.foxball.shopmall.service.CheckoutAmounts
 import top.foxball.shopmall.service.CheckoutCurrency
 import top.foxball.shopmall.service.CheckoutQuote
 import top.foxball.shopmall.service.CheckoutQuoteItem
+import top.foxball.shopmall.service.CheckoutVariantOptions
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderCheckoutView
@@ -122,7 +124,27 @@ class OrderControllerTest {
     }
 
     @Test
-    fun `quote returns CNY line amounts provider options and local ISO expiry`() {
+    fun `matching terminal submission replay exposes an explicit conflict error`() {
+        authenticate(7L)
+        val addressId = UUID.randomUUID()
+        val command = PlaceOrderCommand(items = listOf(OrderLineCommand(40, 1)), addressId = addressId)
+        val reason = "收货地址不存在"
+        `when`(orderService.placeOrder(7L, command, "terminal-key")).thenThrow(OrderSubmissionRejectedException(reason))
+
+        mockMvc.perform(
+            post("/api/orders")
+                .header("Idempotency-Key", "terminal-key")
+                .param("variant_ids", "40")
+                .param("quantities", "1")
+                .param("address_id", addressId.toString()),
+        )
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.data.error").value("ORDER_SUBMISSION_REJECTED"))
+            .andExpect(jsonPath("$.message").value(reason))
+    }
+
+    @Test
+    fun `quote returns CNY line amounts and authoritative SKU options`() {
         authenticate(7L)
         val addressId = UUID.randomUUID()
         val quoteId = UUID.randomUUID()
@@ -135,7 +157,15 @@ class OrderControllerTest {
                 CheckoutAmounts(total, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, total),
                 LocalDateTime.parse("2026-11-22T03:05:00"),
                 CheckoutCurrency.entries,
-                listOf(CheckoutQuoteItem(40, 2, BigDecimal("7.02"), total)),
+                listOf(
+                    CheckoutQuoteItem(
+                        40,
+                        2,
+                        BigDecimal("7.02"),
+                        total,
+                        CheckoutVariantOptions("SWIM-40", "Blue", "S/M", mapOf("top_size" to "S", "bottom_size" to "M")),
+                    ),
+                ),
             ),
         )
 
@@ -155,6 +185,13 @@ class OrderControllerTest {
             .andExpect(jsonPath("$.data.available_options[0].payment_provider").value("stripe"))
             .andExpect(jsonPath("$.data.items[0].variant_id").value(40))
             .andExpect(jsonPath("$.data.items[0].unit_price").value(7.02))
+            .andExpect(jsonPath("$.data.items[0].sku").value("SWIM-40"))
+            .andExpect(jsonPath("$.data.items[0].color").value("Blue"))
+            .andExpect(jsonPath("$.data.items[0].size").value("S/M"))
+            .andExpect(jsonPath("$.data.items[0].variant_attributes[0].code").value("top_size"))
+            .andExpect(jsonPath("$.data.items[0].variant_attributes[0].value").value("S"))
+            .andExpect(jsonPath("$.data.items[0].variant_attributes[1].code").value("bottom_size"))
+            .andExpect(jsonPath("$.data.items[0].variant_attributes[1].value").value("M"))
             .andExpect(jsonPath("$.data.total_amount").value(14.04))
     }
 

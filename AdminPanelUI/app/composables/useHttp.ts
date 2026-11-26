@@ -29,6 +29,8 @@ export interface HttpRequestOptions<T> extends Omit<FetchOptions<"json">, "baseU
     payloadMode?: ParamMode;
     params?: QueryParams;
     body?: T;
+    /** Keep an operation and its retry tied to the original administrator. */
+    expectedAdminUserId?: number;
 }
 
 const UNAUTHORIZED_STATUS = 401;
@@ -242,7 +244,7 @@ export const useHttp = (baseURL?: string) => {
         payload?: TPayload,
         options: HttpRequestOptions<TPayload> = {},
     ): Promise<ApiResult<TResponse>> => {
-        const {payloadMode = "query", method = "GET", params, body, ...fetchOptions} = options;
+        const {payloadMode = "query", method = "GET", params, body, expectedAdminUserId, ...fetchOptions} = options;
         const query = payloadMode === "query"
             ? (params ?? (payload as QueryParams | undefined))
             : params;
@@ -251,10 +253,25 @@ export const useHttp = (baseURL?: string) => {
             : undefined;
         let replayWithRefreshedToken = false;
 
+        const matchesExpectedAdministrator = (token: string | null | undefined): boolean => {
+            if (expectedAdminUserId === undefined) return true;
+            if (!token || authUser.value?.role !== "ADMIN" || authUser.value.id !== expectedAdminUserId) return false;
+            try {
+                const payload = token.trim().split(".")[1];
+                if (!payload) return false;
+                const claims = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+                return claims.typ === "access" && claims.role === "ADMIN" && String(claims.sub) === String(expectedAdminUserId);
+            } catch {
+                return false;
+            }
+        };
+        const changedAdministrator = () => createError({statusCode: 403, statusMessage: "管理员会话已变化，请核对账号后重试"});
         const send = async () => {
             const requestHeaders = new Headers(fetchOptions.headers as HeadersInit | undefined);
-            const authorization = normalizeAuthorization(authToken.value);
-            if (authorization && (replayWithRefreshedToken || !requestHeaders.has("Authorization"))) {
+            const token = authToken.value;
+            const authorization = normalizeAuthorization(token);
+            if (!matchesExpectedAdministrator(token)) throw changedAdministrator();
+            if (authorization && (expectedAdminUserId !== undefined || replayWithRefreshedToken || !requestHeaders.has("Authorization"))) {
                 requestHeaders.set("Authorization", authorization);
             }
 
@@ -325,6 +342,7 @@ export const useHttp = (baseURL?: string) => {
                 continue;
             }
 
+            if (!matchesExpectedAdministrator(refreshed.token)) throw changedAdministrator();
             authToken.value = refreshed.token;
             replayWithRefreshedToken = true;
             try {

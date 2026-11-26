@@ -18,6 +18,7 @@ import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
@@ -90,7 +91,7 @@ class OrderTimeoutProcessingIntegrationTest @Autowired constructor(
     @Test
     fun `processing order keeps its reserved inventory and creates no timeout events`() {
         val order = createOrder("PROCESSING", paymentStatus = OrderPaymentStatus.PROCESSING)
-        val variant = createInventory(order)
+        val variantId = requireNotNull(createInventory(order).id)
         val orderId = requireNotNull(order.id)
         entityManager.clear()
 
@@ -101,15 +102,16 @@ class OrderTimeoutProcessingIntegrationTest @Autowired constructor(
         assertEquals(OrderPaymentStatus.PROCESSING, reloaded.paymentStatus)
         assertNull(reloaded.cancelledAt)
         assertNull(reloaded.cancelReason)
-        assertEquals(5, variantRepository.findById(requireNotNull(variant.id)).orElseThrow().warehouseVolume)
-        assertEquals(0L, outboxRepository.count())
+        assertEquals(5, variantRepository.findById(variantId).orElseThrow().warehouseVolume)
+        assertTrue(orderEvents(orderId).isEmpty())
+        assertTrue(stockMovements(variantId).isEmpty())
         verifyNoInteractions(paymentService)
     }
 
     @Test
     fun `real timeout CAS rejects processing that starts after the processor reads the order`() {
         val order = createOrder("PROCESSING-RACE")
-        val variant = createInventory(order)
+        val variantId = requireNotNull(createInventory(order).id)
         val orderId = requireNotNull(order.id)
         entityManager.clear()
         val delegate = orderRepository
@@ -150,60 +152,62 @@ class OrderTimeoutProcessingIntegrationTest @Autowired constructor(
         assertNull(reloaded.cancelledAt)
         assertNull(reloaded.cancelReason)
         assertFalse(reloaded.paymentCancellationPending)
-        assertEquals(5, variantRepository.findById(requireNotNull(variant.id)).orElseThrow().warehouseVolume)
-        assertEquals(0L, outboxRepository.count())
+        assertEquals(5, variantRepository.findById(variantId).orElseThrow().warehouseVolume)
+        assertTrue(orderEvents(orderId).isEmpty())
+        assertTrue(stockMovements(variantId).isEmpty())
         verifyNoInteractions(paymentService)
     }
 
     @Test
     fun `repeated scheduler scans and stale ids restock once and persist one pair of timeout events`() {
         val order = createOrder("REPEATED-SCAN", expiresAt = clock.instant(), sessionId = "cs_repeated_scan")
-        val variant = createInventory(order)
+        val variantId = requireNotNull(createInventory(order).id)
         val orderId = requireNotNull(order.id)
         val scheduler = OrderTimeoutScheduler(orderRepository, processor, clock)
         TestTransaction.flagForCommit()
         TestTransaction.end()
 
-        `when`(checkoutGuard.canRelease(orderId, "cs_repeated_scan", null)).thenReturn(true)
-        repeat(3) { scheduler.cancelExpiredOrders() }
-        repeat(3) { processor.cancelExpired(orderId) }
+        try {
+            `when`(checkoutGuard.canRelease(orderId, "cs_repeated_scan", null)).thenReturn(true)
+            repeat(3) { scheduler.cancelExpiredOrders() }
+            repeat(3) { processor.cancelExpired(orderId) }
 
-        val reloaded = orderRepository.findById(orderId).orElseThrow()
-        assertEquals(OrderStatus.CANCELLED, reloaded.status)
-        assertEquals(OrderPaymentStatus.CANCELLED, reloaded.paymentStatus)
-        assertEquals(clock.instant(), reloaded.cancelledAt)
-        assertEquals("PAYMENT_TIMEOUT", reloaded.cancelReason)
-        assertTrue(reloaded.paymentCancellationPending)
-        assertEquals(7, variantRepository.findById(requireNotNull(variant.id)).orElseThrow().warehouseVolume)
-        val events = outboxRepository.findAll()
-        assertEquals(2, events.size)
-        assertEquals(setOf("TIMEOUT", "CANCELLED"), events.map { it.eventType }.toSet())
-        events.forEach {
-            assertEquals("ORDER", it.aggregateType)
-            assertEquals(orderId, it.aggregateId)
-            assertEquals("{\"orderId\":$orderId}", it.payload)
+            val reloaded = orderRepository.findById(orderId).orElseThrow()
+            assertEquals(OrderStatus.CANCELLED, reloaded.status)
+            assertEquals(OrderPaymentStatus.CANCELLED, reloaded.paymentStatus)
+            assertEquals(clock.instant(), reloaded.cancelledAt)
+            assertEquals("PAYMENT_TIMEOUT", reloaded.cancelReason)
+            assertTrue(reloaded.paymentCancellationPending)
+            assertEquals(7, variantRepository.findById(variantId).orElseThrow().warehouseVolume)
+            val events = orderEvents(orderId)
+            assertEquals(2, events.size)
+            assertEquals(setOf("TIMEOUT", "CANCELLED"), events.map { it.eventType }.toSet())
+            events.forEach { assertEquals("{\"orderId\":$orderId}", it.payload) }
+            val movement = stockMovements(variantId).single()
+            assertEquals(order.orderNo, movement.orderNo)
+            assertEquals(2, movement.quantityChange)
+            assertEquals(OrderStockMovementKind.ORDER_TIMEOUT, movement.kind)
+            assertTrue(orderRepository.findExpiredPendingIds(clock.instant(), pageable = PageRequest.of(0, 50)).isEmpty())
+            val paymentCalls = mockingDetails(paymentService).invocations
+            assertEquals(setOf("cancelOrRefund"), paymentCalls.map { it.method.name }.toSet())
+            val compensation = paymentCalls.single { it.method.name == "cancelOrRefund" }
+            assertEquals(orderId, (compensation.arguments[0] as OrderEntity).id)
+            assertEquals("timeout-refund", compensation.arguments[1])
+        } finally {
+            removeCommittedFixtures(listOf(orderId), variantId)
         }
-        assertTrue(orderRepository.findExpiredPendingIds(clock.instant(), pageable = PageRequest.of(0, 50)).isEmpty())
-        val paymentCalls = mockingDetails(paymentService).invocations
-        assertEquals(setOf("cancelOrRefund"), paymentCalls.map { it.method.name }.toSet())
-        val compensation = paymentCalls.single { it.method.name == "cancelOrRefund" }
-        assertEquals(orderId, (compensation.arguments[0] as OrderEntity).id)
-        assertEquals("timeout-refund", compensation.arguments[1])
-        TestTransaction.start()
-        outboxRepository.deleteAllByAggregateTypeAndAggregateIdIn("ORDER", listOf(orderId))
-        itemRepository.deleteAllByOrderId(orderId)
-        orderRepository.deleteById(orderId)
-        TestTransaction.flagForCommit()
     }
 
     @Test
-    fun `a failed timeout candidate does not occupy the rest of the scan batch`() {
+    fun `missing SKU records an inventory review and does not block the rest of the timeout batch`() {
         val bad = createOrder("SCAN-BAD", expiresAt = clock.instant())
-        itemRepository.saveAndFlush(
+        val badId = requireNotNull(bad.id)
+        val missingVariantId = 999002L
+        val badItem = itemRepository.saveAndFlush(
             OrderItem(
                 order = bad,
                 productId = 999001,
-                variantId = 999002,
+                variantId = missingVariantId,
                 sku = "REMOVED-SKU",
                 productSnapshot = "{}",
                 unitPrice = BigDecimal("10.00"),
@@ -212,21 +216,29 @@ class OrderTimeoutProcessingIntegrationTest @Autowired constructor(
             ),
         )
         val good = createOrder("SCAN-GOOD", expiresAt = clock.instant())
-        val variant = createInventory(good)
+        val goodId = requireNotNull(good.id)
+        val variantId = requireNotNull(createInventory(good).id)
         TestTransaction.flagForCommit()
         TestTransaction.end()
 
-        OrderTimeoutScheduler(orderRepository, processor, clock).cancelExpiredOrders()
+        try {
+            val scheduler = OrderTimeoutScheduler(orderRepository, processor, clock)
+            repeat(2) { scheduler.cancelExpiredOrders() }
 
-        assertEquals(OrderStatus.PENDING_PAYMENT, orderRepository.findById(requireNotNull(bad.id)).orElseThrow().status)
-        assertEquals(OrderStatus.CANCELLED, orderRepository.findById(requireNotNull(good.id)).orElseThrow().status)
-        assertEquals(7, variantRepository.findById(requireNotNull(variant.id)).orElseThrow().warehouseVolume)
-        TestTransaction.start()
-        val orderIds = listOf(requireNotNull(bad.id), requireNotNull(good.id))
-        outboxRepository.deleteAllByAggregateTypeAndAggregateIdIn("ORDER", orderIds)
-        orderIds.forEach { itemRepository.deleteAllByOrderId(it) }
-        orderRepository.deleteAllById(orderIds)
-        TestTransaction.flagForCommit()
+            assertEquals(OrderStatus.CANCELLED, orderRepository.findById(badId).orElseThrow().status)
+            assertEquals(OrderStatus.CANCELLED, orderRepository.findById(goodId).orElseThrow().status)
+            assertEquals(7, variantRepository.findById(variantId).orElseThrow().warehouseVolume)
+            val review = orderEvents(badId).single { it.eventType == PaymentInventoryReview.EVENT_TYPE }
+            assertEquals(OutboxEvent.Status.NEEDS_REPLAY, review.status)
+            assertEquals(
+                PaymentInventoryReview(badId, bad.orderNo, badItem.id, missingVariantId, 1, PaymentInventoryOperation.RESTOCK),
+                PaymentInventoryReview.decodeOrNull(review.payload, badId),
+            )
+            assertTrue(stockMovements(missingVariantId).isEmpty())
+            assertEquals(2, stockMovements(variantId).single().quantityChange)
+        } finally {
+            removeCommittedFixtures(listOf(badId, goodId), variantId)
+        }
     }
 
     @Test
@@ -285,6 +297,24 @@ class OrderTimeoutProcessingIntegrationTest @Autowired constructor(
                 cancelled.paymentCancellationPending,
             )
         }
+    }
+
+    private fun orderEvents(orderId: Long) =
+        outboxRepository.findAll().filter { it.aggregateType == "ORDER" && it.aggregateId == orderId }
+
+    private fun stockMovements(variantId: Long) = outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+        OrderStockMovement.AGGREGATE_TYPE,
+        variantId,
+        OrderStockMovement.EVENT_TYPE,
+    ).map(OrderStockMovement::from)
+
+    private fun removeCommittedFixtures(orderIds: List<Long>, variantId: Long) {
+        TestTransaction.start()
+        outboxRepository.deleteAllByAggregateTypeAndAggregateIdIn("ORDER", orderIds)
+        outboxRepository.deleteAllByAggregateTypeAndAggregateIdIn(OrderStockMovement.AGGREGATE_TYPE, listOf(variantId))
+        orderIds.forEach { itemRepository.deleteAllByOrderId(it) }
+        orderRepository.deleteAllById(orderIds)
+        TestTransaction.flagForCommit()
     }
 
     private fun createOrder(

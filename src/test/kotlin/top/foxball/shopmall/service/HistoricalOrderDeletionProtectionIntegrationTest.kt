@@ -54,6 +54,7 @@ import kotlin.test.assertTrue
 @ActiveProfiles("test")
 @Import(
     UserServiceImpl::class,
+    AdminAccessService::class,
     AdminProductServiceImpl::class,
     ProductVariantServiceImpl::class,
     AttributeValidationService::class,

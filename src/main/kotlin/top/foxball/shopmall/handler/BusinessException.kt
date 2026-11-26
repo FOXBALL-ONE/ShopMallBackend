@@ -106,6 +106,8 @@ class InsufficientStockException(
     message: String = "库存不足"
 ) : BusinessException(HttpStatus.CONFLICT, message)
 
+class OrderSubmissionRejectedException(message: String) : BusinessException(HttpStatus.CONFLICT, message)
+
 class OrderNotFoundException(
     message: String = "订单不存在"
 ) : BusinessException(HttpStatus.NOT_FOUND, message)

@@ -27,18 +27,19 @@ test('收银台响应必须匹配订单号、币种和支付渠道', () => {
   }
 })
 
-test('无偏移的报价到期时间使用 UTC；报价必须覆盖请求的 SKU 和数量', () => {
+test('报价的时间使用 UTC，且每条商品必须包含 SKU、数量和规格', () => {
   const option = { currency: 'CNY', payment_provider: 'alipay' }
   const input = { currency: 'CNY', variant_ids: [11, 22], quantities: [2, 1] }
   const quote = {
     ...option, quote_id: 'quote', available_options: [option], total_amount: 25,
     expires_at: '2026-11-22T04:05:00', items: [
-      { variant_id: 22, quantity: 1, unit_price: 5, line_total: 5 },
-      { variant_id: 11, quantity: 2, unit_price: 10, line_total: 20 },
+      { variant_id: 22, quantity: 1, unit_price: 5, line_total: 5, sku: 'SKU-22', color: 'BLACK', size: null, variant_attributes: [] },
+      { variant_id: 11, quantity: 2, unit_price: 10, line_total: 20, sku: 'SKU-11', color: 'RED', size: 'M', variant_attributes: [] },
     ],
   }
   assert.equal(customerPaymentDeadline(quote.expires_at), Date.parse('2026-11-22T04:05:00Z'))
   assert.equal(customerQuoteMatches(quote, input, now), true)
+  assert.equal(customerQuoteMatches({ ...quote, items: [{ ...quote.items[0], variant_attributes: undefined }, quote.items[1]] }, input, now), false)
   assert.equal(customerQuoteMatches(quote, { ...input, quantities: [1, 2] }, now), false)
   assert.equal(customerQuoteMatches(quote, { ...input, currency: 'USD' }, now), false)
   assert.equal(customerQuoteMatches(quote, input, now + 300_000), false)

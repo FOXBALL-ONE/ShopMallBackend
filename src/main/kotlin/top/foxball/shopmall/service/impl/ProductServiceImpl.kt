@@ -322,8 +322,13 @@ class ProductServiceImpl(
         validateTextList(careInstructions, 12, "洗护说明")
         if ((fitSense?.trim()?.length ?: 0) > 255) throw ParamErrorException("版型说明不能超过 255 个字符")
         if ((description?.trim()?.length ?: 0) > 4_000) throw ParamErrorException("商品描述不能超过 4000 个字符")
-        if (materials.size > 10 || materials.any { it.first.trim().isEmpty() || it.first.trim().length > 100 || it.second <= BigDecimal.ZERO }) {
-            throw ParamErrorException("面料信息无效")
+        if (materials.size > 10 || materials.any { it.first.trim().isEmpty() || it.first.trim().length > 100 }) {
+            throw ParamErrorException("面料最多 10 项，名称必填且最多 100 个字符")
+        }
+        if (materials.any { (_, percentage) ->
+                percentage <= BigDecimal.ZERO || percentage > BigDecimal("100.00") || percentage.scale() > 2
+            }) {
+            throw ParamErrorException("面料占比须大于 0 且不超过 100%，小数最多 2 位")
         }
         if (materials.isNotEmpty() && materials.fold(BigDecimal.ZERO) { total, item -> total + item.second }.compareTo(BigDecimal("100.00")) != 0) {
             throw ParamErrorException("面料占比合计必须为 100%")

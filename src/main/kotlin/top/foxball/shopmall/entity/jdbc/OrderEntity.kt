@@ -126,6 +126,10 @@ class OrderEntity(
     @Column(name = "refunded_amount", nullable = false, precision = 12, scale = 2)
     var refundedAmount: BigDecimal = BigDecimal.ZERO,
 
+    /** 全额退款的库存与销量已处理；支付冲正或软删除不应让这一步重复执行。 */
+    @Column(name = "refund_inventory_applied", nullable = false, columnDefinition = "boolean default false")
+    var refundInventoryApplied: Boolean = false,
+
     /** 取消后远端付款尚未终结或退款补偿尚未完成时，不允许删除订单。 */
     @Column(name = "payment_cancellation_pending", nullable = false)
     var paymentCancellationPending: Boolean = false,
