@@ -107,9 +107,25 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
 
     @Modifying
     @Query(
-        "delete from OutboxEvent e where e.status = :status " +
-            "and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED') and " +
-            "e.acknowledgedAt is not null and e.acknowledgedAt < :before",
+        """
+        delete from OutboxEvent e
+        where e.status = :status
+          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED')
+          and e.acknowledgedAt is not null and e.acknowledgedAt < :before
+          and not exists (
+              select 1 from OrderEntity o
+              where e.aggregateId > 0 and o.id = e.aggregateId and o.status = 'PENDING_PAYMENT'
+                and (
+                    (e.aggregateType = 'PAYMENT' and e.eventType = 'STRIPE_WEBHOOK')
+                    or (
+                        e.aggregateType = 'ORDER' and e.eventType = 'STRIPE_CHECKOUT_CREATION'
+                        and o.paymentStatus = 'PENDING_PAYMENT'
+                        and coalesce(o.paymentProvider, 'stripe') = 'stripe'
+                        and o.stripeCheckoutSessionId is null and o.expiresAt > instant
+                    )
+                )
+          )
+        """,
     )
     fun deleteAcknowledgedBefore(
         @Param("status") status: OutboxEvent.Status,

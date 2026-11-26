@@ -17,7 +17,7 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 
-function load(relative, { api = {}, http = {}, expose = '', route = { query: {} } } = {}) {
+function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', route = { query: {} } } = {}) {
   let source = readFileSync(new URL(relative, root), 'utf8')
   if (relative.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const code = ts.transpileModule(`${source}\n${expose ? `exports.exposed = { ${expose} };` : ''}`, {
@@ -31,9 +31,10 @@ function load(relative, { api = {}, http = {}, expose = '', route = { query: {} 
   const exports = {}
   const context = {
     exports, FormData, URLSearchParams, console,
-    definePageMeta() {}, useOrderApi: () => api, usePaymentTaskApi: () => api,
+    definePageMeta() {}, useOrderApi: () => api, usePaymentTaskApi: () => api, useShipmentApi: () => shipmentApi,
     useRuntimeConfig: () => ({ public: {} }), useHttp: () => http,
     useRoute: () => route, navigateTo: value => navigations.push(value),
+    useRouter: () => ({ replace: async () => {} }),
     useDeleteConfirmation: () => ({ confirmDeleteRequest() {} }),
     require: name => {
       if (name === 'vue') return { ...vue, onMounted() {} }
@@ -57,6 +58,47 @@ const payment = (overrides = {}) => ({
   order_no: 'ORDER-7', order_status: 'PAID', payment_status: 'PAID',
   provider: 'stripe', provider_status: 'SUCCEEDED', amount: '12.50',
   currency: 'USD', amount_matches_order: true, ...overrides,
+})
+
+test('shipment creation keeps the loaded order and submits only once while pending', async t => {
+  const creation = deferred()
+  const submissions = []
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openCreate, submitCreate, orderNo',
+    route: { query: { order_no: 'ORDER-7' } },
+    api: { detail: async () => order({
+      status: 'PAID', payment_status: 'PAID', items: [{ id: 42, remaining_quantity: 2, product_snapshot: '{}' }],
+    }) },
+    shipmentApi: {
+      create: async (orderNo, payload) => {
+        submissions.push([orderNo, Array.from(payload.order_item_ids), Array.from(payload.quantities)])
+        return creation.promise
+      },
+      listAll: async () => ({ list: [], pagination: { total_pages: 1, total_items: 0 } }),
+    },
+  })
+  t.after(page.stop)
+  await page.openCreate()
+  page.orderNo.value = 'ORDER-8'
+  const pending = page.submitCreate()
+  const duplicate = page.submitCreate()
+  creation.resolve({ shipment: { shipment_no: 'SHIP-7' } })
+  await Promise.all([pending, duplicate])
+  assert.deepEqual(submissions, [['ORDER-7', [42], [2]]])
+})
+
+test('a stale shipment detail cannot replace the current drawer', async t => {
+  const first = deferred()
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openDetail, selectedShipment',
+    shipmentApi: { get: async shipmentNo => shipmentNo === 'SHIP-7' ? first.promise : { shipment: { shipment_no: shipmentNo } } },
+  })
+  t.after(page.stop)
+  const pending = page.openDetail({ shipment: { shipment_no: 'SHIP-7' } })
+  await page.openDetail({ shipment: { shipment_no: 'SHIP-8' } })
+  first.resolve({ shipment: { shipment_no: 'SHIP-7' } })
+  await pending
+  assert.equal(page.selectedShipment.value.shipment.shipment_no, 'SHIP-8')
 })
 
 test('order API offers parameter-free reconciliation and no manual status mutation', async () => {
@@ -133,6 +175,75 @@ test('Alipay can query by merchant order number before a provider trade number e
   assert.deepEqual(calls.slice(1).sort(), ['detail', 'list', 'reconcile'])
   assert.equal(page.selectedOrderDetail.value.provider_trade_no, 'alipay-trade')
   assert.equal(page.selectedOrderDetail.value.payment_status, 'PAID')
+})
+
+test('Alipay unpaid confirmation sends channel evidence as a form body', async () => {
+  const calls = []
+  const { exports } = load('composables/useOrderApi.ts', { http: { post: async (...args) => calls.push(args) } })
+  const evidence = '商家平台已核对该笔交易从未收款'
+
+  await exports.useOrderApi().confirmAlipayUnpaid('ORDER /7', 'CLOSED_UNPAID', evidence)
+
+  const [path, body, options] = calls[0]
+  assert.equal(path, '/orders/ORDER%20%2F7/alipay/confirm-unpaid')
+  assert.equal(options.headers['Content-Type'], 'application/x-www-form-urlencoded')
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(body)), {
+    channel_result: 'CLOSED_UNPAID',
+    channel_verified: 'true',
+    reason: evidence,
+  })
+})
+
+test('Alipay unpaid closure requires attestation and valid evidence and refreshes the cancelled order', async t => {
+  const pending = order({
+    payment_provider: 'alipay', currency: 'CNY', expires_at: '2026-01-01T00:00:00Z',
+    alipay_started_at: '2025-12-31T23:30:00', payment_intent_id: null, payment_status: 'PENDING_PAYMENT',
+  })
+  const closed = payment({
+    provider: 'alipay', provider_raw_status: 'TRADE_CLOSED', failure_code: 'ALIPAY_CLOSED_REVIEW',
+    order_status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT',
+  })
+  const cancelled = { ...pending, status: 'CANCELLED', payment_status: 'CANCELLED' }
+  const calls = []
+  const page = load('pages/orders/index.vue', {
+    api: {
+      confirmAlipayUnpaid: async (...args) => {
+        calls.push(args)
+        return { order_no: pending.order_no, order_status: 'CANCELLED', payment_status: 'CANCELLED' }
+      },
+      detail: async () => cancelled,
+      list: async () => ({ list: [cancelled], pagination: { count: 1 } }),
+      queryPaymentStatus: async () => ({ ...closed, failure_code: null, order_status: 'CANCELLED', payment_status: 'CANCELLED' }),
+    },
+    expose: 'selectedOrder, selectedOrderDetail, paymentStatus, alipayUnpaidForm, alipayUnpaidOpen, alipayUnpaidChannelResult, openAlipayUnpaidConfirmation, submitAlipayUnpaidConfirmation',
+  })
+  t.after(page.stop)
+  page.selectedOrder.value = { ...pending }
+  page.selectedOrderDetail.value = { ...pending }
+  page.paymentStatus.value = { ...closed, failure_code: 'ALIPAY_CLOSED_PAID_REVIEW' }
+  page.openAlipayUnpaidConfirmation()
+  assert.equal(page.alipayUnpaidOpen.value, false)
+
+  page.paymentStatus.value = closed
+  page.openAlipayUnpaidConfirmation()
+  assert.equal(page.alipayUnpaidOpen.value, true)
+  await page.submitAlipayUnpaidConfirmation()
+  assert.equal(calls.length, 0)
+
+  page.alipayUnpaidForm.verified = true
+  page.alipayUnpaidForm.reason = '太短'
+  await page.submitAlipayUnpaidConfirmation()
+  assert.match(page.alipayUnpaidForm.error, /10 至 200/)
+  assert.equal(calls.length, 0)
+
+  const evidence = '商家平台已核对该笔交易从未收款'
+  page.alipayUnpaidForm.reason = ` ${evidence} `
+  await page.submitAlipayUnpaidConfirmation()
+
+  assert.deepEqual(calls, [['ORDER-7', 'CLOSED_UNPAID', evidence]])
+  assert.equal(page.alipayUnpaidOpen.value, false)
+  assert.equal(page.selectedOrderDetail.value.status, 'CANCELLED')
+  assert.equal(page.paymentStatus.value.payment_status, 'CANCELLED')
 })
 
 test('refund status supports Alipay request numbers and the legacy Stripe response', t => {

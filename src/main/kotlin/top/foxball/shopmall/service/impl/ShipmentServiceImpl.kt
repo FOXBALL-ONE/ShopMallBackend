@@ -1,8 +1,8 @@
 package top.foxball.shopmall.service.impl
 
 import jakarta.persistence.EntityManager
+import jakarta.persistence.LockModeType
 import org.slf4j.LoggerFactory
-import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
@@ -18,7 +18,6 @@ import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.TrackSource
-import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
@@ -44,6 +43,7 @@ import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.ShipmentDetails
 import top.foxball.shopmall.service.ShipmentService
+import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import top.foxball.shopmall.shared.LogisticsIdempotencyService
 import top.foxball.shopmall.shared.ShipmentNoGenerator
 import java.nio.charset.StandardCharsets
@@ -109,6 +109,9 @@ class ShipmentServiceImpl(
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
         replay(adminId, CREATE_SHIPMENT, idempotencyKey, requestHash)?.let {
             val shipment = shipmentRepository.findById(it).orElse(null) ?: throw ShipmentNotFoundException()
+            if (shipment.status == ShipmentStatus.LABEL_PENDING) {
+                requeueFailedShipmentTask(it, "SHIPMENT_LABEL_REQUESTED")
+            }
             return ShipmentDetails(
                 shipment = shipment,
                 orderNo = order.orderNo,
@@ -188,32 +191,7 @@ class ShipmentServiceImpl(
                 "{\"shipmentId\":$shipmentId}",
             )
         }
-        // 并发相同 Idempotency-Key 处理：两个请求被订单行锁串行化后，先到事务的 record 尚未
-        // 提交，后到请求的 replay 仍返回 null，两请求都执行 INSERT → 后到者撞 uk_logistics_idempotency
-        // 唯一约束 → DataIntegrityViolationException。设计要求「同 key+同请求=原结果」。
-        // 在此捕获后重读：若 replay 命中同 key+同 hash 的已落库记录，返回原结果；若 hash 不同
-        // (replay 内部抛 IdempotencyConflictException) 或仍无记录，则按真正冲突重新抛出。
-        try {
-            idempotencyService.record(adminId, CREATE_SHIPMENT, idempotencyKey, requestHash, shipmentId)
-        } catch (e: DataIntegrityViolationException) {
-            try {
-                val prior = replay(adminId, CREATE_SHIPMENT, idempotencyKey, requestHash)
-                if (prior != null) {
-                    val priorShipment = shipmentRepository.findById(prior).orElse(null)
-                        ?: throw ShipmentNotFoundException()
-                    return ShipmentDetails(
-                        shipment = priorShipment,
-                        orderNo = order.orderNo,
-                        items = shipmentItemRepository.findAllByShipment_IdOrderById(prior),
-                        tracks = shipmentTrackRepository
-                            .findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(prior),
-                    )
-                }
-            } catch (conflict: IdempotencyConflictException) {
-                throw conflict
-            }
-            throw e
-        }
+        idempotencyService.record(adminId, CREATE_SHIPMENT, idempotencyKey, requestHash, shipmentId)
         entityManager.flush()
         val created = shipmentRepository.findById(shipmentId).orElse(null) ?: throw ShipmentNotFoundException()
         return ShipmentDetails(
@@ -297,14 +275,17 @@ class ShipmentServiceImpl(
     @Transactional
     override fun deleteShipment(shipmentNo: String, adminId: Long): Shipment {
         adminAccessService.requireAdmin(adminId)
-        val identity = shipmentRepository.findByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(identity.id))
-            ?: throw ShipmentNotFoundException()
+        val identity = shipmentRepository.findIdentityByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
+        orderRepository.lockById(identity.orderId) ?: throw OrderNotFoundException()
+        val shipment = lockShipment(identity.shipmentId) ?: throw ShipmentNotFoundException()
+        if (shipment.shippedAt != null || shipment.deliveredAt != null) {
+            throw ShipmentStatusException("已发货或签收的运单必须保留履约记录")
+        }
         if (shipment.status == ShipmentStatus.DELETED) {
             return shipment
         }
-        if (shipment.status !in setOf(ShipmentStatus.CANCELLED, ShipmentStatus.DELIVERED)) {
-            throw ShipmentStatusException("运单需先取消或完成签收才能删除")
+        if (shipment.status != ShipmentStatus.CANCELLED) {
+            throw ShipmentStatusException("只有未发货且已取消的运单才能删除")
         }
 
         val shipmentId = requireNotNull(shipment.id)
@@ -325,11 +306,14 @@ class ShipmentServiceImpl(
     @Transactional
     override fun permanentlyDeleteShipment(shipmentNo: String, adminId: Long) {
         adminAccessService.requireAdmin(adminId)
-        val identity = shipmentRepository.findByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(identity.id))
-            ?: throw ShipmentNotFoundException()
+        val identity = shipmentRepository.findIdentityByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
+        orderRepository.lockById(identity.orderId) ?: throw OrderNotFoundException()
+        val shipment = lockShipment(identity.shipmentId) ?: throw ShipmentNotFoundException()
         if (shipment.status != ShipmentStatus.DELETED) {
             throw ShipmentStatusException("只有已逻辑删除的运单才能永久删除")
+        }
+        if (shipment.shippedAt != null || shipment.deliveredAt != null) {
+            throw ShipmentStatusException("已发货或签收的运单必须保留履约记录")
         }
 
         val shipmentId = requireNotNull(shipment.id)
@@ -412,10 +396,9 @@ class ShipmentServiceImpl(
             throw ParamErrorException("运单备注不能超过 200 个字符")
         }
         val requestHash = idempotencyService.requestHash("$shipmentNo|${note.orEmpty()}")
-        val identity = shipmentRepository.findByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
+        val identity = shipmentRepository.findIdentityByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
         val order = orderRepository.lockById(identity.orderId) ?: throw OrderNotFoundException()
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(identity.id))
-            ?: throw ShipmentNotFoundException()
+        val shipment = lockShipment(identity.shipmentId) ?: throw ShipmentNotFoundException()
         requireMutableShipment(shipment)
         if (replay(adminId, DISPATCH_SHIPMENT, idempotencyKey, requestHash) != null) {
             val shipmentId = requireNotNull(shipment.id)
@@ -454,13 +437,16 @@ class ShipmentServiceImpl(
             throw ParamErrorException("取消原因不能为空且不能超过 200 个字符")
         }
         val requestHash = idempotencyService.requestHash("$shipmentNo|$reason")
-        val identity = shipmentRepository.findByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
+        val identity = shipmentRepository.findIdentityByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
         val order = orderRepository.lockById(identity.orderId) ?: throw OrderNotFoundException()
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(identity.id))
-            ?: throw ShipmentNotFoundException()
+        val shipment = lockShipment(identity.shipmentId) ?: throw ShipmentNotFoundException()
         requireMutableShipment(shipment)
         if (replay(adminId, CANCEL_SHIPMENT, idempotencyKey, requestHash) != null) {
             val shipmentId = requireNotNull(shipment.id)
+            if (shipment.status == ShipmentStatus.CANCEL_PENDING && shipment.cancelReason == reason) {
+                val eventType = if (shipment.trackingNo == null) "SHIPMENT_LABEL_REQUESTED" else "SHIPMENT_CANCEL_REQUESTED"
+                requeueFailedShipmentTask(shipmentId, eventType)
+            }
             return ShipmentDetails(
                 shipment = shipment,
                 orderNo = order.orderNo,
@@ -469,44 +455,37 @@ class ShipmentServiceImpl(
                     .findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(shipmentId),
             )
         }
-        if (shipment.status !in setOf(ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED)) {
+        if (shipment.status !in cancellableStatuses || shipment.shippedAt != null || shipment.deliveredAt != null) {
             throw ShipmentStatusException("只有未发出的运单可以取消")
         }
         val carrier = carrierRegistry.require(shipment.carrierCode)
-        val now = clock.instant()
         val shipmentId = requireNotNull(shipment.id)
-        if (carrier.capabilities.remoteLabel) {
+        val remoteLabel = carrier.capabilities.remoteLabel
+        val changed = if (remoteLabel) {
             shipmentRepository.markCancelPending(
                 shipmentId,
-                listOf(ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED),
+                cancellableStatuses,
                 ShipmentStatus.CANCEL_PENDING,
                 reason,
-            )
-            eventPublisher.publishInTx(
-                "SHIPMENT",
-                shipmentId,
-                "SHIPMENT_CANCEL_REQUESTED",
-                "{\"shipmentId\":$shipmentId}",
             )
         } else {
             shipmentRepository.markCancelledImmediate(
                 shipmentId,
-                listOf(ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED),
+                cancellableStatuses,
                 ShipmentStatus.CANCELLED,
                 reason,
             )
-            shipmentItemRepository.releaseAllocatedByShipmentId(
-                shipmentId,
-                now,
-                reason,
-            )
-            eventPublisher.publishInTx(
-                "SHIPMENT",
-                shipmentId,
-                "SHIPMENT_CANCELLED",
-                "{\"shipmentId\":$shipmentId}",
-            )
         }
+        if (changed != 1) throw ShipmentStatusException("只有未发出的运单可以取消")
+        if (!remoteLabel) {
+            shipmentItemRepository.releaseAllocatedByShipmentId(shipmentId, clock.instant(), reason)
+        }
+        eventPublisher.publishInTx(
+            "SHIPMENT",
+            shipmentId,
+            if (remoteLabel) "SHIPMENT_CANCEL_REQUESTED" else "SHIPMENT_CANCELLED",
+            "{\"shipmentId\":$shipmentId}",
+        )
         idempotencyService.record(adminId, CANCEL_SHIPMENT, idempotencyKey, requestHash, shipmentId)
         entityManager.flush()
         val cancelled = shipmentRepository.findById(shipmentId).orElse(null) ?: throw ShipmentNotFoundException()
@@ -531,10 +510,9 @@ class ShipmentServiceImpl(
             throw ParamErrorException("签收原因不能为空且不能超过 200 个字符")
         }
         val requestHash = idempotencyService.requestHash("$shipmentNo|${occurredAt ?: ""}|$reason")
-        val identity = shipmentRepository.findByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
+        val identity = shipmentRepository.findIdentityByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
         val order = orderRepository.lockById(identity.orderId) ?: throw OrderNotFoundException()
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(identity.id))
-            ?: throw ShipmentNotFoundException()
+        val shipment = lockShipment(identity.shipmentId) ?: throw ShipmentNotFoundException()
         requireMutableShipment(shipment)
         if (replay(adminId, DELIVER_SHIPMENT, idempotencyKey, requestHash) != null) {
             val shipmentId = requireNotNull(shipment.id)
@@ -549,6 +527,7 @@ class ShipmentServiceImpl(
         if (shipment.carrierCode != CarrierCode.MANUAL) {
             throw ShipmentStatusException("该入口仅支持 MANUAL 运单签收")
         }
+        if (shipment.status == ShipmentStatus.LABEL_CREATED) requireDisputeCleared(order)
         // 终态校验：MANUAL 运单已签收/取消/取消中时拒绝重入，避免不同 Idempotency-Key 再次调
         // delivered 时因 carrierEventId 不同而插入重复 MANUAL_DELIVERED 轨迹并触发整单重放。
         when (shipment.status) {
@@ -598,12 +577,12 @@ class ShipmentServiceImpl(
         userId: Long,
         idempotencyKey: String,
     ): ShipmentDetails {
-        val customerOrder = findCustomerOrder(orderNo, userId)
-        val order = orderRepository.lockById(requireNotNull(customerOrder.id)) ?: throw OrderNotFoundException()
-        val identity = shipmentRepository.findByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
+        val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
+        if (order.status == OrderStatus.DELETED) throw OrderNotFoundException()
+        if (order.customerId != userId) throw ForbiddenException("只能访问自己的订单")
+        val identity = shipmentRepository.findIdentityByShipmentNo(shipmentNo) ?: throw ShipmentNotFoundException()
         if (identity.orderId != order.id) throw ShipmentNotFoundException()
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(identity.id))
-            ?: throw ShipmentNotFoundException()
+        val shipment = lockShipment(identity.shipmentId) ?: throw ShipmentNotFoundException()
         requireMutableShipment(shipment)
         val reason = "Customer confirmed delivery"
         val requestHash = idempotencyService.requestHash("$orderNo|$shipmentNo")
@@ -654,7 +633,7 @@ class ShipmentServiceImpl(
             return
         }
         val normalizedTrackingNo = carrier.normalizeTrackingNo(event.trackingNo)
-        val shipmentIdentity = shipmentRepository.findByCarrierCodeAndTrackingNoNormalizedAndStatusNot(
+        val shipmentIdentity = shipmentRepository.findIdentityByTrackingNo(
             carrierCode,
             normalizedTrackingNo,
             ShipmentStatus.DELETED,
@@ -668,10 +647,10 @@ class ShipmentServiceImpl(
             return
         }
         val order = orderRepository.lockById(shipmentIdentity.orderId) ?: run {
-            logger.error("Shipment {} references missing order {}", shipmentIdentity.id, shipmentIdentity.orderId)
+            logger.error("Shipment {} references missing order {}", shipmentIdentity.shipmentId, shipmentIdentity.orderId)
             return
         }
-        val shipment = shipmentRepository.findByIdForUpdate(requireNotNull(shipmentIdentity.id)) ?: return
+        val shipment = lockShipment(shipmentIdentity.shipmentId) ?: return
         if (shipment.status == ShipmentStatus.DELETED) {
             logger.warn(
                 "Ignoring tracking event {} for logically deleted shipment {}",
@@ -687,6 +666,23 @@ class ShipmentServiceImpl(
     override fun reconcileOrderDelivery(orderId: Long) {
         val order = orderRepository.lockById(orderId) ?: return
         reconcileOrderDeliveryLocked(order)
+    }
+
+    private fun lockShipment(shipmentId: Long): Shipment? =
+        shipmentRepository.findByIdWithoutLock(shipmentId)
+            ?.also { entityManager.refresh(it, LockModeType.PESSIMISTIC_WRITE) }
+
+    private fun requeueFailedShipmentTask(shipmentId: Long, eventType: String) {
+        val task = outboxEventRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+            "SHIPMENT", shipmentId, eventType,
+        ) ?: return
+        if (task.status !in retryableShipmentTaskStatuses) return
+        entityManager.refresh(task, LockModeType.PESSIMISTIC_WRITE)
+        if (task.status !in retryableShipmentTaskStatuses) return
+        task.status = OutboxEvent.Status.PENDING
+        task.attempts = 0
+        task.nextAttemptAt = clock.instant()
+        task.lastErrorCode = null
     }
 
     private fun applyTrackingEventLocked(
@@ -768,7 +764,9 @@ class ShipmentServiceImpl(
 
     private fun ensureDispatchedLocked(order: OrderEntity, shipment: Shipment, occurredAt: Instant): Shipment {
         requireMutableShipment(shipment)
-        if (order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)) {
+        val chargebackLost = order.status == OrderStatus.CANCELLED &&
+            order.paymentStatus == OrderPaymentStatus.CANCELLED && order.cancelReason == STRIPE_CHARGEBACK_LOST
+        if (chargebackLost || order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)) {
             if (shipment.status in setOf(
                     ShipmentStatus.IN_TRANSIT,
                     ShipmentStatus.OUT_FOR_DELIVERY,
@@ -777,7 +775,9 @@ class ShipmentServiceImpl(
             ) {
                 return shipment
             }
-            throw ShipmentStatusException("订单退款中或已全额退款，不可发货")
+            throw ShipmentStatusException(
+                if (chargebackLost) "订单已全额拒付，不可发货" else "订单退款中或已全额退款，不可发货",
+            )
         }
         val shipmentId = requireNotNull(shipment.id)
         if (shipment.status == ShipmentStatus.LABEL_CREATED) {
@@ -788,18 +788,17 @@ class ShipmentServiceImpl(
                 ShipmentStatus.IN_TRANSIT,
                 occurredAt,
             )
-            if (changed == 1) {
-                val carrier = carrierRegistry.require(shipment.carrierCode)
-                if (carrier.capabilities.polling) {
-                    shipmentRepository.scheduleNextPoll(shipmentId, clock.instant().plusSeconds(900))
-                }
-                eventPublisher.publishInTx(
-                    "SHIPMENT",
-                    shipmentId,
-                    "SHIPMENT_DISPATCHED",
-                    "{\"shipmentId\":$shipmentId}",
-                )
+            if (changed != 1) throw ShipmentStatusException("当前运单不可发出")
+            val carrier = carrierRegistry.require(shipment.carrierCode)
+            if (carrier.capabilities.polling) {
+                shipmentRepository.scheduleNextPoll(shipmentId, clock.instant().plusSeconds(900))
             }
+            eventPublisher.publishInTx(
+                "SHIPMENT",
+                shipmentId,
+                "SHIPMENT_DISPATCHED",
+                "{\"shipmentId\":$shipmentId}",
+            )
         } else if (shipment.status == ShipmentStatus.LABEL_PENDING) {
             // 设计文档 §3.4 要求承运商在远程面单 outbox 尚未处理(LABEL_PENDING)时直接回传
             // IN_TRANSIT/OUT_FOR_DELIVERY/DELIVERED 轨迹应先补做 LABEL_CREATED → IN_TRANSIT。
@@ -868,7 +867,7 @@ class ShipmentServiceImpl(
         if (orderRepository.findStatusById(orderId) != OrderStatus.SHIPPED) return
         val summary = fulfillmentQueryRepository.summarize(orderId)
         val fullyAllocated = summary.orderItemCount > 0 &&
-            summary.orderItemCount == summary.allocatedDistinctOrderItemCount
+            summary.orderItemCount == summary.fullyAllocatedOrderItemCount
         if (!fullyAllocated || summary.nonDeliveredAllocatedShipmentCount != 0L) return
         val deliveredAt = summary.maxAllocatedShipmentDeliveredAt ?: return
         if (
@@ -912,6 +911,8 @@ class ShipmentServiceImpl(
 
     private companion object {
         val logger = LoggerFactory.getLogger(ShipmentServiceImpl::class.java)
+        val cancellableStatuses = listOf(ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED)
+        val retryableShipmentTaskStatuses = setOf(OutboxEvent.Status.DEAD, OutboxEvent.Status.NEEDS_REPLAY)
         const val CREATE_SHIPMENT = "CREATE_SHIPMENT"
         const val DISPATCH_SHIPMENT = "DISPATCH_SHIPMENT"
         const val CANCEL_SHIPMENT = "CANCEL_SHIPMENT"

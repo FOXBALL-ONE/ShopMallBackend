@@ -8,6 +8,8 @@ import type {
     RefundOrderResponse,
     DeleteOrderResponse,
     PermanentDeleteOrderResponse,
+    AlipayUnpaidChannelResult,
+    AlipayUnpaidConfirmationResponse,
 } from "~/types/order";
 
 export const ORDER_STATUS_OPTIONS: Array<{ label: string; value: OrderStatus }> = [
@@ -50,6 +52,15 @@ export const useOrderApi = () => {
         return post<OrderPaymentStatusResponse>(`/orders/${encodeURIComponent(orderNo)}/reconcile-payment`);
     }
 
+    function confirmAlipayUnpaid(orderNo: string, channelResult: AlipayUnpaidChannelResult, reason: string) {
+        const form = new URLSearchParams({channel_result: channelResult, channel_verified: "true", reason});
+        return post<AlipayUnpaidConfirmationResponse, string>(
+            `/orders/${encodeURIComponent(orderNo)}/alipay/confirm-unpaid`,
+            form.toString(),
+            {payloadMode: "json", headers: {"Content-Type": "application/x-www-form-urlencoded"}},
+        );
+    }
+
     function queryRefundStatus(orderNo: string): Promise<OrderRefundStatusResponse> {
         return post<OrderRefundStatusResponse>(`/orders/${encodeURIComponent(orderNo)}/refund-status`);
     }
@@ -67,6 +78,7 @@ export const useOrderApi = () => {
         detail,
         queryPaymentStatus,
         reconcilePayment,
+        confirmAlipayUnpaid,
         queryRefundStatus,
         refund,
         deleteOrder,

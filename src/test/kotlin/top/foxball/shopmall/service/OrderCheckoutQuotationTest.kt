@@ -32,6 +32,7 @@ import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.CheckoutCancellationGuard
+import top.foxball.shopmall.service.impl.CheckoutAmountOutOfRangeException
 import top.foxball.shopmall.service.impl.CheckoutPricing
 import top.foxball.shopmall.service.impl.CheckoutQuoteConflictException
 import top.foxball.shopmall.service.impl.CheckoutQuoteService
@@ -137,6 +138,25 @@ class OrderCheckoutQuotationTest {
     }
 
     @Test
+    fun `USD quote and unquoted submit both reject an order total below Stripe minimum before stock changes`() {
+        val usdOrder = command.copy(items = listOf(OrderLineCommand(10, 1)), currency = "USD", quoteId = null)
+        val hash = OrderIdempotencyService.requestHash(usdOrder, CheckoutCurrency.USD)
+        `when`(idempotency.acquire(7, "retry-key", hash))
+            .thenReturn(OrderIdempotencyService.Acquisition.Acquired("key", "lease", hash))
+        stubNewOrder()
+        stubCatalog(sourcePrice = BigDecimal("0.49"))
+        `when`(users.findById(7)).thenReturn(Optional.of(customer))
+        `when`(addresses.getDeliveryAddress(7, address.id)).thenReturn(address)
+
+        val usdQuote = QuoteOrderCommand(usdOrder.items, address.id, "USD")
+        assertFailsWith<CheckoutAmountOutOfRangeException> { service.quoteOrder(7, usdQuote) }
+        assertFailsWith<CheckoutAmountOutOfRangeException> { service.placeOrder(7, usdOrder, "retry-key") }
+
+        verify(variants, never()).decrementStock(10, 1)
+        verifyNoInteractions(items, numberGenerator)
+    }
+
+    @Test
     fun `quote refuses aggregated quantities above current inventory`() {
         stubCatalog(stock = 2)
         `when`(users.findById(7)).thenReturn(Optional.of(customer))
@@ -168,6 +188,21 @@ class OrderCheckoutQuotationTest {
 
         assertFailsWith<OrderProcessingException> { service.placeOrder(7, command, "retry-key") }
         verifyNoInteractions(quotes, issuedKeys, users, variants, orders)
+    }
+
+    @Test
+    fun `a stored stale quote rejection preserves its reason only for the matching request`() {
+        val changed = command.copy(quoteId = UUID.randomUUID())
+        val hash = OrderIdempotencyService.requestHash(command, CheckoutCurrency.CNY)
+        val changedHash = OrderIdempotencyService.requestHash(changed, CheckoutCurrency.CNY)
+        val rejection = OrderIdempotencyService.Acquisition.Rejected(CheckoutQuoteConflictException().message, hash)
+        `when`(idempotency.acquire(7, "retry-key", hash)).thenReturn(rejection)
+        `when`(idempotency.acquire(7, "retry-key", changedHash)).thenReturn(rejection)
+
+        assertFailsWith<CheckoutQuoteConflictException> { service.placeOrder(7, command, "retry-key") }
+        val mismatch = assertFailsWith<IdempotencyConflictException> { service.placeOrder(7, changed, "retry-key") }
+        assertEquals(IdempotencyConflictException.REQUEST_MISMATCH_MESSAGE, mismatch.message)
+        verifyNoInteractions(quotes, issuedKeys, users, addresses, variants, products, orders, items, numberGenerator)
     }
 
     @Test
@@ -250,8 +285,7 @@ class OrderCheckoutQuotationTest {
         `when`(orders.findByCustomerIdOrderByCreatedAtDesc(7, PageRequest.of(0, 1))).thenReturn(Page.empty())
     }
 
-    private fun stubCatalog(stock: Int = 10): Map<Long, BigDecimal> {
-        val sourcePrice = BigDecimal("1.00")
+    private fun stubCatalog(stock: Int = 10, sourcePrice: BigDecimal = BigDecimal("1.00")): Map<Long, BigDecimal> {
         val product = Product(
             id = 100, productType = ProductType(id = 1, code = "DRESS"), name = "Dress", status = Product.Status.ACTIVE,
         )

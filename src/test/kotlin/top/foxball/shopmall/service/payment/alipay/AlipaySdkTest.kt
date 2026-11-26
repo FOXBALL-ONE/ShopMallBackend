@@ -196,8 +196,10 @@ class AlipaySdkTest {
             signed("alipay_trade_query_response", """{"code":"40004","sub_code":"ACQ.SYSTEM_ERROR"}"""),
             signed("alipay_trade_query_response", trade.replace("\"CNY\"", "\"USD\"")),
             signed("alipay_trade_query_response", trade.replace("\"$ORDER_NO\"", "\"other-order\"")),
+            signed("alipay_trade_query_response", trade.replace("\"total_amount\"", "\"app_id\":\"other-app\",\"total_amount\"")),
             signed("alipay_trade_query_response", trade.replace("\"total_amount\"", "\"trans_currency\":\"USD\",\"total_amount\"")),
             signed("alipay_trade_query_response", trade.replace("\"20.00\"", "\"100000000.01\"")),
+            signed("alipay_trade_query_response", notFound.replace("}", ",\"trade_no\":\"$TRADE_NO\"}")),
             response.replace("\"sign\":", "\"sign\":\"\", \"sign\":"),
             "$response {}",
         )
@@ -210,6 +212,28 @@ class AlipaySdkTest {
         assertNull(gateway.query(ORDER_NO))
         repeat(invalidResults.size) { assertFailsWith<AlipayGatewayException> { gateway.query(ORDER_NO) } }
         assertTrue(transport.requests.first().contains("\"out_trade_no\":\"$ORDER_NO\""))
+    }
+
+    @Test
+    fun `closed query retains payment evidence and zero amounts alone do not show payment`() {
+        val (gateway, transport) = gateway()
+        val closed = """{"code":"10000","out_trade_no":"$ORDER_NO","trade_no":"$TRADE_NO","trade_status":"TRADE_CLOSED","total_amount":"20.00"}"""
+        val sources = listOf(
+            """"send_pay_date":"2026-11-22 20:01:00"""",
+            """"buyer_pay_amount":"20.00"""",
+            """"receipt_amount":20.00""",
+            """"fund_bill_list":[{"amount":"20.00"}]""",
+        )
+        transport.responses.add(signed("alipay_trade_query_response", closed.replace("}", ""","receipt_amount":"0.00"}""")))
+        for (source in sources) {
+            transport.responses.add(signed("alipay_trade_query_response", closed.dropLast(1) + ",$source}"))
+        }
+        val contradicted = closed.replace("TRADE_CLOSED", "WAIT_BUYER_PAY").dropLast(1) + ""","buyer_pay_amount":"20.00"}"""
+        transport.responses.add(signed("alipay_trade_query_response", contradicted))
+
+        assertFalse(assertNotNull(gateway.query(ORDER_NO)).hasPaymentEvidence)
+        repeat(sources.size) { assertTrue(assertNotNull(gateway.query(ORDER_NO)).hasPaymentEvidence) }
+        assertFailsWith<AlipayGatewayException> { gateway.query(ORDER_NO) }
     }
 
     @Test

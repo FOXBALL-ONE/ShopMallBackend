@@ -175,6 +175,14 @@ export interface OrderPaymentStatusResponse {
     failure_message: string | null;
 }
 
+export type AlipayUnpaidChannelResult = "TRADE_NOT_EXIST" | "CLOSED_UNPAID";
+
+export interface AlipayUnpaidConfirmationResponse {
+    order_no: string;
+    order_status: "CANCELLED";
+    payment_status: "CANCELLED";
+}
+
 export interface OrderRefundRecord {
     stripe_refund_id: string | null;
     provider_refund_id?: string | null;

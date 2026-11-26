@@ -13,6 +13,11 @@ import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import java.time.Instant
 
+interface ShipmentIdentity {
+    val shipmentId: Long
+    val orderId: Long
+}
+
 interface ShipmentRepository : JpaRepository<Shipment, Long> {
     @Query("select s.id from Shipment s where s.orderId in :orderIds order by s.id")
     fun findIdsByOrderIdIn(@Param("orderIds") orderIds: Collection<Long>): List<Long>
@@ -27,7 +32,23 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
 
     fun findByShipmentNo(shipmentNo: String): Shipment?
 
+    @Query("select s.id as shipmentId, s.orderId as orderId from Shipment s where s.shipmentNo = :shipmentNo")
+    fun findIdentityByShipmentNo(@Param("shipmentNo") shipmentNo: String): ShipmentIdentity?
+
+    @Query(
+        "select s.id as shipmentId, s.orderId as orderId from Shipment s where s.carrierCode = :carrierCode " +
+            "and s.trackingNoNormalized = :trackingNo and s.status <> :excludedStatus",
+    )
+    fun findIdentityByTrackingNo(
+        @Param("carrierCode") carrierCode: CarrierCode,
+        @Param("trackingNo") trackingNo: String,
+        @Param("excludedStatus") excludedStatus: ShipmentStatus,
+    ): ShipmentIdentity?
+
     fun findByShipmentNoAndStatusNot(shipmentNo: String, status: ShipmentStatus): Shipment?
+
+    @Query("select s from Shipment s where s.id = :id")
+    fun findByIdWithoutLock(@Param("id") id: Long): Shipment?
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select s from Shipment s where s.id = :id")

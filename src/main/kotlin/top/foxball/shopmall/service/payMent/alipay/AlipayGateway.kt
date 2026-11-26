@@ -38,7 +38,11 @@ data class AlipayTrade(
     val totalAmount: BigDecimal,
     val paidAt: LocalDateTime?,
     val currency: String = "CNY",
-)
+    val fundsReported: Boolean = false,
+) {
+    val hasPaymentEvidence: Boolean
+        get() = paidAt != null || fundsReported
+}
 
 class AlipayGatewayException(message: String) : RuntimeException(message)
 
@@ -101,6 +105,9 @@ class AlipayGateway internal constructor(
         })
         if (result.isBusinessError("ACQ.TRADE_NOT_EXIST")) {
             result.requireMatchingOrder(orderNo, required = false)
+            if (result.has("trade_no") || result.has("trade_status")) {
+                throw AlipayGatewayException("Alipay returned conflicting trade information")
+            }
             return null
         }
         result.requireSuccess()
@@ -108,6 +115,9 @@ class AlipayGateway internal constructor(
         result.requireDomesticCurrencies("currency", "trans_currency", "pay_currency", "settle_currency")
         if (result.has("seller_id") && result.requiredText("seller_id") != properties.sellerId) {
             throw AlipayGatewayException("Alipay returned a different merchant")
+        }
+        if (result.has("app_id") && result.requiredText("app_id") != properties.appId) {
+            throw AlipayGatewayException("Alipay returned a different application")
         }
         val status = result.requiredText("trade_status")
         if (status !in TRADE_STATUSES) throw AlipayGatewayException("Unrecognized Alipay trade status")
@@ -121,7 +131,24 @@ class AlipayGateway internal constructor(
         } else {
             null
         }
-        return AlipayTrade(orderNo, result.requiredText("trade_no"), status, result.positiveAmount("total_amount"), paidAt)
+        val reportedAmounts = PAYMENT_AMOUNT_FIELDS.mapNotNull { field ->
+            val value = result.get(field)?.takeUnless(JsonNode::isNull) ?: return@mapNotNull null
+            if (!value.isString && !value.isNumber) throw AlipayGatewayException("Invalid Alipay $field")
+            val amount = if (value.isString) value.asString() else value.toString()
+            if (!AMOUNT.matches(amount)) throw AlipayGatewayException("Invalid Alipay $field")
+            amount.toBigDecimal()
+        }
+        val fundBills = result.get("fund_bill_list")?.takeUnless(JsonNode::isNull)
+        if (fundBills != null && !fundBills.isArray) throw AlipayGatewayException("Invalid Alipay fund_bill_list")
+        val fundsReported = reportedAmounts.any { it.signum() > 0 } || (fundBills != null && !fundBills.isEmpty) ||
+            result.optionalText("additional_status") == "SELLER_NOT_RECEIVED"
+        if (status == "WAIT_BUYER_PAY" && (paidAt != null || fundsReported)) {
+            throw AlipayGatewayException("Alipay returned payment evidence for a trade awaiting payment")
+        }
+        return AlipayTrade(
+            orderNo, result.requiredText("trade_no"), status, result.positiveAmount("total_amount"), paidAt,
+            fundsReported = fundsReported,
+        )
     }
 
     fun close(orderNo: String, expectedTradeNo: String): Boolean {
@@ -134,6 +161,7 @@ class AlipayGateway internal constructor(
         })
         if (result.isBusinessError("ACQ.TRADE_HAS_CLOSE")) {
             result.requireMatchingOrder(orderNo, required = false)
+            if (result.has("trade_no")) result.requireMatchingTrade(expectedTradeNo)
             return false
         }
         result.requireSuccess()
@@ -301,6 +329,7 @@ class AlipayGateway internal constructor(
         val REFUND_NO = Regex("[A-Za-z0-9_-]{1,64}")
         val AMOUNT = Regex("[0-9]{1,9}(?:\\.[0-9]{1,2})?")
         val MAX_AMOUNT = BigDecimal("100000000.00")
+        val PAYMENT_AMOUNT_FIELDS = listOf("receipt_amount", "buyer_pay_amount", "point_amount")
         val TRADE_STATUSES = setOf("WAIT_BUYER_PAY", "TRADE_CLOSED", "TRADE_SUCCESS", "TRADE_FINISHED")
         val ALIPAY_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
         val ALIPAY_DATETIME: DateTimeFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")

@@ -1,6 +1,8 @@
 package top.foxball.shopmall.service.impl
 
+import io.lettuce.core.RedisCommandExecutionException
 import org.slf4j.LoggerFactory
+import org.springframework.core.NestedExceptionUtils
 import org.springframework.data.redis.connection.RedisStreamCommands
 import org.springframework.data.redis.connection.stream.Consumer
 import org.springframework.data.redis.connection.stream.MapRecord
@@ -35,7 +37,7 @@ class OrderEventConsumer(
             ).orEmpty()
             records.forEach(::consume)
         } catch (ex: Exception) {
-            if (ex.message?.contains("NOGROUP", ignoreCase = true) == true) groupReady = false
+            if (ex.hasRedisErrorCode("NOGROUP")) groupReady = false
             logger.debug("Order stream polling unavailable", ex)
         }
     }
@@ -66,7 +68,7 @@ class OrderEventConsumer(
             )
             claimed.forEach(::consume)
         } catch (ex: Exception) {
-            if (ex.message?.contains("NOGROUP", ignoreCase = true) == true) groupReady = false
+            if (ex.hasRedisErrorCode("NOGROUP")) groupReady = false
             logger.debug("Order stream pending reclaim unavailable", ex)
         }
     }
@@ -109,11 +111,16 @@ class OrderEventConsumer(
         try {
             operations.createGroup(STREAM, ReadOffset.from("0-0"), GROUP)
         } catch (ex: Exception) {
-            if (ex.message?.contains("BUSYGROUP", ignoreCase = true) != true) throw ex
+            if (!ex.hasRedisErrorCode("BUSYGROUP")) throw ex
         } finally {
             if (bootstrapId != null) operations.delete(STREAM, bootstrapId)
         }
         groupReady = true
+    }
+
+    private fun Exception.hasRedisErrorCode(code: String): Boolean {
+        val cause = NestedExceptionUtils.getMostSpecificCause(this) as? RedisCommandExecutionException
+        return cause?.message?.substringBefore(' ') == code
     }
 
     private fun addDeadLetter(values: Map<String, String>) {

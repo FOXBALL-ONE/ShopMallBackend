@@ -28,6 +28,7 @@ import top.foxball.shopmall.shared.ResponseBuilder
 import top.foxball.shopmall.ratelimit.RateLimitUnavailableException
 import top.foxball.shopmall.logging.LiveLogPollLimitException
 import top.foxball.shopmall.logging.LoggingUnavailableException
+import top.foxball.shopmall.service.impl.CheckoutQuoteConflictException
 import top.foxball.shopmall.service.payMent.PaymentProviderError
 import top.foxball.shopmall.service.payMent.PaymentProviderException
 
@@ -89,8 +90,16 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(BusinessException::class)
     fun onBusinessException(ex: BusinessException): ResponseEntity<Response> {
+        val error = when {
+            ex is CheckoutQuoteConflictException -> "CHECKOUT_QUOTE_INVALID"
+            ex is IdempotencyKeyInvalidException -> "ORDER_IDEMPOTENCY_KEY_INVALID"
+            ex is IdempotencyConflictException &&
+                ex.message == IdempotencyConflictException.REQUEST_MISMATCH_MESSAGE -> "IDEMPOTENCY_KEY_MISMATCH"
+            else -> null
+        }
         return builder.status(ex.status)
             .message(ex.message)
+            .data(error?.let { mapOf("error" to it) })
             .build()
     }
 
@@ -99,6 +108,7 @@ class GlobalExceptionHandler {
         return builder.status(ex.status)
             .retryAfter(1)
             .message(ex.message)
+            .data(mapOf("error" to "ORDER_REQUEST_PROCESSING"))
             .build()
     }
 
@@ -107,6 +117,7 @@ class GlobalExceptionHandler {
         return builder.status(ex.status)
             .retryAfter(ex.retryAfterSeconds)
             .message(ex.message)
+            .data(mapOf("error" to "ORDER_WINDOW_LIMIT"))
             .build()
     }
     @ExceptionHandler(SupportTicketRateLimitException::class)

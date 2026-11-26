@@ -172,9 +172,9 @@ async function loadOrder(showLoading = true) {
 
     if (SHIPMENT_STATUSES.has(result.status)) {
       try {
-        shipments.value = ((await api.getShipments(result.order_no)).list || [])
-          .filter(shipment => shipment.status !== 'DELETED')
+        const { list } = await api.getShipments(result.order_no)
         if (loadVersion !== orderLoadVersion) return
+        shipments.value = (list || []).filter(shipment => shipment.status !== 'DELETED')
       } catch (error: unknown) {
         if (loadVersion !== orderLoadVersion) return
         shipments.value = []
@@ -396,6 +396,7 @@ watch(orderNo, (nextOrderNo, previousOrderNo) => {
 })
 
 onBeforeUnmount(() => {
+  orderLoadVersion += 1
   if (clockTimer) clearInterval(clockTimer)
   document.removeEventListener('keydown', closeRefundFormOnEscape)
 })

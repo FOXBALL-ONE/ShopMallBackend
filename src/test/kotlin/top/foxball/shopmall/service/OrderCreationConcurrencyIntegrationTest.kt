@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.ArgumentMatchers.eq
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.mock
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
@@ -15,43 +19,58 @@ import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
 import org.springframework.data.redis.core.StringRedisTemplate
+import org.springframework.data.redis.core.ValueOperations
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
 import tools.jackson.databind.ObjectMapper
 import top.foxball.shopmall.authentication.LoginTokenAuthentication
 import top.foxball.shopmall.config.OrderProperties
 import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
+import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.IdempotencyConflictException
+import top.foxball.shopmall.handler.InsufficientStockException
 import top.foxball.shopmall.handler.OrderProcessingException
 import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.handler.UserDisabledException
 import top.foxball.shopmall.repository.OrderIdempotencyRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.AdminProductServiceImpl
+import top.foxball.shopmall.service.impl.CheckoutQuoteConflictException
+import top.foxball.shopmall.service.impl.CheckoutQuoteService
 import top.foxball.shopmall.service.impl.OrderServiceImpl
+import top.foxball.shopmall.service.impl.OrderTimeoutProcessor
 import top.foxball.shopmall.service.impl.ProductVariantServiceImpl
+import top.foxball.shopmall.service.impl.ShoppingCartServiceImpl
 import top.foxball.shopmall.service.impl.UserServiceImpl
+import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
 import top.foxball.shopmall.shared.OrderIdempotencyKeyService
 import top.foxball.shopmall.shared.OrderIdempotencyService
 import top.foxball.shopmall.shared.OrderNoGenerator
 import java.math.BigDecimal
 import java.time.Clock
+import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeoutException
@@ -72,25 +91,32 @@ import kotlin.test.assertTrue
     AdminAccessService::class,
     AdminProductServiceImpl::class,
     AttributeValidationService::class,
+    CheckoutQuoteService::class,
     DomainEventPublisher::class,
     OptionSignatureService::class,
     OrderIdempotencyService::class,
     OrderServiceImpl::class,
+    OrderTimeoutProcessor::class,
     ProductVariantServiceImpl::class,
+    ShoppingCartServiceImpl::class,
     UserServiceImpl::class,
 )
 class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
     private val adminProductService: AdminProductService,
     private val orderService: OrderService,
+    private val carts: ShoppingCartService,
+    private val timeoutProcessor: OrderTimeoutProcessor,
     private val productVariantService: ProductVariantService,
     private val userService: UserService,
     private val orderRepository: OrderRepository,
+    private val outboxRepository: OutboxEventRepository,
     private val idempotencyRepository: OrderIdempotencyRepository,
     private val productRepository: ProductRepository,
     private val productTypeRepository: ProductTypeRepository,
     private val variantRepository: ProductVariantRepository,
     private val userRepository: UserRepository,
     private val entityManager: EntityManager,
+    private val clock: Clock,
     transactionManager: PlatformTransactionManager,
 ) {
     @MockitoBean
@@ -274,6 +300,164 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
         assertEquals(4, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
     }
 
+    @Test
+    fun `two customers competing for the last SKU commit one order and roll back the other`() {
+        data class Attempt(val customerId: Long, val key: String, val command: PlaceOrderCommand)
+
+        val fixture = createFixture(warehouseVolumes = listOf(2, 1))
+        val (commonVariantId, scarceVariantId) = fixture.variantIds
+        val lines = fixture.variantIds.map { OrderLineCommand(it, 1) }
+        val secondCustomer = createCustomer()
+        val attempts = listOf(
+            Attempt(fixture.customerId, fixture.key, fixture.command.copy(items = lines)),
+            Attempt(
+                requireNotNull(secondCustomer.id),
+                UUID.randomUUID().toString(),
+                PlaceOrderCommand(lines, secondCustomer.deliveryAddress.single().id),
+            ),
+        )
+        val bothTransactionsEntered = CyclicBarrier(attempts.size)
+        val commonStockBeforeCompletion = ConcurrentHashMap<Long, Int>()
+
+        `when`(redis.execute<String>(any(), any<List<String>>(), any(), any())).thenReturn("ACQUIRED")
+        `when`(orderNoGenerator.next()).thenAnswer { "ORDER-${UUID.randomUUID().toString().take(24)}" }
+        for ((customerId, key) in attempts) {
+            `when`(issuedKeys.isValidFor(customerId, key)).thenAnswer {
+                assertTrue(TransactionSynchronizationManager.isActualTransactionActive())
+                TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                    override fun beforeCompletion() {
+                        val stock = entityManager.createQuery(
+                            "select variant.warehouseVolume from ProductVariant variant where variant.id = :variantId",
+                            Int::class.javaObjectType,
+                        ).setParameter("variantId", commonVariantId).singleResult
+                        commonStockBeforeCompletion[customerId] = stock
+                    }
+                })
+                bothTransactionsEntered.await(5, SECONDS)
+                true
+            }
+        }
+
+        val outcomes = Executors.newFixedThreadPool(attempts.size).use { executor ->
+            attempts.associateWith { (customerId, key, command) ->
+                executor.submit<Result<OrderView>> { runCatching { orderService.placeOrder(customerId, command, key) } }
+            }.mapValues { (_, future) -> future.get(15, SECONDS) }
+        }
+        assertEquals(1, outcomes.values.count { it.isSuccess }, outcomes.values.toString())
+        val (winner, success) = outcomes.entries.single { it.value.isSuccess }
+        val (loser, failure) = outcomes.entries.single { it.value.isFailure }
+        val conflict = assertIs<InsufficientStockException>(failure.exceptionOrNull())
+        assertEquals("SKU 库存不足: $scarceVariantId", conflict.message)
+        val order = success.getOrThrow().order
+
+        assertEquals(0, commonStockBeforeCompletion[loser.customerId], "败单回滚前应已扣减公共 SKU")
+        assertEquals(1, variantRepository.findById(commonVariantId).orElseThrow().warehouseVolume)
+        assertEquals(0, variantRepository.findById(scarceVariantId).orElseThrow().warehouseVolume)
+        assertEquals(
+            listOf(requireNotNull(order.id)),
+            orderRepository.findIdsByCustomerIdIn(attempts.map { it.customerId }),
+        )
+        assertEquals(order.orderNo, idempotencyRepository.findByCustomerIdAndIdempotencyKey(winner.customerId, winner.key)?.orderNo)
+        assertNull(idempotencyRepository.findByCustomerIdAndIdempotencyKey(loser.customerId, loser.key))
+    }
+
+    @Test
+    fun `both carts can quote the last unit but only one checkout reserves it and the winner can replay`() {
+        val fixture = createFixture(warehouseVolumes = listOf(1))
+        val secondCustomer = createCustomer()
+        val secondCustomerId = requireNotNull(secondCustomer.id)
+        val addresses = mapOf(
+            fixture.customerId to fixture.command.addressId,
+            secondCustomerId to secondCustomer.deliveryAddress.single().id,
+        )
+        val issued = addresses.keys.associateWith { UUID.randomUUID().toString() }
+        val bothTransactionsEntered = CyclicBarrier(addresses.size)
+        val quoteEntries = ConcurrentHashMap<String, String>()
+        @Suppress("UNCHECKED_CAST")
+        val values = mock(ValueOperations::class.java) as ValueOperations<String, String>
+        `when`(redis.opsForValue()).thenReturn(values)
+        `when`(values.get(anyString())).thenAnswer { quoteEntries[it.getArgument<String>(0)] }
+        doAnswer {
+            quoteEntries[it.getArgument<String>(0)] = it.getArgument(1)
+            null
+        }.`when`(values).set(anyString(), anyString(), eq(Duration.ofMinutes(5)))
+        `when`(redis.execute<String>(any(), any<List<String>>(), any(), any())).thenReturn("ACQUIRED")
+        for ((customerId, key) in issued) {
+            `when`(issuedKeys.isValidFor(customerId, key)).thenAnswer {
+                bothTransactionsEntered.await(5, SECONDS)
+                true
+            }
+        }
+
+        val commands = addresses.mapValues { (customerId, addressId) ->
+            val cart = carts.addItem(customerId, fixture.variantId, 1)
+            val lines = cart.items.map { OrderLineCommand(it.variantId, it.quantity) }
+            val quote = orderService.quoteOrder(customerId, QuoteOrderCommand(lines, addressId, "USD"))
+            PlaceOrderCommand(lines, addressId, currency = quote.currency.name, quoteId = quote.quoteId)
+        }
+        assertEquals(1, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+
+        val outcomes = Executors.newFixedThreadPool(commands.size).use { executor ->
+            commands.mapValues { (customerId, command) ->
+                executor.submit<Result<OrderView>> {
+                    runCatching { orderService.placeOrder(customerId, command, issued.getValue(customerId)) }
+                }
+            }.mapValues { (_, future) -> future.get(15, SECONDS) }
+        }
+        assertEquals(1, outcomes.values.count { it.isSuccess }, outcomes.values.toString())
+        val (winner, success) = outcomes.entries.single { it.value.isSuccess }
+        val (loser, failure) = outcomes.entries.single { it.value.isFailure }
+        assertIs<CheckoutQuoteConflictException>(failure.exceptionOrNull())
+        val order = success.getOrThrow().order
+        assertEquals(order.orderNo, orderService.placeOrder(winner, commands.getValue(winner), issued.getValue(winner)).order.orderNo)
+        assertEquals(listOf(requireNotNull(order.id)), orderRepository.findIdsByCustomerIdIn(addresses.keys.toList()))
+        assertNull(idempotencyRepository.findByCustomerIdAndIdempotencyKey(loser, issued.getValue(loser)))
+        assertEquals(0, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+        assertEquals(false, carts.getCart(loser).items.single().purchasable)
+    }
+
+    @Test
+    fun `customer cancellation and timeout both verify the same payment but release a reservation once`() {
+        val fixture = createFixture(warehouseVolumes = listOf(1))
+        stubRedisAcquisition()
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val placed = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key).order
+        val orderId = requireNotNull(placed.id)
+        val sessionId = "cs_${placed.orderNo}"
+        transactions.executeWithoutResult {
+            val order = requireNotNull(orderRepository.lockById(orderId))
+            order.expiresAt = clock.instant().minusSeconds(1)
+            order.stripeCheckoutSessionId = sessionId
+        }
+        val bothVerifying = CountDownLatch(2)
+        val allowRelease = CountDownLatch(1)
+        `when`(checkoutGuard.canRelease(orderId, sessionId, null)).thenAnswer {
+            bothVerifying.countDown()
+            assertTrue(allowRelease.await(10, SECONDS))
+            true
+        }
+
+        Executors.newFixedThreadPool(2).use { executor ->
+            val timeout = executor.submit { timeoutProcessor.cancelExpired(orderId) }
+            val cancellation = executor.submit<OrderView> { orderService.cancel(fixture.customerId, placed.orderNo, null) }
+            try {
+                assertTrue(bothVerifying.await(5, SECONDS))
+                assertEquals(0, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+            } finally {
+                allowRelease.countDown()
+            }
+            timeout.get(5, SECONDS)
+            assertEquals(OrderStatus.CANCELLED, cancellation.get(5, SECONDS).order.status)
+        }
+        val cancelled = orderRepository.findById(orderId).orElseThrow()
+        assertEquals(OrderPaymentStatus.CANCELLED, cancelled.paymentStatus)
+        assertEquals(1, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+        assertEquals(
+            1,
+            outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "CANCELLED").size,
+        )
+    }
+
     private fun stubRedisAcquisition(beforeAcquire: () -> Unit = {}) {
         val pending = AtomicReference<String>()
         `when`(redis.execute<String>(any(), any<List<String>>(), any(), any())).thenAnswer {
@@ -286,18 +470,19 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
         }
     }
 
-    private fun createFixture(): Fixture {
+    private fun createFixture(warehouseVolumes: List<Int> = listOf(5, 5)): Fixture {
         val suffix = UUID.randomUUID().toString().take(8).uppercase()
         val productType = productTypeRepository.saveAndFlush(ProductType(code = "ORD_$suffix", name = "Order $suffix"))
         val product = productRepository.saveAndFlush(
             Product(productType = productType, name = "Order product $suffix", status = Product.Status.ACTIVE).apply {
-                for (position in 1..2) {
+                for ((index, warehouseVolume) in warehouseVolumes.withIndex()) {
+                    val position = index + 1
                     addVariant(
                         ProductVariant(
                             sku = "ORD-$suffix-$position",
                             color = "Blue",
                             price = BigDecimal("8.00"),
-                            warehouseVolume = 5,
+                            warehouseVolume = warehouseVolume,
                             status = ProductVariant.Status.ACTIVE,
                             optionSignature = "order-$position",
                         ),
@@ -305,6 +490,19 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
                 }
             },
         )
+        val customer = createCustomer(suffix)
+        val variantIds = product.variants.map { requireNotNull(it.id) }.sorted()
+        `when`(orderNoGenerator.next()).thenReturn("ORDER-$suffix")
+        return Fixture(
+            customerId = requireNotNull(customer.id),
+            productId = requireNotNull(product.id),
+            variantIds = variantIds,
+            key = UUID.randomUUID().toString(),
+            command = PlaceOrderCommand(listOf(OrderLineCommand(variantIds.first(), 1)), customer.deliveryAddress.single().id),
+        )
+    }
+
+    private fun createCustomer(suffix: String = UUID.randomUUID().toString().take(8).uppercase()): User {
         val address = DeliveryAddressItem(
             name = "Test Customer",
             phone = "+12025550101",
@@ -312,7 +510,7 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
             city = "Seattle",
             address1 = "1 Market Street",
         )
-        val customer = userRepository.saveAndFlush(
+        return userRepository.saveAndFlush(
             User(
                 username = "checkout-$suffix",
                 email = "checkout-$suffix@example.test",
@@ -321,15 +519,6 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
                 deliveryAddress = mutableListOf(address),
             ),
         )
-        val variantId = requireNotNull(product.variants.first().id)
-        `when`(orderNoGenerator.next()).thenReturn("ORDER-$suffix")
-        return Fixture(
-            customerId = requireNotNull(customer.id),
-            productId = requireNotNull(product.id),
-            variantId = variantId,
-            key = UUID.randomUUID().toString(),
-            command = PlaceOrderCommand(listOf(OrderLineCommand(variantId, 1)), address.id),
-        )
     }
 
     enum class CatalogChange { DELIST, SOFT_DELETE, DISABLE_SKU }
@@ -337,13 +526,15 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
     private data class Fixture(
         val customerId: Long,
         val productId: Long,
-        val variantId: Long,
+        val variantIds: List<Long>,
         val key: String,
         val command: PlaceOrderCommand,
-    )
+    ) {
+        val variantId: Long get() = variantIds.first()
+    }
 
     @TestConfiguration(proxyBeanMethods = false)
-    @EnableConfigurationProperties(OrderProperties::class)
+    @EnableConfigurationProperties(OrderProperties::class, AlipayProperties::class)
     class Dependencies {
         @Bean
         fun clock(): Clock = Clock.systemUTC()

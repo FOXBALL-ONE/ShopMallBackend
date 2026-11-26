@@ -20,6 +20,7 @@ import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.PaymentInventoryOperation
 import top.foxball.shopmall.service.PaymentInventoryReview
+import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.time.Clock
 
 @Service
@@ -35,7 +36,13 @@ class PaymentInventoryService(
     private val clock: Clock,
 ) {
     /** 订单已加锁，运单锁顺序与发货、物流轨迹和远程面单回填一致。 */
-    fun applyFullRefund(order: OrderEntity, wasCollected: Boolean) {
+    fun applyFullRefund(order: OrderEntity, wasCollected: Boolean) =
+        closeFulfillment(order, wasCollected, REFUND_CANCEL_REASON, REFUND_CANCEL_ERROR)
+
+    fun applyFullDisputeLoss(order: OrderEntity, wasCollected: Boolean) =
+        closeFulfillment(order, wasCollected, STRIPE_CHARGEBACK_LOST, "全额拒付，待确认承运商面单已作废")
+
+    private fun closeFulfillment(order: OrderEntity, wasCollected: Boolean, reason: String, pendingMessage: String) {
         val orderId = requireNotNull(order.id)
         val shipments = shipmentRepository.lockAllByOrderId(orderId)
         val dispatched = shipments.filter {
@@ -61,14 +68,14 @@ class PaymentInventoryService(
             if (shipmentId in dispatchedIds || shipment.status !in activeLabelStatuses) continue
             val carrier = carrierRegistry.find(shipment.carrierCode)
             val needsRemoteCancel = carrier?.capabilities?.remoteLabel ?: (shipment.carrierCode != CarrierCode.MANUAL)
-            shipment.cancelReason = REFUND_CANCEL_REASON
+            shipment.cancelReason = reason
             if (needsRemoteCancel || shipment.status == ShipmentStatus.CANCEL_PENDING) {
                 shipment.status = ShipmentStatus.CANCEL_PENDING
-                shipment.lastTrackError = REFUND_CANCEL_ERROR
+                shipment.lastTrackError = pendingMessage
                 eventPublisher.publishInTx("SHIPMENT", shipmentId, "SHIPMENT_CANCEL_REQUESTED", """{"shipmentId":$shipmentId}""")
             } else {
                 shipment.status = ShipmentStatus.CANCELLED
-                shipmentItemRepository.releaseAllocatedByShipmentId(shipmentId, clock.instant(), REFUND_CANCEL_REASON)
+                shipmentItemRepository.releaseAllocatedByShipmentId(shipmentId, clock.instant(), reason)
                 eventPublisher.publishInTx("SHIPMENT", shipmentId, "SHIPMENT_CANCELLED", """{"shipmentId":$shipmentId}""")
             }
         }

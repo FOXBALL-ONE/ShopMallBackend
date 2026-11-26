@@ -5,6 +5,7 @@ import type { DataTableColumns, FormInst, FormRules, TagProps } from 'naive-ui'
 import { NButton, NTag, useMessage } from 'naive-ui'
 import { ORDER_STATUS_OPTIONS } from '~/composables/useOrderApi'
 import type {
+  AlipayUnpaidChannelResult,
   OrderCollectionStatus,
   OrderDetail,
   OrderListItem,
@@ -38,9 +39,19 @@ const refundOpen = ref(false)
 const refundLoading = ref(false)
 const deletingOrderNo = ref<string | null>(null)
 const refundFormRef = ref<FormInst | null>(null)
+const alipayUnpaidOpen = ref(false)
+const alipayUnpaidLoading = ref(false)
+const alipayUnpaidForm = reactive({
+  orderNo: '',
+  channelResult: null as AlipayUnpaidChannelResult | null,
+  reason: '',
+  verified: false,
+  error: '',
+})
 
 watch(detailOpen, (open) => {
   if (open) return
+  alipayUnpaidOpen.value = false
   ++detailRequestVersion
   ++paymentRequestVersion
   ++refundRequestVersion
@@ -106,6 +117,22 @@ const refundOrder = computed(() => canRefundOrder(selectedOrder.value)
   : null)
 const detailPaymentProvider = computed(() => selectedOrderDetail.value?.payment_provider ?? selectedOrder.value?.payment_provider ?? 'stripe')
 const refundPaymentProvider = computed(() => refundStatus.value?.payment_provider ?? detailPaymentProvider.value)
+const alipayUnpaidChannelResult = computed<AlipayUnpaidChannelResult | null>(() => {
+  const detail = selectedOrderDetail.value
+  const result = paymentStatus.value
+  if (detailPaymentProvider.value !== 'alipay' || !detail?.expires_at || !result ||
+    detail.order_no !== result.order_no || detail.status !== 'PENDING_PAYMENT' || result.order_status !== 'PENDING_PAYMENT' ||
+    !['PENDING_PAYMENT', 'PROCESSING'].includes(result.payment_status) || !(Date.parse(detail.expires_at) <= Date.now())) return null
+  if (result.failure_code === 'ALIPAY_CLOSED_REVIEW' && result.provider_raw_status === 'TRADE_CLOSED' &&
+    result.amount_matches_order === true) return 'CLOSED_UNPAID'
+  if (result.failure_code === 'ALIPAY_NOT_FOUND_REVIEW' && !result.provider_raw_status && !result.provider_trade_no) {
+    return 'TRADE_NOT_EXIST'
+  }
+  return null
+})
+const alipayUnpaidEvidenceRule = computed(() => alipayUnpaidForm.channelResult === 'CLOSED_UNPAID'
+  ? '在支付宝商家平台核对该商户订单号、交易关闭记录和资金流水，确认该笔交易从未收款。'
+  : '在支付宝商家平台按商户订单号核对交易与账单，确认无收款，并核对旧收银台链接已失效。')
 const canQueryRefundStatus = computed(() => {
   const detail = selectedOrderDetail.value
   if (!detail) return false
@@ -355,6 +382,7 @@ async function changePageSize(pageSize: number) {
 
 async function openDetail(order: OrderListItem) {
   const requestVersion = ++detailRequestVersion
+  alipayUnpaidOpen.value = false
   ++paymentRequestVersion
   ++refundRequestVersion
   paymentStatusLoading.value = false
@@ -450,6 +478,53 @@ async function loadPaymentStatus(reconcile = false) {
     }
   } finally {
     if (requestVersion === paymentRequestVersion) paymentStatusLoading.value = false
+  }
+}
+
+function openAlipayUnpaidConfirmation() {
+  const detail = selectedOrderDetail.value
+  const channelResult = alipayUnpaidChannelResult.value
+  if (!detail || !channelResult || alipayUnpaidLoading.value) return
+  Object.assign(alipayUnpaidForm, { orderNo: detail.order_no, channelResult, reason: '', verified: false, error: '' })
+  alipayUnpaidOpen.value = true
+}
+
+async function submitAlipayUnpaidConfirmation() {
+  const { orderNo, channelResult, verified } = alipayUnpaidForm
+  const reason = alipayUnpaidForm.reason.trim()
+  if (!channelResult || !verified || alipayUnpaidLoading.value) return
+  if (reason.length < 10 || reason.length > 200) {
+    alipayUnpaidForm.error = '请填写 10 至 200 个字符的渠道核验记录。'
+    return
+  }
+  const detailVersion = detailRequestVersion
+  const isCurrent = () => detailVersion === detailRequestVersion && selectedOrder.value?.order_no === orderNo
+  alipayUnpaidLoading.value = true
+  alipayUnpaidForm.error = ''
+  try {
+    const result = await api.confirmAlipayUnpaid(orderNo, channelResult, reason)
+    if (!isCurrent()) return
+    alipayUnpaidOpen.value = false
+    ++paymentRequestVersion
+    paymentStatusLoading.value = false
+    paymentStatus.value = null
+    for (const order of [selectedOrder.value, selectedOrderDetail.value, orders.value.find(order => order.order_no === orderNo)]) {
+      if (order?.order_no === orderNo) {
+        order.status = result.order_status
+        order.payment_status = result.payment_status
+      }
+    }
+    message.success(`订单 ${orderNo} 已确认未付并取消`)
+    try {
+      await refreshOrder(orderNo, isCurrent)
+      if (isCurrent()) await loadPaymentStatus()
+    } catch (error) {
+      if (isCurrent()) message.warning(`订单已取消，刷新失败：${errorMessage(error)}`)
+    }
+  } catch (error) {
+    if (isCurrent()) message.error(`支付宝订单收尾失败：${errorMessage(error)}`)
+  } finally {
+    alipayUnpaidLoading.value = false
   }
 }
 
@@ -996,6 +1071,16 @@ onMounted(async () => {
                   <NText strong>收款核验</NText>
                   <NSpace>
                     <NButton
+                      v-if="alipayUnpaidChannelResult"
+                      size="small"
+                      secondary
+                      type="warning"
+                      :disabled="alipayUnpaidLoading || paymentStatusLoading"
+                      @click="openAlipayUnpaidConfirmation"
+                    >
+                      确认支付宝未付并回库
+                    </NButton>
+                    <NButton
                       size="small"
                       secondary
                       :disabled="!canQueryPaymentStatus || paymentStatusLoading || refundStatusLoading"
@@ -1254,6 +1339,57 @@ onMounted(async () => {
         </template>
       </NDrawerContent>
     </NDrawer>
+
+    <NModal
+      v-model:show="alipayUnpaidOpen"
+      preset="card"
+      title="确认支付宝未付并回库"
+      :style="{ width: 'min(520px, calc(100vw - 32px))' }"
+      :mask-closable="!alipayUnpaidLoading"
+      :closable="!alipayUnpaidLoading"
+      :close-on-esc="!alipayUnpaidLoading"
+    >
+      <NSpace vertical :size="16">
+        <NAlert type="warning" :bordered="false">
+          商户订单号 {{ alipayUnpaidForm.orderNo }}。{{ alipayUnpaidEvidenceRule }}提交后系统会重新查单，条件满足时取消订单并回库。
+        </NAlert>
+        <NFormItem
+          label="渠道核验记录"
+          :validation-status="alipayUnpaidForm.error ? 'error' : undefined"
+          :feedback="alipayUnpaidForm.error || undefined"
+        >
+          <div style="width: 100%">
+            <NInput
+              v-model:value="alipayUnpaidForm.reason"
+              type="textarea"
+              placeholder="请输入渠道核验记录"
+              :maxlength="200"
+              show-count
+              :autosize="{ minRows: 3, maxRows: 6 }"
+              :disabled="alipayUnpaidLoading"
+              @update:value="alipayUnpaidForm.error = ''"
+            />
+            <NText depth="3" class="refund-field-hint">填写 10 至 200 个字符，记录核验时间、渠道凭据及未收款的结论。</NText>
+          </div>
+        </NFormItem>
+        <NCheckbox v-model:checked="alipayUnpaidForm.verified" :disabled="alipayUnpaidLoading">
+          我已在支付宝商家平台完成上述核验
+        </NCheckbox>
+      </NSpace>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton :disabled="alipayUnpaidLoading" @click="alipayUnpaidOpen = false">取消</NButton>
+          <NButton
+            type="warning"
+            :loading="alipayUnpaidLoading"
+            :disabled="!alipayUnpaidForm.verified"
+            @click="submitAlipayUnpaidConfirmation"
+          >
+            重新查单并回库
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
 
     <NModal
       v-model:show="refundOpen"

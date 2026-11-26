@@ -8,17 +8,18 @@ import org.springframework.transaction.support.TransactionTemplate
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderCheckoutView
 import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentCancelRequest
-import top.foxball.shopmall.service.payMent.PaymentClientAction
 import top.foxball.shopmall.service.payMent.PaymentCreateRequest
 import top.foxball.shopmall.service.payMent.PaymentProviderError
 import top.foxball.shopmall.service.payMent.PaymentProviderException
@@ -27,6 +28,7 @@ import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.service.payMent.stripe.StripeCheckoutSession
 import top.foxball.shopmall.service.payMent.stripe.StripeProperties
 import top.foxball.shopmall.service.payMent.stripe.StripeService
+import tools.jackson.databind.json.JsonMapper
 import java.net.URI
 import java.time.Clock
 import java.time.Instant
@@ -44,6 +46,7 @@ class OrderCheckoutServiceImpl(
     private val stripeProperties: StripeProperties,
     private val clock: Clock,
     transactionManager: PlatformTransactionManager,
+    private val outboxRepository: OutboxEventRepository,
     private val alipayOrders: AlipayOrderPaymentService? = null,
 ) : OrderCheckoutService {
     private val transactions = TransactionTemplate(transactionManager)
@@ -87,7 +90,40 @@ class OrderCheckoutServiceImpl(
         }
         candidate.sessionId?.let { return reuseCheckout(candidate, it) }
 
-        val storefrontBaseUrl = stripeProperties.checkout.storefrontBaseUrl.toString().trimEnd('/')
+        val plan = requireNotNull(transactions.execute {
+            val current = orderRepository.lockById(candidate.orderId) ?: throw OrderNotFoundException()
+            val now = clock.instant()
+            if (current.status != OrderStatus.PENDING_PAYMENT || current.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT ||
+                !now.isBefore(candidate.expiresAt)
+            ) throw OrderStatusException("订单状态已变化，无法创建支付会话")
+            current.stripeCheckoutSessionId?.let { return@execute CheckoutCreation(sessionId = it) }
+            val stored = outboxRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+                "ORDER", candidate.orderId, CHECKOUT_CREATION,
+            )
+            if (stored != null) {
+                val parameters = mapper.readTree(stored.payload)
+                return@execute CheckoutCreation(
+                    expiresAt = Instant.parse(parameters.required("expiresAt").asString()),
+                    storefrontBaseUrl = parameters.required("storefrontBaseUrl").asString(),
+                )
+            }
+            val expiresAt = candidate.expiresAt.coerceIn(
+                now.plusSeconds(30 * 60 + 30L), now.plusSeconds(24 * 60 * 60 - 30L),
+            )
+            val storefrontBaseUrl = stripeProperties.checkout.storefrontBaseUrl.toString().trimEnd('/')
+            outboxRepository.save(
+                OutboxEvent(
+                    aggregateType = "ORDER", aggregateId = candidate.orderId, eventType = CHECKOUT_CREATION,
+                    payload = mapper.writeValueAsString(
+                        mapOf("expiresAt" to expiresAt.toString(), "storefrontBaseUrl" to storefrontBaseUrl),
+                    ),
+                    status = OutboxEvent.Status.ACKNOWLEDGED, acknowledgedAt = now,
+                ),
+            )
+            CheckoutCreation(expiresAt = expiresAt, storefrontBaseUrl = storefrontBaseUrl)
+        })
+        plan.sessionId?.let { return reuseCheckout(candidate, it) }
+        val storefrontBaseUrl = requireNotNull(plan.storefrontBaseUrl)
         val transaction = stripeService.createPayment(
             PaymentCreateRequest(
                 merchantPaymentId = candidate.orderNo,
@@ -98,6 +134,7 @@ class OrderCheckoutServiceImpl(
                     "$storefrontBaseUrl/orders/${candidate.orderNo}/payment/result?session_id=%7BCHECKOUT_SESSION_ID%7D",
                 ),
                 cancelUrl = URI.create("$storefrontBaseUrl/orders/${candidate.orderNo}/payment/cancelled"),
+                expiresAt = plan.expiresAt,
                 metadata = mapOf("orderNo" to candidate.orderNo),
             ),
         )
@@ -115,7 +152,7 @@ class OrderCheckoutServiceImpl(
             if (boundSessionId == null && unpaid && current.paymentIntentId == null) {
                 check(orderRepository.attachStripeCheckoutSession(candidate.orderId, sessionId, transaction.providerPaymentId) == 1)
                 // 到期时保留会话引用，让超时任务可以重试关闭 Stripe 会话。
-                return@execute CheckoutBinding(sessionId, canOpen, expireCreatedSession = !canOpen, newlyAttached = true)
+                return@execute CheckoutBinding(sessionId, canOpen, expireCreatedSession = !canOpen)
             }
             if (boundSessionId == null && current.status == OrderStatus.CANCELLED &&
                 current.paymentStatus == OrderPaymentStatus.CANCELLED && current.paymentIntentId == null
@@ -137,24 +174,19 @@ class OrderCheckoutServiceImpl(
         }
         val winnerSessionId = binding.sessionId?.takeIf { binding.canOpen }
             ?: throw OrderStatusException("订单状态已变化，无法创建支付会话")
-        if (winnerSessionId == sessionId && binding.newlyAttached && clock.instant().isBefore(candidate.expiresAt)) {
-            val checkoutUrl = (transaction.clientAction as? PaymentClientAction.Redirect)?.url?.toString()
-                ?.takeIf { transaction.rawStatus == "open" && transaction.status == PaymentStatus.PENDING }
-            if (checkoutUrl != null) return OrderCheckoutView(
-                candidate.orderNo, OrderStatus.PENDING_PAYMENT, checkoutUrl, candidate.expiresAt, currency = candidate.currency,
-            )
-        }
         return reuseCheckout(candidate, winnerSessionId)
     }
 
     private fun reuseCheckout(candidate: CheckoutCandidate, sessionId: String): OrderCheckoutView {
         val session = stripeService.retrieveCheckoutSession(sessionId)
-        if (session.id != sessionId || session.status != "open" || session.paymentStatus == "paid" || session.url.isNullOrBlank()) {
+        if (session.id != sessionId || session.status != "open" || session.paymentStatus == "paid" || session.url.isNullOrBlank() ||
+            session.expiresAt?.isAfter(clock.instant()) == false
+        ) {
             throw OrderStatusException("当前支付会话不可继续使用")
         }
         return requireNotNull(transactions.execute {
             val order = orderRepository.lockById(candidate.orderId)
-            val expiresAt = order?.expiresAt
+            val expiresAt = order?.expiresAt?.let { minOf(it, session.expiresAt ?: it) }
             if (order == null || expiresAt == null || !expiresAt.isAfter(clock.instant()) ||
                 order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT ||
                 order.stripeCheckoutSessionId != sessionId
@@ -178,8 +210,16 @@ class OrderCheckoutServiceImpl(
         val sessionId: String? = null,
         val canOpen: Boolean = false,
         val expireCreatedSession: Boolean = true,
-        val newlyAttached: Boolean = false,
     )
+
+    private data class CheckoutCreation(
+        val sessionId: String? = null, val expiresAt: Instant? = null, val storefrontBaseUrl: String? = null,
+    )
+
+    private companion object {
+        const val CHECKOUT_CREATION = "STRIPE_CHECKOUT_CREATION"
+        val mapper = JsonMapper()
+    }
 }
 
 internal data class CheckoutPaymentReference(val sessionId: String?, val paymentIntentId: String?, val alipay: Boolean = false)

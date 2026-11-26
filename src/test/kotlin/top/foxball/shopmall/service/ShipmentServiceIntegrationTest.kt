@@ -1,39 +1,74 @@
 package top.foxball.shopmall.service
 
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.ValueSource
+import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.eq
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.doReturn
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.context.ActiveProfiles
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
-import top.foxball.shopmall.entity.jdbc.CarrierCode
+import org.springframework.transaction.support.TransactionTemplate
 import top.foxball.shopmall.entity.jdbc.AllocationStatus
+import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.NormalizedTrackingStatus
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
+import top.foxball.shopmall.entity.jdbc.Product
+import top.foxball.shopmall.entity.jdbc.ProductType
+import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.ShipmentTrack
 import top.foxball.shopmall.entity.jdbc.TrackSource
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
+import top.foxball.shopmall.handler.ShipmentAllocationConflictException
+import top.foxball.shopmall.handler.ShipmentNotFoundException
 import top.foxball.shopmall.handler.ShipmentStatusException
+import top.foxball.shopmall.logistics.Carrier
+import top.foxball.shopmall.logistics.CarrierCapabilities
+import top.foxball.shopmall.logistics.CarrierRegistry
 import top.foxball.shopmall.logistics.TrackingEvent
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.ProductRepository
+import top.foxball.shopmall.repository.ProductTypeRepository
+import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.impl.PaymentInventoryService
+import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.math.BigDecimal
 import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @SpringBootTest
 @ActiveProfiles("test")
@@ -51,11 +86,24 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
     private val orderItemRepository: OrderItemRepository,
     private val shipmentRepository: ShipmentRepository,
     private val shipmentItemRepository: ShipmentItemRepository,
-    private val shipmentTrackRepository: ShipmentTrackRepository,
     private val logisticsIdempotencyRepository: LogisticsIdempotencyRepository,
     private val outboxEventRepository: top.foxball.shopmall.repository.OutboxEventRepository,
     private val stripeWebhookEventRepository: top.foxball.shopmall.repository.StripeWebhookEventRepository,
+    private val productTypeRepository: ProductTypeRepository,
+    private val productRepository: ProductRepository,
+    private val variantRepository: ProductVariantRepository,
+    private val paymentInventory: PaymentInventoryService,
+    private val jdbcTemplate: JdbcTemplate,
+    transactionManager: PlatformTransactionManager,
 ) {
+    private val transactions = TransactionTemplate(transactionManager)
+
+    @MockitoSpyBean
+    private lateinit var shipmentTrackRepository: ShipmentTrackRepository
+
+    @MockitoSpyBean
+    private lateinit var carrierRegistry: CarrierRegistry
+
     @Test
     fun `dispute already received blocks manual dispatch until Stripe resolves it`() {
         val fixture = createFixture("payment-dispute")
@@ -74,6 +122,11 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         )
         assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
             shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
+        }
+        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+            shipmentService.markManualDelivered(
+                shipment.shipmentNo, null, "parcel received", fixture.adminId, "deliver-dispute",
+            )
         }
         received.processedAt = java.time.LocalDateTime.of(2026, 11, 22, 12, 0)
         stripeWebhookEventRepository.saveAndFlush(received)
@@ -120,14 +173,30 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         assertEquals(first.shipment.shipmentNo, replayed.shipment.shipmentNo)
         assertEquals(1, shipmentRepository.findAllByOrderIdOrderByCreatedAtAsc(fixture.orderId).size)
 
-        shipmentService.dispatchShipment(
+        val dispatched = shipmentService.dispatchShipment(
             shipmentNo = first.shipment.shipmentNo,
             note = "handed to carrier",
             adminId = fixture.adminId,
             idempotencyKey = "dispatch-1",
-        )
+        ).shipment
+        val sameKey = shipmentService.dispatchShipment(first.shipment.shipmentNo, "handed to carrier", fixture.adminId, "dispatch-1")
+        val newKey = shipmentService.dispatchShipment(first.shipment.shipmentNo, null, fixture.adminId, "dispatch-2")
 
         assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+        assertEquals(ShipmentStatus.IN_TRANSIT, dispatched.status)
+        assertNotNull(dispatched.shippedAt)
+        assertEquals(dispatched.shippedAt, sameKey.shipment.shippedAt)
+        assertEquals(dispatched.shippedAt, newKey.shipment.shippedAt)
+        assertEquals(
+            1,
+            outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+                "SHIPMENT", requireNotNull(dispatched.id), "SHIPMENT_DISPATCHED",
+            ).size,
+        )
+        assertEquals(
+            1,
+            outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", fixture.orderId, "SHIPPED").size,
+        )
     }
 
     @Test
@@ -189,12 +258,15 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             idempotencyKey = "create-cancel-1",
         )
 
-        shipmentService.cancelShipment(
+        val cancelled = shipmentService.cancelShipment(
             shipmentNo = first.shipment.shipmentNo,
             reason = "replace damaged label",
             adminId = fixture.adminId,
             idempotencyKey = "cancel-1",
         )
+        val released = cancelled.items.single()
+        assertEquals(AllocationStatus.RELEASED, released.allocationStatus)
+        assertEquals("replace damaged label", released.releaseReason)
         val replacement = shipmentService.createShipment(
             orderNo = fixture.orderNo,
             carrierCode = CarrierCode.MANUAL,
@@ -208,6 +280,145 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
 
         assertEquals(ShipmentStatus.LABEL_CREATED, replacement.shipment.status)
         assertEquals(2, shipmentRepository.findAllByOrderIdOrderByCreatedAtAsc(fixture.orderId).size)
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [true, false])
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    fun `only the winning dispatch or cancellation can change allocations and record side effects`(dispatchFirst: Boolean) {
+        val suffix = if (dispatchFirst) "dispatch-wins" else "cancel-wins"
+        val (fixture, shipment) = requireNotNull(transactions.execute {
+            val fixture = createFixture(suffix)
+            fixture to shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "TRACK-$suffix", listOf(fixture.orderItemId), listOf(1),
+                null, fixture.adminId, "create",
+            ).shipment
+        })
+        val shipmentId = requireNotNull(shipment.id)
+        val loserLoaded = CountDownLatch(1)
+        try {
+            Executors.newSingleThreadExecutor().use { executor ->
+                val loser = requireNotNull(transactions.execute {
+                    orderRepository.lockById(fixture.orderId)
+                    val result = executor.submit<Result<ShipmentDetails>> {
+                        runCatching {
+                            requireNotNull(transactions.execute {
+                                assertEquals(
+                                    ShipmentStatus.LABEL_CREATED,
+                                    shipmentRepository.findByShipmentNo(shipment.shipmentNo)?.status,
+                                )
+                                loserLoaded.countDown()
+                                if (dispatchFirst) {
+                                    shipmentService.cancelShipment(shipment.shipmentNo, "cancel", fixture.adminId, "cancel")
+                                } else {
+                                    shipmentService.dispatchShipment(shipment.shipmentNo, "late note", fixture.adminId, "dispatch")
+                                }
+                            })
+                        }
+                    }
+                    assertTrue(loserLoaded.await(5, SECONDS))
+                    if (dispatchFirst) {
+                        shipmentService.dispatchShipment(shipment.shipmentNo, "sent", fixture.adminId, "dispatch")
+                    } else {
+                        shipmentService.cancelShipment(shipment.shipmentNo, "cancel", fixture.adminId, "cancel")
+                    }
+                    result
+                })
+                assertIs<ShipmentStatusException>(loser.get(10, SECONDS).exceptionOrNull())
+            }
+            val persisted = shipmentRepository.findById(shipmentId).orElseThrow()
+            assertEquals(if (dispatchFirst) ShipmentStatus.IN_TRANSIT else ShipmentStatus.CANCELLED, persisted.status)
+            assertEquals(if (dispatchFirst) "sent" else null, persisted.note)
+            assertEquals(if (dispatchFirst) OrderStatus.SHIPPED else OrderStatus.PAID, orderRepository.findStatusById(fixture.orderId))
+            val item = shipmentItemRepository.findAllByShipment_IdOrderById(shipmentId).single()
+            assertEquals(if (dispatchFirst) AllocationStatus.ALLOCATED else AllocationStatus.RELEASED, item.allocationStatus)
+            assertEquals(if (dispatchFirst) null else "cancel", item.releaseReason)
+            assertEquals(
+                if (dispatchFirst) 1 else 0,
+                outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("SHIPMENT", shipmentId, "SHIPMENT_DISPATCHED").size,
+            )
+            assertEquals(
+                if (dispatchFirst) 0 else 1,
+                outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("SHIPMENT", shipmentId, "SHIPMENT_CANCELLED").size,
+            )
+            val loserOperation = if (dispatchFirst) "CANCEL_SHIPMENT" else "DISPATCH_SHIPMENT"
+            val loserKey = if (dispatchFirst) "cancel" else "dispatch"
+            assertNull(logisticsIdempotencyRepository.findByActorIdAndOperationAndIdempotencyKey(fixture.adminId, loserOperation, loserKey))
+            val winnerOperation = if (dispatchFirst) "DISPATCH_SHIPMENT" else "CANCEL_SHIPMENT"
+            val winnerKey = if (dispatchFirst) "dispatch" else "cancel"
+            assertNotNull(logisticsIdempotencyRepository.findByActorIdAndOperationAndIdempotencyKey(fixture.adminId, winnerOperation, winnerKey))
+        } finally {
+            transactions.executeWithoutResult {
+                logisticsIdempotencyRepository.deleteAllByShipmentId(shipmentId)
+                shipmentItemRepository.deleteAllByShipmentId(shipmentId)
+                shipmentRepository.deleteAllByIdIn(listOf(shipmentId))
+                outboxEventRepository.deleteAllByAggregateTypeAndAggregateIdIn("SHIPMENT", listOf(shipmentId))
+                outboxEventRepository.deleteAllByAggregateTypeAndAggregateIdIn("ORDER", listOf(fixture.orderId))
+                orderItemRepository.deleteAllByOrderId(fixture.orderId)
+                orderRepository.deleteById(fixture.orderId)
+                userRepository.deleteById(fixture.adminId)
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        "LABEL_PENDING, SHIPMENT_LABEL_REQUESTED, false",
+        "CANCEL_PENDING, SHIPMENT_LABEL_REQUESTED, false",
+        "CANCEL_PENDING, SHIPMENT_CANCEL_REQUESTED, true",
+    )
+    fun `replaying a pending shipment operation requeues only its exhausted task`(
+        pendingStatus: ShipmentStatus,
+        eventType: String,
+        hasTrackingNumber: Boolean,
+    ) {
+        val fixture = createFixture("retry-$pendingStatus-$hasTrackingNumber")
+        val carrier = mock(Carrier::class.java)
+        `when`(carrier.capabilities).thenReturn(CarrierCapabilities(remoteLabel = true, webhook = false, polling = false))
+        doReturn(carrier).`when`(carrierRegistry).find(CarrierCode.FOUR_PX)
+        doReturn(carrier).`when`(carrierRegistry).require(CarrierCode.FOUR_PX)
+        val create = {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.FOUR_PX, null, listOf(fixture.orderItemId), listOf(1),
+                null, fixture.adminId, "create-cancel-retry",
+            )
+        }
+        val shipment = create().shipment
+        val shipmentId = requireNotNull(shipment.id)
+        if (hasTrackingNumber) {
+            shipmentRepository.markLabelCreated(
+                shipmentId, ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED,
+                "TRACK-CANCEL-RETRY", "TRACK-CANCEL-RETRY", null, null,
+            )
+        }
+        val cancel = {
+            shipmentService.cancelShipment(shipment.shipmentNo, "operator cancelled", fixture.adminId, "cancel-retry")
+        }
+        val replay = if (pendingStatus == ShipmentStatus.CANCEL_PENDING) cancel else create
+        if (pendingStatus == ShipmentStatus.CANCEL_PENDING) cancel()
+        val exhausted = requireNotNull(
+            outboxEventRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+                "SHIPMENT", shipmentId, eventType,
+            ),
+        )
+        exhausted.status = OutboxEvent.Status.NEEDS_REPLAY
+        exhausted.attempts = 3
+        exhausted.lastErrorCode = "CarrierException"
+        outboxEventRepository.saveAndFlush(exhausted)
+
+        repeat(2) {
+            val pending = replay()
+            assertEquals(shipmentId, pending.shipment.id)
+            assertEquals(pendingStatus, pending.shipment.status)
+            assertEquals(AllocationStatus.ALLOCATED, pending.items.single().allocationStatus)
+        }
+
+        val task = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("SHIPMENT", shipmentId, eventType).single()
+        assertEquals(exhausted.id, task.id)
+        assertEquals(OutboxEvent.Status.PENDING, task.status)
+        assertEquals(0, task.attempts)
+        assertNull(task.lastErrorCode)
+        assertNotNull(task.nextAttemptAt)
     }
 
     @Test
@@ -224,11 +435,12 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             idempotencyKey = "create-delete",
         )
         val shipmentId = requireNotNull(created.shipment.id)
-        created.shipment.status = ShipmentStatus.DELIVERED
-        shipmentRepository.saveAndFlush(created.shipment)
+        val cancelled = shipmentService.cancelShipment(
+            created.shipment.shipmentNo, "cancel before deletion", fixture.adminId, "cancel-delete",
+        )
         shipmentTrackRepository.saveAndFlush(
             ShipmentTrack(
-                shipment = created.shipment,
+                shipment = cancelled.shipment,
                 carrierEventId = "delete-track",
                 statusCode = "IN_TRANSIT",
                 normalizedStatus = NormalizedTrackingStatus.IN_TRANSIT,
@@ -244,6 +456,10 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             AllocationStatus.RELEASED,
             shipmentItemRepository.findAllByShipment_IdOrderById(shipmentId).single().allocationStatus,
         )
+        assertEquals(
+            "cancel before deletion",
+            shipmentItemRepository.findAllByShipment_IdOrderById(shipmentId).single().releaseReason,
+        )
         assertEquals(emptyList(), shipmentService.listCustomer(fixture.orderNo, 100L))
 
         shipmentService.permanentlyDeleteShipment(created.shipment.shipmentNo, fixture.adminId)
@@ -257,6 +473,221 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
                 "CREATE_SHIPMENT",
                 "create-delete",
             ),
+        )
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `signed split shipments retain fulfillment even after a legacy deletion`(legacyDeleted: Boolean) {
+        val fixture = createFixture(if (legacyDeleted) "legacy-signed" else "signed")
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        val secondItemId = requireNotNull(saveOrderItem(order, 20).id)
+        val first = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-SPLIT-FIRST", listOf(fixture.orderItemId), listOf(1),
+            null, fixture.adminId, "create-first",
+        ).shipment
+        val firstId = requireNotNull(first.id)
+        val firstDispatched = shipmentService.dispatchShipment(first.shipmentNo, null, fixture.adminId, "dispatch-first").shipment
+        val firstDeliveredAt = requireNotNull(firstDispatched.shippedAt).truncatedTo(ChronoUnit.SECONDS).plusSeconds(1)
+        seedDelivery(firstId, firstDeliveredAt)
+        if (legacyDeleted) {
+            seedLegacyDeletion(firstId, firstDeliveredAt)
+        }
+        assertFailsWith<ShipmentStatusException> {
+            shipmentService.deleteShipment(first.shipmentNo, fixture.adminId)
+        }
+        assertFailsWith<ShipmentStatusException> {
+            shipmentService.permanentlyDeleteShipment(first.shipmentNo, fixture.adminId)
+        }
+        assertFailsWith<ShipmentAllocationConflictException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "TRACK-SPLIT-DUPLICATE", listOf(fixture.orderItemId), listOf(1),
+                null, fixture.adminId, "duplicate",
+            )
+        }
+        assertEquals(1L, shipmentItemRepository.countActiveAllocations(listOf(fixture.orderItemId)))
+        assertEquals(
+            1L,
+            shipmentItemRepository.findActiveAllocations(listOf(fixture.orderItemId)).single().allocatedQuantity,
+        )
+        val firstItem = shipmentItemRepository.findAllByShipment_IdOrderById(firstId).single()
+        assertEquals(if (legacyDeleted) AllocationStatus.RELEASED else AllocationStatus.ALLOCATED, firstItem.allocationStatus)
+
+        shipmentService.reconcileOrderDelivery(fixture.orderId)
+        assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+        val second = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-SPLIT-SECOND", listOf(secondItemId), listOf(1),
+            null, fixture.adminId, "create-second",
+        ).shipment
+        shipmentService.dispatchShipment(second.shipmentNo, null, fixture.adminId, "dispatch-second")
+        shipmentService.reconcileOrderDelivery(fixture.orderId)
+        assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+        assertEquals(
+            emptyList(),
+            outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", fixture.orderId, "DELIVERED"),
+        )
+        val lastDeliveredAt = firstDeliveredAt.plusSeconds(60)
+        seedDelivery(requireNotNull(second.id), lastDeliveredAt)
+        shipmentService.reconcileOrderDelivery(fixture.orderId)
+        shipmentService.reconcileOrderDelivery(fixture.orderId)
+        assertEquals(OrderStatus.DELIVERED, orderRepository.findStatusById(fixture.orderId))
+        assertEquals(lastDeliveredAt, orderRepository.findById(fixture.orderId).orElseThrow().deliveredAt)
+        assertEquals(
+            1,
+            outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", fixture.orderId, "DELIVERED").size,
+        )
+        val shipmentHistory = shipmentRepository.lockAllByOrderId(fixture.orderId)
+        assertEquals(listOf(firstDeliveredAt, lastDeliveredAt), shipmentHistory.map { it.deliveredAt })
+        val historyItems = shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(
+            shipmentHistory.map { requireNotNull(it.id) },
+        )
+        assertEquals(mapOf(fixture.orderItemId to 1, secondItemId to 1), historyItems.associate { it.orderItemId to it.quantity })
+    }
+
+    @Test
+    fun `a delivered shipment with only part of an order line cannot deliver the order`() {
+        val fixture = createFixture("partial-line", quantity = 2)
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-PARTIAL-LINE", listOf(fixture.orderItemId), listOf(2),
+            null, fixture.adminId, "create-partial-line",
+        ).shipment
+        val shipmentId = requireNotNull(shipment.id)
+        shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-partial-line")
+        assertEquals(1, jdbcTemplate.update("UPDATE shipment_items SET quantity = 1 WHERE shipment_id = ?", shipmentId))
+        seedDelivery(shipmentId, Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(1))
+
+        shipmentService.reconcileOrderDelivery(fixture.orderId)
+
+        assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+        assertEquals(
+            emptyList(),
+            outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", fixture.orderId, "DELIVERED"),
+        )
+    }
+
+    @Test
+    fun `full Stripe chargeback keeps tracking and delivery on dispatched parcels and blocks dispatch`() {
+        val fixture = createFixture("chargeback-shipment")
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        val secondItemId = requireNotNull(saveOrderItem(order, 20).id)
+        val shipped = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-CHARGEBACK-SHIPPED", listOf(fixture.orderItemId), listOf(1),
+            null, fixture.adminId, "create-shipped",
+        ).shipment
+        val unshipped = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-CHARGEBACK-UNSHIPPED", listOf(secondItemId), listOf(1),
+            null, fixture.adminId, "create-unshipped",
+        ).shipment
+        val dispatched = shipmentService.dispatchShipment(
+            shipped.shipmentNo, null, fixture.adminId, "dispatch-shipped",
+        ).shipment
+        val shipmentId = requireNotNull(dispatched.id)
+        orderRepository.findById(fixture.orderId).orElseThrow().apply {
+            status = OrderStatus.CANCELLED
+            paymentStatus = OrderPaymentStatus.CANCELLED
+            cancelReason = STRIPE_CHARGEBACK_LOST
+            orderRepository.saveAndFlush(this)
+        }
+        val tracking = TrackingEvent(
+            trackingNo = requireNotNull(dispatched.trackingNo),
+            carrierEventId = "chargeback-out-for-delivery",
+            statusCode = "OUT_FOR_DELIVERY",
+            normalizedStatus = NormalizedTrackingStatus.OUT_FOR_DELIVERY,
+            location = null,
+            description = null,
+            occurredAt = requireNotNull(dispatched.shippedAt).truncatedTo(ChronoUnit.SECONDS).plusSeconds(1),
+            raw = null,
+        )
+        doAnswer { invocation ->
+            val event = invocation.getArgument<TrackingEvent>(1)
+            shipmentTrackRepository.saveAndFlush(
+                ShipmentTrack(
+                    shipment = shipmentRepository.getReferenceById(shipmentId),
+                    carrierEventId = event.carrierEventId,
+                    statusCode = event.statusCode,
+                    normalizedStatus = event.normalizedStatus,
+                    source = invocation.getArgument<TrackSource>(2),
+                    occurredAt = event.occurredAt,
+                ),
+            )
+            true
+        }.`when`(shipmentTrackRepository).insertOnConflictDoNothing(
+            eq(shipmentId), any(TrackingEvent::class.java) ?: tracking, any(TrackSource::class.java) ?: TrackSource.WEBHOOK,
+        )
+
+        shipmentService.handleTrackingEvent(CarrierCode.MANUAL, tracking, TrackSource.WEBHOOK)
+        assertEquals(ShipmentStatus.OUT_FOR_DELIVERY, shipmentRepository.findById(shipmentId).orElseThrow().status)
+        shipmentService.markManualDelivered(
+            shipped.shipmentNo, tracking.occurredAt.plusSeconds(1), "parcel received", fixture.adminId, "sign-shipped",
+        )
+
+        assertEquals(ShipmentStatus.DELIVERED, shipmentRepository.findById(shipmentId).orElseThrow().status)
+        assertEquals(
+            listOf(NormalizedTrackingStatus.OUT_FOR_DELIVERY, NormalizedTrackingStatus.DELIVERED),
+            shipmentTrackRepository.findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(shipmentId)
+                .map { it.normalizedStatus },
+        )
+        val cancelledOrder = orderRepository.findById(fixture.orderId).orElseThrow()
+        assertEquals(OrderStatus.CANCELLED, cancelledOrder.status)
+        assertEquals(OrderPaymentStatus.CANCELLED, cancelledOrder.paymentStatus)
+        assertEquals(STRIPE_CHARGEBACK_LOST, cancelledOrder.cancelReason)
+        assertNull(cancelledOrder.deliveredAt)
+
+        assertFailsWith<ShipmentStatusException> {
+            shipmentService.dispatchShipment(unshipped.shipmentNo, null, fixture.adminId, "dispatch-unshipped")
+        }
+        assertEquals(
+            ShipmentStatus.LABEL_CREATED,
+            shipmentRepository.findById(requireNotNull(unshipped.id)).orElseThrow().status,
+        )
+    }
+
+    @Test
+    fun `full refund only restocks the unshipped parcel when a signed parcel was deleted by old code`() {
+        val type = productTypeRepository.saveAndFlush(ProductType(code = "SHIP_REFUND", name = "Shipment refund"))
+        val product = Product(productType = type, name = "Shipment refund product")
+        val variants = listOf("Black", "White").map { color ->
+            ProductVariant(
+                sku = "SHIP-REFUND-$color",
+                color = color,
+                price = BigDecimal.TEN,
+                warehouseVolume = 5,
+                salesVolume = 1,
+                status = ProductVariant.Status.ACTIVE,
+                optionSignature = "color=$color",
+            ).also(product::addVariant)
+        }
+        val productId = requireNotNull(productRepository.saveAndFlush(product).id)
+        val (shippedVariantId, unshippedVariantId) = variants.map { requireNotNull(it.id) }
+        val fixture = createFixture("refund-legacy", shippedVariantId, productId)
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        val unshippedItemId = requireNotNull(saveOrderItem(order, unshippedVariantId, productId).id)
+        val shipped = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-REFUND-SHIPPED", listOf(fixture.orderItemId), listOf(1),
+            null, fixture.adminId, "create-shipped",
+        ).shipment
+        val unshipped = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-REFUND-UNSHIPPED", listOf(unshippedItemId), listOf(1),
+            null, fixture.adminId, "create-unshipped",
+        ).shipment
+        val dispatched = shipmentService.dispatchShipment(shipped.shipmentNo, null, fixture.adminId, "dispatch-shipped").shipment
+        val deliveredAt = requireNotNull(dispatched.shippedAt).plusSeconds(1)
+        val shippedId = requireNotNull(shipped.id)
+        seedDelivery(shippedId, deliveredAt)
+        seedLegacyDeletion(shippedId, deliveredAt)
+
+        paymentInventory.applyFullRefund(requireNotNull(orderRepository.lockById(fixture.orderId)), wasCollected = true)
+
+        assertEquals(5, variantRepository.findById(shippedVariantId).orElseThrow().warehouseVolume)
+        assertEquals(6, variantRepository.findById(unshippedVariantId).orElseThrow().warehouseVolume)
+        assertEquals(0L, variantRepository.findById(shippedVariantId).orElseThrow().salesVolume)
+        assertEquals(0L, variantRepository.findById(unshippedVariantId).orElseThrow().salesVolume)
+        assertEquals(ShipmentStatus.DELETED, shipmentRepository.findById(shippedId).orElseThrow().status)
+        val unshippedId = requireNotNull(unshipped.id)
+        assertEquals(ShipmentStatus.CANCELLED, shipmentRepository.findById(unshippedId).orElseThrow().status)
+        assertEquals(
+            PaymentInventoryService.REFUND_CANCEL_REASON,
+            shipmentItemRepository.findAllByShipment_IdOrderById(unshippedId).single().releaseReason,
         )
     }
 
@@ -397,12 +828,30 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         assertFailsWith<ForbiddenException> {
             shipmentService.getCustomer(fixture.orderNo, created.shipment.shipmentNo, 101L)
         }
-        assertFailsWith<ForbiddenException> {
+        val inaccessible = assertFailsWith<ShipmentNotFoundException> {
             shipmentService.trackByTrackingNumber(CarrierCode.MANUAL, "TRACK-CUSTOMER-OWNERSHIP", 101L)
         }
+        val missing = assertFailsWith<ShipmentNotFoundException> {
+            shipmentService.trackByTrackingNumber(CarrierCode.MANUAL, "TRACK-CUSTOMER-MISSING", 101L)
+        }
+        assertEquals(missing.message, inaccessible.message)
     }
 
-    private fun createFixture(suffix: String): Fixture {
+    private fun seedDelivery(shipmentId: Long, deliveredAt: Instant) {
+        assertEquals(
+            1,
+            shipmentRepository.markDelivered(shipmentId, listOf(ShipmentStatus.IN_TRANSIT), ShipmentStatus.DELIVERED, deliveredAt),
+        )
+    }
+
+    private fun seedLegacyDeletion(shipmentId: Long, deletedAt: Instant) {
+        val shipment = shipmentRepository.findById(shipmentId).orElseThrow()
+        shipment.status = ShipmentStatus.DELETED
+        shipmentRepository.saveAndFlush(shipment)
+        assertEquals(1, shipmentItemRepository.releaseAllocatedByShipmentId(shipmentId, deletedAt, "SHIPMENT_DELETED"))
+    }
+
+    private fun createFixture(suffix: String, variantId: Long = 10, productId: Long = 1, quantity: Int = 1): Fixture {
         val admin = userRepository.saveAndFlush(
             User(
                 email = "admin-$suffix@example.com",
@@ -427,25 +876,27 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
                 ),
             ),
         )
-        val item = orderItemRepository.saveAndFlush(
-            OrderItem(
-                order = order,
-                productId = 1,
-                variantId = 10,
-                sku = "SHIPMENT-TEST-SKU",
-                productSnapshot = "{}",
-                unitPrice = BigDecimal.TEN,
-                quantity = 1,
-                lineTotal = BigDecimal.TEN,
-            ),
-        )
         return Fixture(
             adminId = requireNotNull(admin.id),
             orderId = requireNotNull(order.id),
             orderNo = order.orderNo,
-            orderItemId = requireNotNull(item.id),
+            orderItemId = requireNotNull(saveOrderItem(order, variantId, productId, quantity).id),
         )
     }
+
+    private fun saveOrderItem(order: OrderEntity, variantId: Long, productId: Long = 1, quantity: Int = 1): OrderItem =
+        orderItemRepository.saveAndFlush(
+            OrderItem(
+                order = order,
+                productId = productId,
+                variantId = variantId,
+                sku = "SHIPMENT-TEST-$variantId",
+                productSnapshot = "{}",
+                unitPrice = BigDecimal.TEN,
+                quantity = quantity,
+                lineTotal = BigDecimal.TEN.multiply(quantity.toBigDecimal()),
+            ),
+        )
 
     private data class Fixture(
         val adminId: Long,

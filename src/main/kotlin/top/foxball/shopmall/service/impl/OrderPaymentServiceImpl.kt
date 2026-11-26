@@ -43,6 +43,7 @@ import top.foxball.shopmall.service.payMent.stripe.StripeDisputeService
 import top.foxball.shopmall.shared.PaymentIntentCoordinator
 import java.math.BigDecimal
 import java.time.Clock
+import java.time.Instant
 import java.time.LocalDateTime
 
 import top.foxball.shopmall.service.PaymentRefundNotice
@@ -51,6 +52,7 @@ import top.foxball.shopmall.service.payMent.PaymentRefund
 import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.service.payMent.PaymentTransaction
 import top.foxball.shopmall.service.payMent.stripe.StripeCheckoutSession
+import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import top.foxball.shopmall.shared.PaymentOperationBusyException
 import tools.jackson.databind.json.JsonMapper
 
@@ -105,7 +107,17 @@ class OrderPaymentServiceImpl(
             }
             else -> throw IllegalStateException("Unsupported Stripe event resource")
         }
-        eventPublisher.publishInTx("PAYMENT", 0, "STRIPE_WEBHOOK", "{\"stripeEventId\":\"${event.id}\"}")
+        val completedAt = event.created?.takeIf {
+            event.type == "checkout.session.completed" && resource is Session && resource.status == "complete"
+        }
+        val orderId = if (completedAt != null && resource is Session) {
+            orderRepository.findByStripeCheckoutSessionId(resource.id)?.id
+                ?: resource.metadata?.get("orderNo")?.let(orderRepository::findByOrderNo)?.id
+        } else null
+        val payload = if (orderId == null) mapOf("stripeEventId" to event.id) else mapOf(
+            "stripeEventId" to event.id, "checkoutSessionId" to record.resourceId, "checkoutCompletedAt" to completedAt,
+        )
+        eventPublisher.publishInTx("PAYMENT", orderId ?: 0, "STRIPE_WEBHOOK", mapper.writeValueAsString(payload))
     }
 
     override fun processWebhookEvent(eventId: String) {
@@ -120,7 +132,10 @@ class OrderPaymentServiceImpl(
             val snapshot = transactions.execute {
                 orderRepository.findByStripeCheckoutSessionId(requireNotNull(event.resourceId))?.let(::snapshot)
             } ?: throw IllegalStateException("Checkout event has not yet been bound to an order")
-            val observation = observePayment(snapshot)
+            val observation = observePayment(
+                snapshot,
+                completedEventId = eventId.takeIf { event.eventType == "checkout.session.completed" },
+            )
             transactions.executeWithoutResult {
                 val record = webhookEventRepository.lockByEventId(eventId) ?: error("Missing Stripe event")
                 if (record.processedAt != null) return@executeWithoutResult
@@ -136,17 +151,18 @@ class OrderPaymentServiceImpl(
                 orderRepository.findByPaymentIntentId(requireNotNull(event.paymentIntentId))?.let(::snapshot)
             } ?: throw IllegalStateException("Refund event has not yet been bound to an order")
             val paymentIntentId = requireNotNull(snapshot.paymentIntentId)
-            if (snapshot.status == OrderStatus.PENDING_PAYMENT) {
-                val payment = stripeService.queryPayment(PaymentQueryRequest(paymentIntentId))
-                check(payment.providerPaymentId == paymentIntentId) { "PaymentIntent mismatch" }
-                requireCapturedAmount(payment, snapshot.totalAmount, snapshot.currency)
-            }
-            val refunds = stripeService.listPaymentRefunds(paymentIntentId)
+            val observation = if (snapshot.status == OrderStatus.PENDING_PAYMENT) observePayment(snapshot) else null
+            if (observation != null) requireCapturedAmount(observation.payment, snapshot.totalAmount, snapshot.currency)
+            val refunds = observation?.refunds ?: stripeService.listPaymentRefunds(paymentIntentId)
             check(refunds.any { it.refund.providerRefundId == event.resourceId }) { "Stripe refund is not yet queryable" }
             transactions.executeWithoutResult {
                 val record = webhookEventRepository.lockByEventId(eventId) ?: error("Missing Stripe event")
                 if (record.processedAt != null) return@executeWithoutResult
                 val order = lockCurrent(snapshot)
+                if (observation?.checkoutCompletedLate == true) {
+                    cancelExpiredPendingOrder(order, LATE_CHECKOUT_REASON)
+                    markPaid(order, paymentIntentId)
+                }
                 synchronizeRefunds(order, refunds)
                 finishObservation(order)
                 record.processedAt = LocalDateTime.now(clock)
@@ -160,7 +176,7 @@ class OrderPaymentServiceImpl(
         val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
         if (order.effectivePaymentProvider == "alipay") return requireNotNull(alipayOrders).queryPayment(order, synchronize = false)
         val snapshot = snapshot(order)
-        val observation = observePayment(snapshot)
+        val observation = observePayment(snapshot, enforceCheckoutDeadline = false)
         return paymentView(snapshot, observation)
     }
 
@@ -225,23 +241,66 @@ class OrderPaymentServiceImpl(
             orderRepository.findByPaymentIntentId(paymentIntentId)?.let(::snapshot)
         } ?: error("Stripe dispute payment has not been bound to an order")
         val dispute = stripeDisputeService.retrieve(requireNotNull(event.resourceId), paymentIntentId)
-        check(dispute.currency == candidate.currency) { "Stripe dispute currency does not match the order" }
+        check(candidate.provider == "stripe" && dispute.currency == candidate.currency && dispute.amount.signum() > 0) {
+            "Stripe dispute does not match the order payment"
+        }
+        var lostAmount = dispute.amount
+        if (dispute.providerStatus == "lost" && lostAmount < candidate.totalAmount) {
+            val previousLosses = transactions.execute {
+                outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+                    "ORDER", candidate.id, PaymentDisputeCase.EVENT_TYPE,
+                ).mapNotNull { PaymentDisputeCase.decodeOrNull(it.payload) }
+                    .filter { it.disputeId != dispute.disputeId && it.currency == candidate.currency && it.providerStatus == "lost" }
+                    .distinctBy { it.disputeId }
+            }.orEmpty()
+            if (lostAmount + previousLosses.sumOf { it.amount } >= candidate.totalAmount) {
+                lostAmount += previousLosses.map { stripeDisputeService.retrieve(it.disputeId, paymentIntentId) }
+                    .filter { it.providerStatus == "lost" && it.currency == candidate.currency }
+                    .sumOf { it.amount }
+            }
+        }
+        val fullLoss = dispute.providerStatus == "lost" && lostAmount >= candidate.totalAmount
         transactions.executeWithoutResult {
             val record = webhookEventRepository.lockByEventId(event.eventId) ?: error("Missing Stripe event")
             if (record.processedAt != null) return@executeWithoutResult
             val order = lockCurrent(candidate)
-            val existing = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+            val cases = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
                 "ORDER", candidate.id, PaymentDisputeCase.EVENT_TYPE,
-            ).firstOrNull { PaymentDisputeCase.decodeOrNull(it.payload)?.disputeId == dispute.disputeId }
+            )
+            val existing = cases.firstOrNull { PaymentDisputeCase.decodeOrNull(it.payload)?.disputeId == dispute.disputeId }
             val task = existing ?: OutboxEvent(
                 aggregateType = "ORDER", aggregateId = candidate.id, eventType = PaymentDisputeCase.EVENT_TYPE,
             )
-            val settled = dispute.providerStatus in setOf("won", "warning_closed", "charge_refunded")
+            val reversedLoss = dispute.providerStatus == "won" && order.hasFullDisputeLoss() &&
+                (existing?.lastErrorCode == LATE_DISPUTE_WIN || PaymentDisputeCase.decodeOrNull(task.payload)?.providerStatus == "lost")
+            val review = when {
+                reversedLoss -> LATE_DISPUTE_WIN
+                fullLoss || dispute.providerStatus in setOf("won", "warning_closed", "charge_refunded") -> null
+                else -> "PAYMENT_DISPUTE_REVIEW_REQUIRED"
+            }
             task.payload = dispute.encode()
-            task.status = if (settled) OutboxEvent.Status.ACKNOWLEDGED else OutboxEvent.Status.NEEDS_REPLAY
-            task.acknowledgedAt = if (settled) task.acknowledgedAt ?: clock.instant() else null
-            task.lastErrorCode = if (settled) null else "PAYMENT_DISPUTE_REVIEW_REQUIRED"
+            task.status = if (review == null) OutboxEvent.Status.ACKNOWLEDGED else OutboxEvent.Status.NEEDS_REPLAY
+            task.acknowledgedAt = if (review == null) task.acknowledgedAt ?: clock.instant() else null
+            task.lastErrorCode = review
             outboxEventRepository.save(task)
+            if (fullLoss && !order.hasFullDisputeLoss() && order.refundedAmount < order.totalAmount &&
+                order.status != OrderStatus.REFUNDED && order.deletedPreviousStatus != OrderStatus.REFUNDED &&
+                order.paymentStatus != OrderPaymentStatus.REFUNDED
+            ) {
+                val alreadyClosed = order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
+                val accountedSale = order.paidAt != null || order.status in COLLECTED_ORDER_STATUSES ||
+                    order.refundPreviousStatus in COLLECTED_ORDER_STATUSES
+                if (order.status != OrderStatus.DELETED) order.status = OrderStatus.CANCELLED
+                order.paymentStatus = OrderPaymentStatus.CANCELLED
+                order.cancelledAt = order.cancelledAt ?: clock.instant()
+                order.cancelReason = STRIPE_CHARGEBACK_LOST
+                order.paymentCancellationPending = false
+                orderRepository.saveAndFlush(order)
+                if (!alreadyClosed) {
+                    paymentInventoryService.applyFullDisputeLoss(order, accountedSale)
+                    eventPublisher.publishInTx("ORDER", candidate.id, "CANCELLED", "{\"orderId\":${candidate.id}}")
+                }
+            }
             finishObservation(order)
             record.paymentIntentId = paymentIntentId
             record.processedAt = LocalDateTime.now(clock)
@@ -285,7 +344,8 @@ class OrderPaymentServiceImpl(
         refundAmount = null,
         amountMatchesOrder = null,
         refundedAmount = order.refundedAmount,
-        remainingRefundableAmount = (order.totalAmount - order.refundedAmount).coerceAtLeast(BigDecimal.ZERO),
+        remainingRefundableAmount = if (order.hasFullDisputeLoss()) BigDecimal.ZERO else
+            (order.totalAmount - order.refundedAmount).coerceAtLeast(BigDecimal.ZERO),
         refunds = emptyList(),
         providerRefundId = null,
         paymentProvider = "stripe",
@@ -293,6 +353,7 @@ class OrderPaymentServiceImpl(
 
     @Transactional
     override fun requestRefund(order: OrderEntity) {
+        if (order.hasFullDisputeLoss()) return
         val orderId = requireNotNull(order.id)
         val cancelled = order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
         val eventType = if (cancelled) PAYMENT_CONFLICT_REFUND_EVENT else PAYMENT_REFUND_REQUESTED_EVENT
@@ -303,6 +364,7 @@ class OrderPaymentServiceImpl(
 
     @Transactional
     override fun cancelOrRefund(order: OrderEntity, reasonKey: String) {
+        if (order.hasFullDisputeLoss()) return
         val orderId = requireNotNull(order.id)
         eventPublisher.publishInTx("ORDER", orderId, PAYMENT_CANCEL_OR_REFUND_EVENT, "{\"reasonKey\":\"$reasonKey\"}")
     }
@@ -374,6 +436,7 @@ class OrderPaymentServiceImpl(
         val candidate = transactions.execute {
             val order = orderRepository.lockById(orderId) ?: return@execute null
             if (order.effectivePaymentProvider == "alipay") return@execute snapshot(order)
+            if (order.hasFullDisputeLoss()) return@execute null
             val allowed = if (cancelled) order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
                  else order.status in setOf(OrderStatus.REFUNDING, OrderStatus.REFUNDED)
             if (!allowed || order.paymentStatus != OrderPaymentStatus.REFUNDING) return@execute null
@@ -436,8 +499,8 @@ class OrderPaymentServiceImpl(
                 refundAmount = refund?.amount,
                 amountMatchesOrder = refund?.let { it.amount.value.compareTo(order.totalAmount) == 0 },
                 refundedAmount = order.refundedAmount,
-                remainingRefundableAmount = (order.totalAmount - order.refundedAmount - pendingAmount)
-                    .coerceAtLeast(BigDecimal.ZERO),
+                remainingRefundableAmount = if (order.hasFullDisputeLoss()) BigDecimal.ZERO else
+                    (order.totalAmount - order.refundedAmount - pendingAmount).coerceAtLeast(BigDecimal.ZERO),
                 refunds = refunds.map {
                     OrderRefundDetailView(it.refund.providerRefundId, it.refund.status.name, it.refund.amount)
                 },
@@ -445,7 +508,12 @@ class OrderPaymentServiceImpl(
         })
     }
 
-    private fun observePayment(candidate: PaymentSnapshot, allowNoReference: Boolean = false): PaymentObservation {
+    private fun observePayment(
+        candidate: PaymentSnapshot,
+        allowNoReference: Boolean = false,
+        completedEventId: String? = null,
+        enforceCheckoutDeadline: Boolean = true,
+    ): PaymentObservation {
         val session = candidate.sessionId?.let(stripeService::retrieveCheckoutSession)
         check(session == null || session.id == candidate.sessionId) { "Checkout Session mismatch" }
         check(candidate.paymentIntentId == null || session?.paymentIntentId == null ||
@@ -459,7 +527,25 @@ class OrderPaymentServiceImpl(
                     OrderPaymentStatus.REFUNDED, OrderPaymentStatus.REFUND_FAILED))) {
             stripeService.listPaymentRefunds(paymentIntentId)
         } else emptyList()
-        return PaymentObservation(session, payment, paymentIntentId, refunds)
+        val expiry = candidate.expiresAt
+        val checkoutCompletedLate = enforceCheckoutDeadline && candidate.status == OrderStatus.PENDING_PAYMENT && expiry != null &&
+            (payment?.status == PaymentStatus.SUCCEEDED || session?.paymentStatus == "paid") &&
+            session != null && !clock.instant().isBefore(expiry) &&
+            checkoutCompletedAt(candidate.id, session, completedEventId).epochSecond > expiry.epochSecond
+        return PaymentObservation(session, payment, paymentIntentId, refunds, checkoutCompletedLate)
+    }
+
+    private fun checkoutCompletedAt(orderId: Long, session: StripeCheckoutSession, completedEventId: String?): Instant {
+        val signedTime = transactions.execute {
+            outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("PAYMENT", orderId, "STRIPE_WEBHOOK")
+                .asSequence()
+                .map { mapper.readTree(it.payload) }
+                .filter { it.path("checkoutSessionId").asString(null) == session.id }
+                .mapNotNull { it.get("checkoutCompletedAt")?.takeIf { time -> time.isIntegralNumber }?.asLong() }
+                .firstOrNull()
+        }
+        return signedTime?.let(Instant::ofEpochSecond) ?: stripeService.checkoutCompletedAt(session, completedEventId)
+            ?: throw CheckoutCompletionTimeUnavailableException()
     }
 
     private fun applyPayment(order: OrderEntity, observation: PaymentObservation, eventType: String? = null) {
@@ -479,6 +565,7 @@ class OrderPaymentServiceImpl(
         bindPayment(order, observation.paymentIntentId)
         when {
             collectionReported -> {
+                if (observation.checkoutCompletedLate) cancelExpiredPendingOrder(order, LATE_CHECKOUT_REASON)
                 markPaid(order, observation.paymentIntentId)
                 if (observation.refunds.isNotEmpty()) synchronizeRefunds(order, observation.refunds)
             }
@@ -566,6 +653,7 @@ class OrderPaymentServiceImpl(
         requireNotNull(order.id), order.orderNo, order.customerId, order.status, order.paymentStatus,
         order.paymentIntentId, order.stripeCheckoutSessionId, order.refundAttemptKey, order.stripeRefundId,
         order.paymentRevision, order.totalAmount, order.currency, order.paymentCancellationPending, order.effectivePaymentProvider,
+        order.expiresAt,
     )
 
     private fun publishRefundNotice(
@@ -629,6 +717,8 @@ class OrderPaymentServiceImpl(
                 publishRefundNotice(order, details, REFUND_CONFIRMED_EVENT, matchesLocalAttempt)
             }
         }
+
+        if (order.hasFullDisputeLoss()) return
 
         if (successful.isNotEmpty() && refunded.compareTo(order.totalAmount) == 0) {
             val wasCollected = order.paidAt != null || (order.status != OrderStatus.PENDING_PAYMENT && previousStatus in setOf(
@@ -720,6 +810,7 @@ class OrderPaymentServiceImpl(
     }
 
     private fun markPaid(order: OrderEntity, paymentIntentId: String?) {
+        if (order.hasFullDisputeLoss()) return
         if (recordOrderCollection(order, clock.instant(), orderRepository, orderItemRepository, paymentInventoryService, eventPublisher)) return
         if (order.requiresCancellationCompensation() &&
             order.paymentStatus !in setOf(OrderPaymentStatus.REFUNDED, OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUND_FAILED)
@@ -740,7 +831,9 @@ class OrderPaymentServiceImpl(
         else refundRequestedAt?.let { "$orderNo:requested-refund:$it" }
 
     private fun cancelExpiredPendingOrder(order: OrderEntity, reason: String = "CHECKOUT_SESSION_EXPIRED") {
-        if (order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus != OrderPaymentStatus.PENDING_PAYMENT) return
+        if (order.status != OrderStatus.PENDING_PAYMENT ||
+            order.paymentStatus !in setOf(OrderPaymentStatus.PENDING_PAYMENT, OrderPaymentStatus.PROCESSING)
+        ) return
         val orderId = requireNotNull(order.id)
         order.status = OrderStatus.CANCELLED
         order.paymentStatus = OrderPaymentStatus.CANCELLED
@@ -756,28 +849,34 @@ class OrderPaymentServiceImpl(
     }
 
     private fun OrderEntity.requiresCancellationCompensation(): Boolean =
-        status == OrderStatus.CANCELLED || (status == OrderStatus.DELETED &&
+        !hasFullDisputeLoss() && (status == OrderStatus.CANCELLED || (status == OrderStatus.DELETED &&
             deletedPreviousStatus !in setOf(OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED) &&
             (paymentCancellationPending || paymentStatus in setOf(
                 OrderPaymentStatus.PENDING_PAYMENT, OrderPaymentStatus.PROCESSING,
                 OrderPaymentStatus.CANCELLED, OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUND_FAILED,
-            )))
+            ))))
+
+    private fun OrderEntity.hasFullDisputeLoss(): Boolean = cancelReason == STRIPE_CHARGEBACK_LOST
 
     private data class PaymentSnapshot(
         val id: Long, val orderNo: String, val customerId: Long, val status: OrderStatus,
         val paymentStatus: OrderPaymentStatus, val paymentIntentId: String?, val sessionId: String?,
         val attemptKey: String?, val refundId: String?, val revision: Long,
         val totalAmount: BigDecimal, val currency: String, val cancellationPending: Boolean, val provider: String,
+        val expiresAt: Instant?,
     )
     private data class PaymentObservation(
         val session: StripeCheckoutSession?, val payment: PaymentTransaction?, val paymentIntentId: String?,
-        val refunds: List<StripeRefundDetails>,
+        val refunds: List<StripeRefundDetails>, val checkoutCompletedLate: Boolean,
     )
     private companion object {
         const val PAYMENT_CANCEL_OR_REFUND_EVENT = "PAYMENT_CANCEL_OR_REFUND"
         const val PAYMENT_CONFLICT_REFUND_EVENT = "PAYMENT_CONFLICT_REFUND"
         const val PAYMENT_REFUND_REQUESTED_EVENT = "PAYMENT_REFUND_REQUESTED"
         const val REFUND_CONFIRMED_EVENT = "REFUND_CONFIRMED"
+        const val LATE_DISPUTE_WIN = "STRIPE_CHARGEBACK_LATE_WIN_REVIEW_REQUIRED"
+        const val LATE_CHECKOUT_REASON = "STRIPE_CHECKOUT_COMPLETED_AFTER_DEADLINE"
+        val COLLECTED_ORDER_STATUSES = setOf(OrderStatus.PAID, OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED)
         val SUPPORTED_EVENTS = setOf("checkout.session.completed", "checkout.session.async_payment_succeeded",
             "checkout.session.async_payment_failed", "checkout.session.expired", "refund.created", "refund.failed", "refund.updated") +
             PaymentDisputeCase.webhookEventTypes
@@ -793,3 +892,6 @@ class OrderPaymentServiceImpl(
 
 /** 查询期间本地状态已推进，丢弃旧快照，由任务重试或下一轮对账重新查询。 */
 class PaymentObservationChangedException : RuntimeException("Payment changed while querying Stripe; retry reconciliation")
+
+internal class CheckoutCompletionTimeUnavailableException :
+    RuntimeException("Stripe Checkout completion time is not yet available")

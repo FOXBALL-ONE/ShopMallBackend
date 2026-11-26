@@ -143,8 +143,12 @@ class TrackingNumberConflictException(
 ) : BusinessException(HttpStatus.CONFLICT, message)
 
 class IdempotencyConflictException(
-    message: String = "幂等键已用于不同请求",
-) : BusinessException(HttpStatus.CONFLICT, message)
+    message: String = REQUEST_MISMATCH_MESSAGE,
+) : BusinessException(HttpStatus.CONFLICT, message) {
+    companion object {
+        const val REQUEST_MISMATCH_MESSAGE = "幂等键已用于不同请求"
+    }
+}
 
 class OrderWindowLimitException(
     val retryAfterSeconds: Long,

@@ -1,6 +1,7 @@
 package top.foxball.shopmall.service.payment
 
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.any
 import org.mockito.Mockito.never
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
@@ -13,9 +14,11 @@ import org.springframework.transaction.support.SimpleTransactionStatus
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.impl.CheckoutCancellationGuard
 import top.foxball.shopmall.service.impl.OrderCheckoutServiceImpl
@@ -41,10 +44,10 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 class OrderCheckoutServiceImplTest {
     private val repository = mock(OrderRepository::class.java)
+    private val outboxRepository = mock(OutboxEventRepository::class.java)
     private val stripeService = mock(StripeService::class.java)
     private val clock = MutableClock(Instant.parse("2026-07-28T08:00:00Z"))
     private val properties = StripeProperties(
@@ -59,7 +62,17 @@ class OrderCheckoutServiceImplTest {
         properties,
         clock,
         transactionManager(),
+        outboxRepository,
     )
+
+    init {
+        var plan: OutboxEvent? = null
+        `when`(outboxRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc("ORDER", 10, "STRIPE_CHECKOUT_CREATION"))
+            .thenAnswer { plan }
+        `when`(outboxRepository.save(any(OutboxEvent::class.java))).thenAnswer {
+            it.getArgument<OutboxEvent>(0).also { saved -> plan = saved }
+        }
+    }
 
     @Test
     fun `cancellation waits for Stripe to confirm the Checkout session is closed`() {
@@ -120,7 +133,7 @@ class OrderCheckoutServiceImplTest {
         `when`(stripeService.createPayment(paymentCreateRequest(order))).thenReturn(
             checkoutTransaction("cs_cancelled", "pi_cancelled", "https://checkout.stripe.com/c/pay/cs_cancelled"),
         )
-        `when`(repository.lockById(10)).thenReturn(cancelled)
+        `when`(repository.lockById(10)).thenReturn(order, cancelled)
 
         assertFailsWith<OrderStatusException> { service.openCheckout(order.customerId, order.orderNo) }
         verify(stripeService, never()).expireCheckoutSession("cs_cancelled")
@@ -132,7 +145,14 @@ class OrderCheckoutServiceImplTest {
         val expectedRequest = paymentCreateRequest(order)
         `when`(repository.lockById(10)).thenReturn(order)
         `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
-        `when`(repository.attachStripeCheckoutSession(10, "cs_recovered", "pi_recovered")).thenReturn(1)
+        `when`(repository.attachStripeCheckoutSession(10, "cs_recovered", "pi_recovered")).thenAnswer {
+            order.stripeCheckoutSessionId = "cs_recovered"
+            1
+        }
+        `when`(stripeService.retrieveCheckoutSession("cs_recovered")).thenReturn(
+            StripeCheckoutSession("cs_recovered", "pi_recovered", "https://checkout.stripe.com/c/pay/cs_recovered",
+                "open", expectedRequest.expiresAt, "unpaid"),
+        )
         `when`(stripeService.createPayment(expectedRequest))
             .thenThrow(
                 PaymentProviderException(
@@ -156,10 +176,43 @@ class OrderCheckoutServiceImplTest {
         clock.current = Instant.parse("2026-07-28T08:10:00Z")
         val result = service.openCheckout(order.customerId, order.orderNo)
 
-        assertNull(expectedRequest.expiresAt)
+        assertEquals(Instant.parse("2026-07-28T08:30:30Z"), expectedRequest.expiresAt)
         assertEquals("https://checkout.stripe.com/c/pay/cs_recovered", result.checkoutUrl)
         verify(stripeService, times(2)).createPayment(expectedRequest)
         verify(repository).attachStripeCheckoutSession(10, "cs_recovered", "pi_recovered")
+        verify(outboxRepository).save(any(OutboxEvent::class.java))
+    }
+
+    @Test
+    fun `a first request near the end of a 24 hour order still gets the Stripe minimum`() {
+        val order = pendingOrder(expiresAt = clock.instant().plusSeconds(24 * 60 * 60L))
+        order.createdAt = clock.instant()
+        clock.current = requireNotNull(order.expiresAt).minusSeconds(10)
+        val request = paymentCreateRequest(order)
+        `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
+        `when`(repository.lockById(10)).thenReturn(order)
+        `when`(stripeService.createPayment(request)).thenThrow(
+            PaymentProviderException(PaymentProviderId("stripe"), PaymentProviderError.TEMPORARILY_UNAVAILABLE, true, "timeout"),
+        )
+
+        assertFailsWith<PaymentProviderException> { service.openCheckout(order.customerId, order.orderNo) }
+        assertEquals(clock.instant().plusSeconds(1830), request.expiresAt)
+        verify(stripeService).createPayment(request)
+    }
+
+    @Test
+    fun `a first request at the beginning of a 24 hour order stays below the Stripe maximum`() {
+        val order = pendingOrder(expiresAt = clock.instant().plusSeconds(24 * 60 * 60L))
+        val request = paymentCreateRequest(order)
+        `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
+        `when`(repository.lockById(10)).thenReturn(order)
+        `when`(stripeService.createPayment(request)).thenThrow(
+            PaymentProviderException(PaymentProviderId("stripe"), PaymentProviderError.TEMPORARILY_UNAVAILABLE, true, "timeout"),
+        )
+
+        assertFailsWith<PaymentProviderException> { service.openCheckout(order.customerId, order.orderNo) }
+        assertEquals(requireNotNull(order.expiresAt).minusSeconds(30), request.expiresAt)
+        verify(stripeService).createPayment(request)
     }
 
     @Test
@@ -174,7 +227,7 @@ class OrderCheckoutServiceImplTest {
             checkoutTransaction("cs_loser", "pi_loser", "https://checkout.stripe.com/c/pay/cs_loser"),
         )
         `when`(repository.attachStripeCheckoutSession(10, "cs_loser", "pi_loser")).thenReturn(0)
-        `when`(repository.lockById(10)).thenReturn(winner)
+        `when`(repository.lockById(10)).thenReturn(order, winner, winner)
         `when`(stripeService.expireCheckoutSession("cs_loser")).thenReturn(
             StripeCheckoutSession("cs_loser", "pi_loser", null, "expired", null),
         )
@@ -221,6 +274,28 @@ class OrderCheckoutServiceImplTest {
     }
 
     @Test
+    fun `checkout does not return a URL when the session expires before the order lock is acquired`() {
+        val sessionExpiry = clock.instant().plusSeconds(30)
+        val order = pendingOrder(expiresAt = sessionExpiry.plusSeconds(600)).apply {
+            stripeCheckoutSessionId = "cs_expiring"
+        }
+        `when`(repository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
+        `when`(stripeService.retrieveCheckoutSession("cs_expiring")).thenReturn(
+            StripeCheckoutSession(
+                "cs_expiring", "pi_expiring", "https://checkout.stripe.com/c/pay/cs_expiring",
+                "open", sessionExpiry, "unpaid",
+            ),
+        )
+        `when`(repository.lockById(10)).thenAnswer {
+            clock.current = sessionExpiry
+            order
+        }
+
+        assertFailsWith<OrderStatusException> { service.openCheckout(order.customerId, order.orderNo) }
+        verify(repository, never()).attachPaymentIntentToStripeCheckoutSession("cs_expiring", "pi_expiring")
+    }
+
+    @Test
     fun `checkout rejects another customers order`() {
         val foreignOrder = pendingOrder(expiresAt = Instant.parse("2026-07-28T08:25:00Z")).apply {
             customerId = 8
@@ -263,6 +338,9 @@ class OrderCheckoutServiceImplTest {
                 "?session_id=%7BCHECKOUT_SESSION_ID%7D",
         ),
         cancelUrl = URI("http://localhost:3000/orders/${order.orderNo}/payment/cancelled"),
+        expiresAt = requireNotNull(order.expiresAt).coerceIn(
+            clock.instant().plusSeconds(1830), clock.instant().plusSeconds(86370),
+        ),
         metadata = mapOf("orderNo" to order.orderNo),
     )
 

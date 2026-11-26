@@ -11,6 +11,7 @@ import top.foxball.shopmall.service.CheckoutQuote
 import top.foxball.shopmall.service.CheckoutQuoteItem
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
+import top.foxball.shopmall.service.payMent.stripe.StripeUsdAmount
 import tools.jackson.databind.ObjectMapper
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -56,10 +57,11 @@ internal data class CheckoutPricing(
             lines: List<OrderLineCommand>,
             sourcePrices: Map<Long, BigDecimal>,
         ): CheckoutPricing {
-            val amountRange = when (currency) {
+            val totalRange = when (currency) {
                 CheckoutCurrency.USD -> zeroMoney..maxStoredAmount
                 CheckoutCurrency.CNY -> minAlipayTotal..maxAlipayTotal
             }
+            val lineAmountRange = zeroMoney..totalRange.endInclusive
             val pricedLines = lines.map { line ->
                 val sourcePrice = try {
                     sourcePrices.getValue(line.variantId).setScale(2, RoundingMode.UNNECESSARY)
@@ -73,14 +75,16 @@ internal data class CheckoutPricing(
                     sourcePrice
                 }
                 val lineTotal = unitPrice.multiply(BigDecimal.valueOf(line.quantity.toLong()))
-                if (unitPrice !in amountRange || lineTotal !in amountRange) {
+                if (unitPrice !in lineAmountRange || lineTotal !in lineAmountRange) {
                     throw CheckoutAmountOutOfRangeException(currency)
                 }
                 CheckoutPricedLine(line.variantId, line.quantity, sourcePrice, unitPrice, lineTotal)
             }
             val subtotal = pricedLines.fold(zeroMoney) { total, line -> total + line.lineTotal }
             val amounts = CheckoutAmounts(subtotal, zeroMoney, zeroMoney, zeroMoney, subtotal)
-            if (amounts.totalAmount !in amountRange) {
+            if (amounts.totalAmount !in totalRange ||
+                (currency == CheckoutCurrency.USD && !StripeUsdAmount.meetsMinimum(amounts.totalAmount))
+            ) {
                 throw CheckoutAmountOutOfRangeException(currency)
             }
             return CheckoutPricing(currency, fxRate, pricedLines, amounts)

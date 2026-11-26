@@ -1,4 +1,5 @@
 import type { CustomerOrder, CustomerOrderCheckout, CustomerOrderQuote, CustomerPaymentProvider, CustomerQuoteInput } from '~/types/customer-account'
+import type { CustomerRequestDetails } from '~/composables/useCustomerAccountApi'
 
 const alipayGatewayHosts = new Set(['openapi.alipay.com', 'openapi-sandbox.dl.alipaydev.com', 'openapi.alipaydev.com'])
 
@@ -44,8 +45,25 @@ export function customerQuoteMatches(quote: CustomerOrderQuote, input: CustomerQ
       && item.quantity === input.quantities[index] && item.unit_price != null && item.line_total != null))
 }
 
-export function shouldRequoteOrder(status: number, message: string) {
-  return status === 409 && message === '结账报价已失效或不再适用，请刷新报价并重新确认'
+export function classifyOrderSubmissionFailure(failure: CustomerRequestDetails) {
+  const { status, error, message, retryAfterSeconds, transportFailure } = failure
+  if (transportFailure || status >= 500 || status === 408) return 'unknown'
+  if (status === 403 && (error === 'ORDER_IDEMPOTENCY_KEY_INVALID' || (!error && message === '幂等键无效或不属于当前用户'))) {
+    return 'key-invalid'
+  }
+  if ((status === 429 && error === 'ORDER_WINDOW_LIMIT') || (!error && (status === 409 || status === 429) && (
+    message === '下单过于频繁，请稍后再试' || /^距上次下单不足 \d+ 分钟，请稍后再试$/.test(message)
+  ))) return 'window-limit'
+  if (status === 409) {
+    if (error === 'IDEMPOTENCY_KEY_MISMATCH' || (!error && message === '幂等键已用于不同请求')) return 'conflict'
+    if (error === 'CHECKOUT_QUOTE_INVALID' || (!error && message === '结账报价已失效或不再适用，请刷新报价并重新确认')) {
+      return 'quote-invalid'
+    }
+    if (error === 'ORDER_REQUEST_PROCESSING' || (!error && (
+      message === '上一次下单请求仍在处理中，请稍后重试' || (retryAfterSeconds ?? 0) > 0
+    ))) return 'processing'
+  }
+  return status === 409 || status === 429 ? 'unknown' : 'rejected'
 }
 
 export function customerCheckoutTarget(checkout: CustomerOrderCheckout, order: CustomerOrder, now = Date.now()) {

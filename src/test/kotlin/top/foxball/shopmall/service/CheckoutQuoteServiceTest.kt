@@ -199,6 +199,37 @@ class CheckoutQuoteServiceTest {
     }
 
     @Test
+    fun `Stripe minimum applies to the order total and never to an individual USD item or CNY checkout`() {
+        val single = listOf(OrderLineCommand(10, 1))
+        val smallPrice = mapOf(10L to BigDecimal("0.25"))
+        assertFailsWith<CheckoutAmountOutOfRangeException> {
+            CheckoutPricing.calculate(CheckoutCurrency.USD, null, single, mapOf(10L to BigDecimal("0.49")))
+        }
+        val usd = CheckoutPricing.calculate(CheckoutCurrency.USD, null, listOf(OrderLineCommand(10, 2)), smallPrice)
+        assertEquals(BigDecimal("0.50"), usd.amounts.totalAmount)
+        val cny = CheckoutPricing.calculate(CheckoutCurrency.CNY, BigDecimal.ONE, single, smallPrice)
+        assertEquals(BigDecimal("0.25"), cny.amounts.totalAmount)
+    }
+
+    @Test
+    fun `CNY quote accepts a line rounded to zero when the payable total meets the minimum`() {
+        properties.usdToCnyRateText = "0.10"
+        val sourcePrices = mapOf(10L to BigDecimal("0.01"), 20L to BigDecimal("0.10"))
+        val pricing = CheckoutPricing.calculate(CheckoutCurrency.CNY, service.alipayRate(false), lines, sourcePrices)
+
+        val quote = issue(pricing)
+        assertEquals(
+            listOf(
+                CheckoutQuoteItem(10, 3, BigDecimal("0.00"), BigDecimal("0.00")),
+                CheckoutQuoteItem(20, 2, BigDecimal("0.01"), BigDecimal("0.02")),
+            ),
+            quote.items,
+        )
+        assertEquals(BigDecimal("0.02"), quote.amounts.totalAmount)
+        assertEquals(pricing, service.validate(7, quote.quoteId, addressId, address, CheckoutCurrency.CNY, lines, sourcePrices))
+    }
+
+    @Test
     fun `USD subtotal cannot exceed database precision`() {
         val largeLines = listOf(OrderLineCommand(10, 99), OrderLineCommand(20, 99))
         assertFailsWith<CheckoutAmountOutOfRangeException> {

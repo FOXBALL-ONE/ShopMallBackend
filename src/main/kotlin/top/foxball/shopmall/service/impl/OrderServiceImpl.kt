@@ -351,6 +351,10 @@ class OrderServiceImpl(
                 if (acquisition.requestHash != null && acquisition.requestHash != dbRequestHash) {
                     throw IdempotencyConflictException()
                 }
+                val staleQuote = CheckoutQuoteConflictException()
+                if (acquisition.requestHash == dbRequestHash && acquisition.message == staleQuote.message) {
+                    throw staleQuote
+                }
                 throw IdempotencyConflictException(acquisition.message)
             }
         }

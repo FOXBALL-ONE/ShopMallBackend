@@ -41,6 +41,7 @@ import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.impl.PaymentInventoryService
 import top.foxball.shopmall.service.PaymentRefundNoticeCodec
+import top.foxball.shopmall.service.impl.CheckoutCompletionTimeUnavailableException
 import top.foxball.shopmall.service.impl.OrderPaymentServiceImpl
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentProviderId
@@ -83,7 +84,8 @@ class OrderPaymentServiceImplTest {
     private val adminAccessService = mock(AdminAccessService::class.java)
     private val stripeService = mock(StripeService::class.java)
     private val stripeDisputeService = mock(StripeDisputeService::class.java)
-    private val clock = Clock.fixed(Instant.parse("2026-07-28T08:00:00Z"), ZoneOffset.UTC)
+    private var now = Instant.parse("2026-07-28T08:00:00Z")
+    private val clock = mock(Clock::class.java)
     private val paymentInventoryService = PaymentInventoryService(
         orderItemRepository, productVariantRepository, shipmentRepository, shipmentItemRepository,
         outboxRepository, eventPublisher, mock(CarrierRegistry::class.java), clock,
@@ -104,12 +106,206 @@ class OrderPaymentServiceImplTest {
     )
 
     init {
+        `when`(clock.instant()).thenAnswer { now }
+        `when`(clock.zone).thenReturn(ZoneOffset.UTC)
         `when`(stripeService.provider).thenReturn(PaymentProviderId("stripe"))
         `when`(outboxRepository.findRefundConfirmationPayloads(10)).thenAnswer {
             mockingDetails(eventPublisher).invocations
                 .filter { it.arguments[2] == "REFUND_CONFIRMED" }
                 .map { it.getArgument<String>(3) }
         }
+    }
+
+    @Test
+    fun `full loss preserves collection evidence and blocks checkout and refund replay`() {
+        val order = paidOrder()
+        val originalPaidAt = order.paidAt
+        bindOrder(order)
+        stubInventory(order)
+        val dispute = Dispute().apply { id = "dp_lost"; paymentIntent = "pi_order" }
+        val lost = PaymentDisputeCase("dp_lost", "lost", order.totalAmount, "USD", "fraudulent", null)
+        val saved = mutableListOf<OutboxEvent>()
+        `when`(outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", 10, "PAYMENT_DISPUTE"))
+            .thenAnswer { saved.toList() }
+        `when`(outboxRepository.save(org.mockito.ArgumentMatchers.any(OutboxEvent::class.java))).thenAnswer {
+            it.getArgument<OutboxEvent>(0).also { task -> if (task !in saved) saved += task }
+        }
+        `when`(stripeDisputeService.retrieve("dp_lost", "pi_order")).thenReturn(lost)
+        processWebhook(webhook("evt_dispute_lost", "charge.dispute.closed", dispute))
+        processWebhook(webhook("evt_dispute_repeat", "charge.dispute.updated", dispute))
+        assertEquals(lost, PaymentDisputeCase.decodeOrNull(saved.single().payload))
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, saved.single().status)
+        assertNull(order.stripeRefundId)
+        assertNull(order.refundedAt)
+        assertEquals(0, order.refundedAmount.signum())
+
+        service.reconcileCancellation(10)
+        service.reconcileRequestedRefund(10, null)
+        service.reconcileConflictRefund(10, null)
+        verifyNoInteractions(coordinator, stripeService)
+        val session = checkoutSession()
+        processWebhook(webhook("evt_checkout_after_loss", "checkout.session.completed", session))
+        val refund = refundDetails("re_real_before_loss", PaymentRefundStatus.SUCCEEDED, amount = "5.00")
+        `when`(stripeService.listPaymentRefunds("pi_order")).thenReturn(listOf(refund))
+        processWebhook(webhook("evt_refund_after_loss", "refund.updated", stripeRefund("re_real_before_loss", "succeeded")))
+        val admin = service.reconcileAdminPayment(99, order.orderNo)
+
+        `when`(stripeDisputeService.retrieve("dp_lost", "pi_order")).thenReturn(lost.copy(providerStatus = "won"))
+        processWebhook(webhook("evt_late_win", "charge.dispute.updated", dispute))
+        processWebhook(webhook("evt_late_win_repeat", "charge.dispute.updated", dispute))
+        assertEquals("won", PaymentDisputeCase.decodeOrNull(saved.single().payload)?.providerStatus)
+        assertEquals("STRIPE_CHARGEBACK_LATE_WIN_REVIEW_REQUIRED", saved.single().lastErrorCode)
+        assertEquals(OrderStatus.CANCELLED, admin.orderStatus)
+        assertEquals(OrderPaymentStatus.CANCELLED, admin.paymentStatus)
+        assertEquals(OrderStatus.CANCELLED, order.status)
+        assertEquals(OrderPaymentStatus.CANCELLED, order.paymentStatus)
+        assertEquals("STRIPE_CHARGEBACK_LOST", order.cancelReason)
+        assertEquals(originalPaidAt, order.paidAt)
+        assertEquals(BigDecimal("5.00"), order.refundedAmount)
+        assertFalse(order.paymentCancellationPending)
+        assertEquals(listOf("re_real_before_loss"), refundNoticeIds("REFUND_CONFIRMED"))
+        verify(productVariantRepository).restock(18, 2)
+        verify(productVariantRepository).decrementSales(18, 2)
+        verify(coordinator, never()).cancelOrRefund("cs_order", "pi_order", "${order.orderNo}:cancelled-order-refund")
+    }
+
+    @Test
+    fun `partial loss and a previous loss that now shows won cannot close the order`() {
+        val order = paidOrder()
+        bindOrder(order)
+        stubInventory(order)
+        val resource = Dispute().apply { id = "dp_partial"; paymentIntent = "pi_order" }
+        val partial = PaymentDisputeCase("dp_partial", "lost", BigDecimal("20.00"), "USD", null, null)
+        val previous = partial.copy(disputeId = "dp_previous", amount = BigDecimal("10.00"))
+        `when`(outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", 10, "PAYMENT_DISPUTE"))
+            .thenReturn(listOf(OutboxEvent(payload = previous.encode())))
+        `when`(stripeDisputeService.retrieve("dp_partial", "pi_order")).thenReturn(partial)
+        `when`(stripeDisputeService.retrieve("dp_previous", "pi_order")).thenReturn(previous.copy(providerStatus = "won"))
+
+        processWebhook(webhook("evt_partial_lost", "charge.dispute.closed", resource))
+
+        assertEquals(OrderStatus.PAID, order.status)
+        assertEquals(OrderPaymentStatus.PAID, order.paymentStatus)
+        verifyNoInteractions(productVariantRepository)
+    }
+
+    @Test
+    fun `full chargeback keeps shipped stock out of inventory and cancels only the unshipped label`() {
+        val order = paidOrder().apply { status = OrderStatus.SHIPPED; shippedAt = now.minusSeconds(30) }
+        bindOrder(order)
+        val shipped = Shipment(id = 30, orderId = 10, status = ShipmentStatus.IN_TRANSIT)
+        val unshipped = Shipment(id = 32, orderId = 10, status = ShipmentStatus.LABEL_CREATED)
+        val shippedItem = OrderItem(id = 1, order = order, productId = 180, variantId = 18, sku = "SHIPPED", quantity = 2)
+        val unshippedItem = OrderItem(id = 2, order = order, productId = 181, variantId = 19, sku = "UNSHIPPED", quantity = 1)
+        `when`(shipmentRepository.lockAllByOrderId(10)).thenReturn(listOf(shipped, unshipped))
+        `when`(shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(setOf(30L))).thenReturn(
+            listOf(ShipmentItem(id = 31, shipment = shipped, orderItemId = 1, orderItemSnapshot = "shipped", quantity = 2)),
+        )
+        `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(10)).thenReturn(listOf(shippedItem, unshippedItem))
+        val resource = Dispute().apply { id = "dp_shipped"; paymentIntent = "pi_order" }
+        `when`(stripeDisputeService.retrieve("dp_shipped", "pi_order")).thenReturn(
+            PaymentDisputeCase("dp_shipped", "lost", order.totalAmount, "USD", null, null),
+        )
+
+        processWebhook(webhook("evt_shipped_loss", "charge.dispute.closed", resource))
+        processWebhook(webhook("evt_shipped_loss_repeat", "charge.dispute.updated", resource))
+
+        assertEquals(OrderStatus.CANCELLED, order.status)
+        assertEquals(now.minusSeconds(30), order.shippedAt)
+        assertEquals(ShipmentStatus.IN_TRANSIT, shipped.status)
+        assertTrue(unshipped.status in setOf(ShipmentStatus.CANCELLED, ShipmentStatus.CANCEL_PENDING))
+        assertEquals("STRIPE_CHARGEBACK_LOST", unshipped.cancelReason)
+        verify(productVariantRepository, never()).restock(18, 2)
+        verify(productVariantRepository).restock(19, 1)
+    }
+
+    @Test
+    fun `lost dispute after timeout does not restock already released inventory or request a refund`() {
+        val order = paidOrder().apply {
+            status = OrderStatus.CANCELLED
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            paymentCancellationPending = true
+            cancelReason = "PAYMENT_TIMEOUT"
+            paidAt = null
+            cancelledAt = now.minusSeconds(60)
+        }
+        bindOrder(order)
+        stubInventory(order)
+        val resource = Dispute().apply { id = "dp_timeout"; paymentIntent = "pi_order" }
+        `when`(stripeDisputeService.retrieve("dp_timeout", "pi_order")).thenReturn(
+            PaymentDisputeCase("dp_timeout", "lost", order.totalAmount, "USD", null, null),
+        )
+
+        processWebhook(webhook("evt_timeout_lost", "charge.dispute.closed", resource))
+        service.reconcileCancellation(10)
+        service.reconcileConflictRefund(10, null)
+
+        assertEquals(now.minusSeconds(60), order.cancelledAt)
+        assertEquals(OrderPaymentStatus.CANCELLED, order.paymentStatus)
+        assertFalse(order.paymentCancellationPending)
+        verifyNoInteractions(productVariantRepository, coordinator)
+    }
+
+    @Test
+    fun `funds captured while the query crosses the deadline use the provider completion time`() {
+        val deadline = now.plusSeconds(1)
+        val order = pendingOrder().apply { expiresAt = deadline }
+        bindOrder(order)
+        stubInventory(order)
+        val amount = PaymentAmount(order.totalAmount, order.currency)
+        val paid = StripeCheckoutSession("cs_order", "pi_order", null, "complete", null, "paid", amount, PaymentStatus.SUCCEEDED)
+        `when`(stripeService.retrieveCheckoutSession("cs_order")).thenReturn(paid)
+        `when`(stripeService.queryPayment(PaymentQueryRequest("pi_order"))).thenAnswer {
+            now = deadline.plusSeconds(2)
+            PaymentTransaction("pi_order", amount, PaymentStatus.SUCCEEDED, amountReceived = amount)
+        }
+        `when`(stripeService.checkoutCompletedAt(paid, null)).thenReturn(deadline.plusSeconds(1))
+
+        service.reconcilePayment(10)
+        service.reconcileAdminPayment(99, order.orderNo)
+
+        assertEquals(OrderStatus.CANCELLED, order.status)
+        assertEquals(OrderPaymentStatus.REFUNDING, order.paymentStatus)
+        assertEquals("STRIPE_CHECKOUT_COMPLETED_AFTER_DEADLINE", order.cancelReason)
+        assertEquals(1, refundJobKeys("PAYMENT_CONFLICT_REFUND").size)
+        verify(productVariantRepository).restock(18, 2)
+        verify(productVariantRepository, never()).incrementSales(18, 2)
+    }
+
+    @Test
+    fun `missing checkout evidence holds stock until signed completion confirms a timely delayed payment`() {
+        val deadline = now.minusSeconds(600)
+        val order = pendingOrder().apply { expiresAt = deadline; paymentStatus = OrderPaymentStatus.PROCESSING }
+        bindOrder(order)
+        stubInventory(order)
+        checkoutSession()
+
+        assertFailsWith<CheckoutCompletionTimeUnavailableException> { service.reconcilePayment(10) }
+        assertEquals(OrderPaymentStatus.PROCESSING, order.paymentStatus)
+        verifyNoInteractions(productVariantRepository)
+
+        `when`(outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("PAYMENT", 10, "STRIPE_WEBHOOK"))
+            .thenReturn(listOf(OutboxEvent(payload = """{"checkoutSessionId":"cs_order","checkoutCompletedAt":${deadline.epochSecond}}""")))
+        service.reconcilePayment(10)
+
+        assertEquals(OrderStatus.PAID, order.status)
+        verify(productVariantRepository).incrementSales(18, 2)
+        verify(productVariantRepository, never()).restock(18, 2)
+    }
+
+    @Test
+    fun `checkout confirmed before the deadline does not query event timing`() {
+        val order = pendingOrder().apply { expiresAt = now.plusSeconds(60) }
+        bindOrder(order)
+        stubInventory(order)
+        checkoutSession()
+        val paid = stripeService.retrieveCheckoutSession("cs_order")
+
+        service.reconcilePayment(10)
+
+        assertEquals(OrderStatus.PAID, order.status)
+        verify(stripeService, never()).checkoutCompletedAt(paid, null)
+        verify(outboxRepository, never()).findAllByAggregateTypeAndAggregateIdAndEventType("PAYMENT", 10, "STRIPE_WEBHOOK")
     }
 
     @Test

@@ -16,6 +16,7 @@ import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.AlipayWebhookEventRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
@@ -34,11 +35,13 @@ import top.foxball.shopmall.service.payMent.PaymentRefund
 import top.foxball.shopmall.service.payMent.PaymentRefundStatus
 import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.service.payMent.alipay.AlipayGateway
+import top.foxball.shopmall.service.payMent.alipay.AlipayGatewayException
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
 import top.foxball.shopmall.service.payMent.alipay.AlipayTrade
 import java.math.BigDecimal
 import java.security.MessageDigest
 import java.time.Clock
+import java.time.Duration
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
@@ -154,8 +157,12 @@ class AlipayOrderPaymentService(
         val totalAmount = fields["total_amount"]?.takeIf(MONEY::matches)?.toBigDecimalOrNull()
             ?.takeIf { it.signum() > 0 } ?: return false
         val refundNo = fields["out_biz_no"]?.takeIf(REFUND_NO::matches)
+        val closedWithPaymentEvidence = tradeStatus == TRADE_CLOSED &&
+            (!fields["gmt_payment"].isNullOrBlank() ||
+                PAYMENT_AMOUNT_FIELDS.any { fields[it]?.toBigDecimalOrNull()?.signum() == 1 })
         val refundNotice = !fields["gmt_refund"].isNullOrBlank() ||
-            fields["refund_fee"]?.toBigDecimalOrNull()?.signum() == 1 || !fields["out_biz_no"].isNullOrBlank()
+            fields["refund_fee"]?.toBigDecimalOrNull()?.signum() == 1 || !fields["out_biz_no"].isNullOrBlank() ||
+            closedWithPaymentEvidence
         val digest = MessageDigest.getInstance("SHA-256")
         fields.toSortedMap().forEach { (name, value) ->
             if (name !in setOf("sign", "notify_time")) {
@@ -176,7 +183,8 @@ class AlipayOrderPaymentService(
                 return@execute false
             }
             val direct = sellerId != null && tradeStatus in PAID_STATES && !refundNotice &&
-                order.alipayClosedObservedAt == null && order.alipayRefundObservedAt == null
+                order.alipayRefundObservedAt == null &&
+                (order.alipayClosedObservedAt == null || order.paymentStatus == OrderPaymentStatus.CANCELLED)
             notices.saveAndFlush(
                 AlipayWebhookEvent(
                     key, orderNo, tradeNo, tradeStatus, totalAmount, noticeDigest,
@@ -185,7 +193,7 @@ class AlipayOrderPaymentService(
             )
             if (direct) {
                 applyCollected(order, tradeNo, tradeStatus)
-            } else {
+            } else if (tradeStatus != WAIT_BUYER_PAY || refundNotice) {
                 if (tradeStatus == TRADE_CLOSED) order.alipayClosedObservedAt = order.alipayClosedObservedAt ?: now()
                 if (refundNotice) {
                     order.alipayRefundObservedAt = order.alipayRefundObservedAt ?: now()
@@ -205,13 +213,28 @@ class AlipayOrderPaymentService(
             val current = orders.lockById(orderId) ?: return@execute null
             if (current.effectivePaymentProvider != "alipay" || current.alipayStartedAt == null) return@execute null
             val now = now()
+            val watchingLatePayment = current.watchingLatePayment()
+            if (!watchingLatePayment && current.paymentStatus == OrderPaymentStatus.CANCELLED &&
+                current.cancelReason == CHANNEL_VERIFIED_UNPAID && current.alipayNoticePendingAt != null &&
+                current.alipayNoticePendingAt == current.cancelledAt?.let { LocalDateTime.ofInstant(it, ZoneOffset.UTC) }
+            ) {
+                current.alipayNoticePendingAt = null
+                return@execute null
+            }
             if (current.alipayNextReconcileAt?.isAfter(now) == true) return@execute null
-            current.alipayNextReconcileAt = now.plusSeconds(properties.reconcileIntervalSeconds)
+            val interval = if (watchingLatePayment) {
+                maxOf(properties.reconcileIntervalSeconds, LATE_PAYMENT_POLL_SECONDS)
+            } else {
+                properties.reconcileIntervalSeconds
+            }
+            current.alipayNextReconcileAt = now.plusSeconds(interval)
             // 退款复核与取消待支付走各自分支，不计入查单次数；仅"待支付订单的查单确认"受最多轮询次数限制。
             val willQueryStatus = current.paymentStatus != OrderPaymentStatus.REFUNDING &&
                 !(current.alipayRefundObservedAt == null && current.alipayCancellationRequestedAt != null &&
                     current.status == OrderStatus.PENDING_PAYMENT)
-            if (willQueryStatus && current.status == OrderStatus.PENDING_PAYMENT) {
+            if (willQueryStatus && current.status == OrderStatus.PENDING_PAYMENT &&
+                current.alipayNoticePendingAt == null && current.expiresAt?.isAfter(clock.instant()) == true
+            ) {
                 if (current.alipayReconcileAttempts >= properties.maxReconcileAttempts) {
                     // 超过最大轮询次数仍未确认收款：停止查单，保留订单待支付交由超时流程处理关单。
                     current.paymentReconcileError = POLL_EXHAUSTED
@@ -229,8 +252,8 @@ class AlipayOrderPaymentService(
             cancelUnpaid(orderId, order.alipayCancellationReason, timeout = order.alipayCancellationReason == TIMEOUT)
         } else {
             requireMerchant(order)
-            val trade = gateway().query(order.orderNo)
-            observe(order, trade)
+            val gateway = gateway()
+            observe(order, queryTrade(gateway, order))
         }
     }
 
@@ -238,22 +261,46 @@ class AlipayOrderPaymentService(
         if (order.alipayStartedAt == null) throw OrderStatusException("订单尚未发起支付宝支付")
         requireMerchant(order)
         var candidate = order
-        var trade = gateway().query(order.orderNo)
-        if (synchronize && !observe(candidate, trade)) {
-            candidate = orders.findById(requireNotNull(order.id)).orElseThrow()
-            requireMerchant(candidate)
-            trade = gateway().query(candidate.orderNo)
-            if (!observe(candidate, trade)) {
-                throw OrderStatusException("订单支付状态已变化，请重新核验")
+        val gateway = gateway()
+        var trade: AlipayTrade? = null
+        val queryError = try {
+            trade = if (synchronize) queryTrade(gateway, candidate) else gateway.query(candidate.orderNo)
+            if (synchronize && !observe(candidate, trade)) {
+                candidate = orders.findById(requireNotNull(order.id)).orElseThrow()
+                requireMerchant(candidate)
+                trade = queryTrade(gateway, candidate)
+                if (!observe(candidate, trade)) {
+                    throw OrderStatusException("订单支付状态已变化，请重新核验")
+                }
             }
+            null
+        } catch (_: AlipayGatewayException) {
+            trade = null
+            QUERY_UNVERIFIED
         }
         val current = if (synchronize) orders.findById(requireNotNull(order.id)).orElseThrow() else order
+        val amountMatchesOrder = trade?.let { tradeMatches(current, it) }
+        val failureCode = when {
+            queryError != null -> queryError
+            amountMatchesOrder == false -> "ALIPAY_TRADE_MISMATCH"
+            current.status == OrderStatus.PENDING_PAYMENT && trade?.status == TRADE_CLOSED &&
+                (trade.hasPaymentEvidence || current.hasCollectionOrRefundEvidence()) -> CLOSED_PAID_REVIEW
+            current.status == OrderStatus.PENDING_PAYMENT && trade?.status == TRADE_CLOSED &&
+                current.alipayUnpaidCloseConfirmedAt == null -> CLOSED_REVIEW
+            trade == null && current.paymentReconcileError in setOf(CLOSED_REVIEW, CLOSED_PAID_REVIEW) ->
+                current.paymentReconcileError
+            current.status == OrderStatus.PENDING_PAYMENT && trade == null && current.alipayTradeNo == null &&
+                current.alipayClosedObservedAt == null && !current.hasCollectionOrRefundEvidence() &&
+                current.alipayExpiresAt?.plusMinutes(NOT_FOUND_GRACE_MINUTES)?.isAfter(now()) == false -> NOT_FOUND_REVIEW
+            trade == null -> "TRADE_NOT_EXIST"
+            else -> current.paymentReconcileError
+        }
         return AdminOrderPaymentView(
             orderNo = current.orderNo,
             orderStatus = current.status,
             paymentStatus = current.paymentStatus,
             provider = PaymentProviderId("alipay"),
-            providerStatus = when (trade?.status) {
+            providerStatus = when (trade?.status?.takeIf { amountMatchesOrder == true }) {
                 in PAID_STATES -> PaymentStatus.SUCCEEDED
                 WAIT_BUYER_PAY -> PaymentStatus.PENDING
                 else -> PaymentStatus.UNKNOWN
@@ -265,9 +312,15 @@ class AlipayOrderPaymentService(
             checkoutSessionStatus = null,
             checkoutPaymentStatus = null,
             amount = trade?.totalAmount?.takeIf { it.signum() > 0 }?.let { PaymentAmount(it, "CNY") },
-            amountMatchesOrder = trade?.let { tradeMatches(current, it) },
-            failureCode = if (trade == null) "TRADE_NOT_EXIST" else current.paymentReconcileError,
-            failureMessage = null,
+            amountMatchesOrder = amountMatchesOrder,
+            failureCode = failureCode,
+            failureMessage = when (failureCode) {
+                NOT_FOUND_REVIEW -> "请按商户订单号在支付宝商家平台核对交易及账单，再重新核验。"
+                CLOSED_REVIEW -> "请在支付宝商家平台核对交易是否未付关闭，或已收款且全额退款。"
+                CLOSED_PAID_REVIEW -> "支付宝交易已关闭且存在收款证据，请核对退款流水及金额后重新核验。"
+                QUERY_UNVERIFIED -> "支付宝查单结果无法核验，请检查应用与商户配置后重试。"
+                else -> null
+            },
             providerTradeNo = trade?.tradeNo ?: current.alipayTradeNo,
             merchantTradeNo = current.orderNo,
             rawStatus = trade?.status,
@@ -295,57 +348,89 @@ class AlipayOrderPaymentService(
         } ?: return orders.findStatusById(orderId) == OrderStatus.CANCELLED
 
         val gateway = gateway()
-        var trade = gateway.query(candidate.orderNo)
+        var trade = queryTrade(gateway, candidate)
         if (trade != null && !tradeMatches(candidate, trade)) {
             throw OrderStatusException("支付宝交易、金额或币种与订单不匹配")
         }
-        var confirmedUnpaid = candidate.alipayUnpaidCloseConfirmedAt != null
-        if (trade?.status == WAIT_BUYER_PAY && candidate.alipayRefundObservedAt == null &&
-            candidate.alipayClosedObservedAt == null
+        if (trade?.status == WAIT_BUYER_PAY && !trade.hasPaymentEvidence && !candidate.hasCollectionOrRefundEvidence() &&
+            candidate.alipayClosedObservedAt == null && candidate.alipayNoticePendingAt == null
         ) {
-            val expectedTradeNo = requireNotNull(trade).tradeNo
+            val pendingTrade = trade
             val closed = try {
-                gateway.close(candidate.orderNo, expectedTradeNo)
-            } catch (ex: RuntimeException) {
+                gateway.close(candidate.orderNo, pendingTrade.tradeNo)
+            } catch (_: AlipayGatewayException) {
                 recordMetric("close_failed")
-                val refreshedTrade = gateway.query(candidate.orderNo)
-                if (refreshedTrade?.status in PAID_STATES || refreshedTrade?.status == TRADE_CLOSED) {
-                    observe(candidate, refreshedTrade)
-                    return false
-                }
-                throw ex
+                false
             }
             if (closed) {
-                transactions.executeWithoutResult {
-                    val current = orders.lockById(orderId) ?: return@executeWithoutResult
-                    if (current.status == OrderStatus.PENDING_PAYMENT && current.alipayCancellationRequestedAt != null) {
-                        current.alipayUnpaidCloseConfirmedAt = now()
-                        current.alipayTradeNo = current.alipayTradeNo ?: expectedTradeNo
-                    }
-                }
-                confirmedUnpaid = true
+                applyUnpaidClose(candidate, pendingTrade)
+                return orders.findStatusById(orderId) == OrderStatus.CANCELLED
             }
-            trade = gateway.query(candidate.orderNo)
+            trade = queryTrade(gateway, candidate)
         }
-        val noTradeAfterExpiry = properties.gatewayExpiryVerified && trade == null && candidate.alipayTradeNo == null &&
-            candidate.alipayClosedObservedAt == null && candidate.alipayRefundObservedAt == null &&
-            candidate.alipayNotFoundObservedAt?.plusSeconds(properties.reconcileIntervalSeconds)?.isBefore(now()) == true &&
-            candidate.alipayExpiresAt?.plusMinutes(NOT_FOUND_GRACE_MINUTES)?.isBefore(now()) == true
-        val closedUnpaid = trade?.status == TRADE_CLOSED && confirmedUnpaid && trade.paidAt == null &&
-            candidate.alipayRefundObservedAt == null
-        if (closedUnpaid || noTradeAfterExpiry) {
-            transactions.executeWithoutResult {
-                val current = orders.lockById(orderId) ?: return@executeWithoutResult
-                if (current.status != OrderStatus.PENDING_PAYMENT || current.paymentStatus !in UNCOLLECTED ||
-                    current.paymentRevision != candidate.paymentRevision
-                ) return@executeWithoutResult
-                if (trade != null && !tradeMatches(current, trade)) throw OrderStatusException("支付宝关单结果与订单不匹配")
-                applyCancelled(current, current.alipayCancellationReason)
-            }
-        } else {
-            observe(candidate, trade)
-        }
+        observe(candidate, trade)
         return orders.findStatusById(orderId) == OrderStatus.CANCELLED
+    }
+
+    enum class UnpaidChannelResult { TRADE_NOT_EXIST, CLOSED_UNPAID }
+
+    fun confirmExpiredUnpaid(adminId: Long, orderNo: String, channelResult: UnpaidChannelResult, reason: String): OrderEntity {
+        val evidence = reason.trim()
+        if (evidence.length !in 10..200) throw ParamErrorException("支付宝渠道核验记录须为 10 至 200 个字符")
+        val candidate = requireNotNull(transactions.execute {
+            val order = orders.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
+            requireExpiredUncollected(order)
+            order
+        })
+        if (channelResult == UnpaidChannelResult.TRADE_NOT_EXIST &&
+            candidate.alipayExpiresAt?.plusMinutes(NOT_FOUND_GRACE_MINUTES)?.isAfter(now()) != false
+        ) throw OrderStatusException("请在支付宝付款有效期结束满 5 分钟后重新核验")
+
+        val trade = try {
+            queryTrade(gateway(), candidate)
+        } catch (_: AlipayGatewayException) {
+            throw OrderStatusException("支付宝查单结果无法核验，请确认商户配置后重试")
+        }
+        if (trade != null && !tradeMatches(candidate, trade)) {
+            throw OrderStatusException("支付宝交易、金额或币种与订单不匹配")
+        }
+        if (trade?.status == TRADE_CLOSED && trade.hasPaymentEvidence) observe(candidate, trade)
+        if (trade?.hasPaymentEvidence == true || trade?.status in PAID_STATES) {
+            throw OrderStatusException("支付宝交易有收款记录，请核验收款或退款")
+        }
+        if (channelResult == UnpaidChannelResult.TRADE_NOT_EXIST &&
+            (trade != null || candidate.alipayTradeNo != null || candidate.alipayClosedObservedAt != null)
+        ) throw OrderStatusException("支付宝存在交易记录，请重新核对渠道状态")
+        if (channelResult == UnpaidChannelResult.CLOSED_UNPAID && trade?.status != TRADE_CLOSED) {
+            throw OrderStatusException("支付宝查单尚未确认交易已关闭，请重新核对渠道状态")
+        }
+
+        return requireNotNull(transactions.execute {
+            val order = orders.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
+            if (order.paymentRevision != candidate.paymentRevision) {
+                throw OrderStatusException("核验期间订单支付状态已变化，请刷新后重新核验")
+            }
+            requireExpiredUncollected(order)
+            if (channelResult == UnpaidChannelResult.TRADE_NOT_EXIST &&
+                (order.alipayTradeNo != null || order.alipayClosedObservedAt != null || order.alipayExpiresAt != candidate.alipayExpiresAt)
+            ) throw OrderStatusException("核验期间支付宝交易状态已变化，请刷新后重新核验")
+            if (trade != null) {
+                if (!tradeMatches(order, trade)) throw OrderStatusException("支付宝交易、金额或币种与订单不匹配")
+                order.alipayTradeNo = trade.tradeNo
+                order.alipayClosedObservedAt = order.alipayClosedObservedAt ?: now()
+            }
+            applyCancelled(
+                order,
+                CHANNEL_VERIFIED_UNPAID,
+                mapOf(
+                    "adminId" to adminId,
+                    "alipayChannelResult" to channelResult.name,
+                    "alipayTradeNo" to trade?.tradeNo,
+                    "alipayVerificationReason" to evidence,
+                ),
+            )
+            order
+        })
     }
 
     fun reconcileRefund(orderId: Long, expectedAttemptKey: String? = null, submit: Boolean = true) {
@@ -422,6 +507,39 @@ class AlipayOrderPaymentService(
         }
     }
 
+    private fun queryTrade(gateway: AlipayGateway, candidate: OrderEntity): AlipayTrade? =
+        try {
+            gateway.query(candidate.orderNo)
+        } catch (exception: AlipayGatewayException) {
+            transactions.executeWithoutResult {
+                val order = orders.lockById(requireNotNull(candidate.id)) ?: return@executeWithoutResult
+                if (order.paymentRevision == candidate.paymentRevision) {
+                    order.alipayNotFoundObservedAt = null
+                    finish(order, QUERY_UNVERIFIED)
+                }
+            }
+            throw exception
+        }
+
+    private fun applyUnpaidClose(candidate: OrderEntity, trade: AlipayTrade) {
+        transactions.executeWithoutResult {
+            val order = orders.lockById(requireNotNull(candidate.id)) ?: return@executeWithoutResult
+            if (order.status != OrderStatus.PENDING_PAYMENT || order.paymentStatus !in UNCOLLECTED ||
+                order.alipayCancellationRequestedAt != candidate.alipayCancellationRequestedAt ||
+                order.alipayCancellationReason != candidate.alipayCancellationReason ||
+                order.alipayStartedAt != candidate.alipayStartedAt || order.alipayExpiresAt != candidate.alipayExpiresAt ||
+                order.hasCollectionOrRefundEvidence() || order.alipayNoticePendingAt != null ||
+                !tradeMatches(order, trade)
+            ) return@executeWithoutResult
+            requireMerchant(order)
+            order.alipayTradeNo = trade.tradeNo
+            order.alipayUnpaidCloseConfirmedAt = now()
+            order.alipayClosedObservedAt = order.alipayClosedObservedAt ?: now()
+            order.alipayNotFoundObservedAt = null
+            applyCancelled(order, order.alipayCancellationReason)
+        }
+    }
+
     private fun observe(candidate: OrderEntity, trade: AlipayTrade?): Boolean {
         val refundAttempt = candidate.alipayObservedRefundNo?.takeIf {
             trade != null && tradeMatches(candidate, trade) && trade.status == TRADE_CLOSED &&
@@ -432,6 +550,7 @@ class AlipayOrderPaymentService(
             val order = orders.lockById(requireNotNull(candidate.id)) ?: return@execute false
             if (order.paymentRevision != candidate.paymentRevision) return@execute false
             if (trade != null && !tradeMatches(order, trade)) throw OrderStatusException("支付宝交易、金额或币种与订单不匹配")
+            if (trade != null) order.alipayNotFoundObservedAt = null
             when (trade?.status) {
                 in PAID_STATES -> {
                     if (order.alipayRefundObservedAt != null && order.paymentStatus != OrderPaymentStatus.REFUNDED) {
@@ -442,14 +561,34 @@ class AlipayOrderPaymentService(
                     }
                 }
                 TRADE_CLOSED -> {
+                    val closedTrade = requireNotNull(trade)
+                    val recordedClose = order.alipayUnpaidCloseConfirmedAt != null && order.alipayTradeNo == closedTrade.tradeNo
+                    order.alipayTradeNo = closedTrade.tradeNo
                     order.alipayClosedObservedAt = order.alipayClosedObservedAt ?: now()
                     if (refundAttempt != null && refundAmount?.compareTo(order.totalAmount) == 0) {
-                        applyConfirmedRefund(order, refundAttempt, requireNotNull(trade).tradeNo, order.totalAmount)
+                        applyConfirmedRefund(order, refundAttempt, closedTrade.tradeNo, order.totalAmount)
                         return@execute true
                     }
-                    if (refundAttempt == null || refundAmount != null) order.alipayNoticePendingAt = null
-                    val closed = order.paymentStatus == OrderPaymentStatus.CANCELLED && order.alipayUnpaidCloseConfirmedAt != null
-                    finish(order, if (closed || order.paymentStatus == OrderPaymentStatus.REFUNDED) null else "ALIPAY_CLOSED_REVIEW")
+                    val paid = closedTrade.hasPaymentEvidence || order.hasCollectionOrRefundEvidence()
+                    if (paid) order.alipayRefundObservedAt = order.alipayRefundObservedAt ?: now()
+                    val unpaid = recordedClose && !paid
+                    if (unpaid && order.status == OrderStatus.PENDING_PAYMENT && order.paymentStatus in UNCOLLECTED &&
+                        order.alipayCancellationRequestedAt != null
+                    ) {
+                        applyCancelled(order, order.alipayCancellationReason)
+                        return@execute true
+                    }
+                    if ((refundAttempt == null || refundAmount != null) && !order.watchingLatePayment()) {
+                        order.alipayNoticePendingAt = null
+                    }
+                    val error = when {
+                        order.paymentStatus == OrderPaymentStatus.REFUNDED -> null
+                        paid -> CLOSED_PAID_REVIEW
+                        order.paymentStatus == OrderPaymentStatus.CANCELLED &&
+                            (unpaid || order.cancelReason == CHANNEL_VERIFIED_UNPAID) -> null
+                        else -> CLOSED_REVIEW
+                    }
+                    finish(order, error)
                 }
                 WAIT_BUYER_PAY -> {
                     order.alipayTradeNo = requireNotNull(trade).tradeNo
@@ -457,10 +596,25 @@ class AlipayOrderPaymentService(
                 }
                 null -> {
                     val observedAt = now()
-                    if (order.alipayTradeNo == null &&
-                        order.alipayExpiresAt?.plusMinutes(NOT_FOUND_GRACE_MINUTES)?.isBefore(observedAt) == true
-                    ) order.alipayNotFoundObservedAt = order.alipayNotFoundObservedAt ?: observedAt
-                    finish(order, order.paymentReconcileError)
+                    val pastGrace = order.alipayExpiresAt?.plusMinutes(NOT_FOUND_GRACE_MINUTES)
+                        ?.isBefore(observedAt) == true
+                    val noTradeEvidence = order.alipayTradeNo == null && order.alipayClosedObservedAt == null &&
+                        order.alipayNoticePendingAt == null && !order.hasCollectionOrRefundEvidence()
+                    val repeated = order.alipayNotFoundObservedAt?.plusSeconds(properties.reconcileIntervalSeconds)
+                        ?.isBefore(observedAt) == true
+                    if (pastGrace && noTradeEvidence) order.alipayNotFoundObservedAt = order.alipayNotFoundObservedAt ?: observedAt
+                    if (properties.gatewayExpiryVerified && pastGrace && noTradeEvidence && repeated &&
+                        order.status == OrderStatus.PENDING_PAYMENT && order.paymentStatus in UNCOLLECTED &&
+                        order.alipayCancellationRequestedAt != null
+                    ) {
+                        applyCancelled(order, order.alipayCancellationReason)
+                        return@execute true
+                    }
+                    finish(order, when {
+                        order.paymentReconcileError in setOf(CLOSED_REVIEW, CLOSED_PAID_REVIEW) -> order.paymentReconcileError
+                        order.status == OrderStatus.PENDING_PAYMENT && pastGrace -> NOT_FOUND_REVIEW
+                        else -> order.paymentReconcileError
+                    })
                 }
                 else -> throw OrderStatusException("未识别的支付宝交易状态")
             }
@@ -497,7 +651,7 @@ class AlipayOrderPaymentService(
         }
     }
 
-    private fun applyCancelled(order: OrderEntity, reason: String?) {
+    private fun applyCancelled(order: OrderEntity, reason: String?, operatorEvidence: Map<String, Any?> = emptyMap()) {
         val orderId = requireNotNull(order.id)
         order.status = OrderStatus.CANCELLED
         order.paymentStatus = OrderPaymentStatus.CANCELLED
@@ -506,13 +660,19 @@ class AlipayOrderPaymentService(
         order.paymentCancellationPending = false
         order.alipayCancellationRequestedAt = null
         order.alipayCancellationReason = null
-        order.alipayNoticePendingAt = null
+        order.alipayNoticePendingAt = if (operatorEvidence.isNotEmpty()) {
+            LocalDateTime.ofInstant(requireNotNull(order.cancelledAt), ZoneOffset.UTC).also { order.alipayNextReconcileAt = it }
+        } else null
         finish(order)
         items.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
             inventory.account(order, it, PaymentInventoryOperation.RESTOCK)
         }
-        if (reason == TIMEOUT) events.publishInTx("ORDER", orderId, "TIMEOUT", """{"orderId":$orderId}""")
-        events.publishInTx("ORDER", orderId, "CANCELLED", """{"orderId":$orderId}""")
+        if (reason == TIMEOUT || operatorEvidence.isNotEmpty()) {
+            events.publishInTx("ORDER", orderId, "TIMEOUT", """{"orderId":$orderId}""")
+        }
+        events.publishInTx(
+            "ORDER", orderId, "CANCELLED", messageMapper.writeValueAsString(mapOf("orderId" to orderId) + operatorEvidence),
+        )
     }
 
     private fun finish(order: OrderEntity, error: String? = null) {
@@ -527,6 +687,25 @@ class AlipayOrderPaymentService(
             order.alipayAppId != properties.appId || order.alipaySellerId != properties.sellerId
         ) throw OrderStatusException("支付宝应用或收款商户与订单不匹配")
     }
+
+    private fun requireExpiredUncollected(order: OrderEntity) {
+        requireMerchant(order)
+        if (order.alipayStartedAt == null || order.status != OrderStatus.PENDING_PAYMENT ||
+            order.paymentStatus !in UNCOLLECTED || order.expiresAt?.isAfter(clock.instant()) != false ||
+            order.alipayExpiresAt?.isAfter(now()) != false
+        ) throw OrderStatusException("仅可收尾已过期且待支付的支付宝订单")
+        if (order.hasCollectionOrRefundEvidence() || order.alipayNoticePendingAt != null) {
+            throw OrderStatusException("订单存在待核验的通知或收款、退款记录，请先核验支付结果")
+        }
+    }
+
+    private fun OrderEntity.hasCollectionOrRefundEvidence(): Boolean =
+        paidAt != null || alipayRefundObservedAt != null || refundRequestedAt != null || refundAttemptKey != null ||
+            refundedAt != null || refundedAmount.signum() > 0
+
+    private fun OrderEntity.watchingLatePayment(): Boolean =
+        paymentStatus == OrderPaymentStatus.CANCELLED && cancelReason == CHANNEL_VERIFIED_UNPAID &&
+            cancelledAt?.plus(LATE_PAYMENT_WATCH)?.isAfter(clock.instant()) == true
 
     private fun tradeMatches(order: OrderEntity, trade: AlipayTrade): Boolean =
         trade.outTradeNo == order.orderNo && TRADE_NO.matches(trade.tradeNo) &&
@@ -551,6 +730,13 @@ class AlipayOrderPaymentService(
         const val NOT_FOUND_GRACE_MINUTES = 5L
         const val POLL_EXHAUSTED = "ALIPAY_POLL_EXHAUSTED"
         const val TIMEOUT = "PAYMENT_TIMEOUT"
+        const val NOT_FOUND_REVIEW = "ALIPAY_NOT_FOUND_REVIEW"
+        const val CLOSED_REVIEW = "ALIPAY_CLOSED_REVIEW"
+        const val CLOSED_PAID_REVIEW = "ALIPAY_CLOSED_PAID_REVIEW"
+        const val QUERY_UNVERIFIED = "ALIPAY_QUERY_UNVERIFIED"
+        const val CHANNEL_VERIFIED_UNPAID = "ALIPAY_CHANNEL_VERIFIED_UNPAID"
+        const val LATE_PAYMENT_POLL_SECONDS = 300L
+        val LATE_PAYMENT_WATCH: Duration = Duration.ofDays(7)
         const val WAIT_BUYER_PAY = "WAIT_BUYER_PAY"
         const val TRADE_CLOSED = "TRADE_CLOSED"
         const val TRADE_FINISHED = "TRADE_FINISHED"
@@ -566,6 +752,7 @@ class AlipayOrderPaymentService(
         val MESSAGE_MAP_TYPE = object : TypeReference<Map<String, Any?>>() {}
         val REFUND_NO = Regex("[0-9A-Za-z_-]{1,64}")
         val MONEY = Regex("(0|[1-9][0-9]{0,9})(\\.[0-9]{1,2})?")
+        val PAYMENT_AMOUNT_FIELDS = setOf("receipt_amount", "buyer_pay_amount", "point_amount")
         val CURRENCY_FIELDS = setOf("currency", "trans_currency", "pay_currency", "settle_currency")
     }
 }

@@ -59,6 +59,7 @@ const createOpen = ref(false)
 const actionOpen = ref(false)
 const actionType = ref<ShipmentAction>('dispatch')
 const actionShipment = ref<AdminShipment | null>(null)
+let detailVersion = 0
 
 const pagination = reactive({
   page: 1,
@@ -258,12 +259,13 @@ function canMarkDelivered(shipment: AdminShipment): boolean {
 }
 
 function canDeleteShipment(shipment: AdminShipment): boolean {
-  return ['DELIVERED', 'CANCELLED', 'DELETED'].includes(shipment.shipment.status)
+  const { status, shipped_at, delivered_at } = shipment.shipment
+  return (status === 'CANCELLED' || status === 'DELETED') && !shipped_at && !delivered_at
 }
 
 function actionValidationMessage(type: ShipmentAction, shipment: AdminShipment): string | null {
   if (shipment.shipment.status === 'DELETED') {
-    return '已逻辑删除的运单不能再变更状态，只能执行永久删除'
+    return '已逻辑删除的运单不能再变更状态'
   }
   if (type === 'dispatch' && !canDispatch(shipment)) {
     return '只有待发货（LABEL_CREATED）状态的运单可以确认发货'
@@ -281,6 +283,7 @@ function actionValidationMessage(type: ShipmentAction, shipment: AdminShipment):
 }
 
 function confirmDeleteShipment(shipment: AdminShipment) {
+  if (!canDeleteShipment(shipment)) return
   const shipmentNo = shipment.shipment.shipment_no
   const permanent = shipment.shipment.status === 'DELETED'
   confirmDeleteRequest({
@@ -422,13 +425,15 @@ async function resetSearch() {
 }
 
 async function openCreate() {
-  if (!orderNo.value.trim()) {
+  if (orderLoading.value || createOpen.value || creating.value) return
+  const requestedOrderNo = orderNo.value.trim()
+  if (!requestedOrderNo) {
     message.warning('请先填写需要发货的订单号')
     return
   }
   orderLoading.value = true
   try {
-    orderDetail.value = await orderApi.detail(orderNo.value.trim())
+    orderDetail.value = await orderApi.detail(requestedOrderNo)
     if (availableOrderItems.value.length === 0) {
       message.warning('该订单没有可分配的商品行')
       return
@@ -471,11 +476,12 @@ function validateCreateForm(): boolean {
 }
 
 async function submitCreate() {
-  if (!validateCreateForm()) return
+  const order = orderDetail.value
+  if (!createOpen.value || creating.value || !order || !validateCreateForm()) return
 
   creating.value = true
   try {
-    const result = await api.create(orderNo.value.trim(), {
+    const result = await api.create(order.order_no, {
       carrier_code: createForm.carrier,
       tracking_no: createForm.trackingNo.trim() || undefined,
       order_item_ids: createForm.allocations.map(allocation => allocation.orderItemId as number),
@@ -495,15 +501,20 @@ async function submitCreate() {
 }
 
 async function openDetail(shipment: AdminShipment) {
+  const version = ++detailVersion
+  const shipmentNo = shipment.shipment.shipment_no
+  const isCurrent = () => version === detailVersion && detailOpen.value
+    && selectedShipment.value?.shipment.shipment_no === shipmentNo
   selectedShipment.value = shipment
   detailOpen.value = true
   detailLoading.value = true
   try {
-    selectedShipment.value = await api.get(shipment.shipment.shipment_no)
+    const detail = await api.get(shipmentNo)
+    if (isCurrent()) selectedShipment.value = detail
   } catch (error) {
-    message.error(`加载运单详情失败：${errorMessage(error)}`)
+    if (isCurrent()) message.error(`加载运单详情失败：${errorMessage(error)}`)
   } finally {
-    detailLoading.value = false
+    if (version === detailVersion) detailLoading.value = false
   }
 }
 
@@ -559,7 +570,7 @@ function validateActionForm(): boolean {
 
 async function submitAction() {
   const shipment = actionShipment.value
-  if (!shipment || !validateActionForm()) return
+  if (!shipment || actionLoading.value || !validateActionForm()) return
 
   actionLoading.value = true
   try {
@@ -986,7 +997,7 @@ onMounted(() => {
     <NModal
       v-model:show="createOpen"
       preset="card"
-      :title="`创建运单 · ${orderNo.trim()}`"
+      :title="`创建运单 · ${orderDetail?.order_no ?? ''}`"
       :style="{ width: 'min(700px, calc(100vw - 32px))' }"
       :mask-closable="!creating"
       :closable="!creating"

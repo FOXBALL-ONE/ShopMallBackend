@@ -37,6 +37,8 @@ const lookupLoading = ref(false)
 const deliveryLoading = ref(false)
 const deliveryError = ref('')
 const deliveryConfirmOpen = ref(false)
+let logisticsVersion = 0
+let shipmentVersion = 0
 
 const requestedOrderNo = computed(() => {
   const value = route.query.order_no
@@ -83,6 +85,10 @@ async function selectOrder(orderNo: string) {
 }
 
 async function selectShipment(shipment: CustomerShipment, fetchDetail = true) {
+  const version = ++shipmentVersion
+  deliveryError.value = ''
+  deliveryConfirmOpen.value = false
+  isLoadingDetail.value = fetchDetail && shipment.status !== 'DELETED'
   if (shipment.status === 'DELETED') {
     shipments.value = shipments.value.filter(item => (
       item.shipment_no !== shipment.shipment_no || item.order_no !== shipment.order_no
@@ -92,13 +98,11 @@ async function selectShipment(shipment: CustomerShipment, fetchDetail = true) {
     return
   }
   selectedShipment.value = shipment
-  deliveryError.value = ''
-  deliveryConfirmOpen.value = false
   if (!fetchDetail) return
 
-  isLoadingDetail.value = true
   try {
     const detail = await api.getShipment(shipment.order_no, shipment.shipment_no)
+    if (version !== shipmentVersion) return
     const index = shipments.value.findIndex(item => item.shipment_no === shipment.shipment_no && item.order_no === shipment.order_no)
     if (detail.status === 'DELETED') {
       if (index >= 0) shipments.value.splice(index, 1)
@@ -109,6 +113,7 @@ async function selectShipment(shipment: CustomerShipment, fetchDetail = true) {
     selectedShipment.value = detail
     if (index >= 0) shipments.value[index] = detail
   } catch (error: unknown) {
+    if (version !== shipmentVersion) return
     const failure = customerRequestDetails(error, t('accountLogistics.errors.latest'))
     if (failure.status === 404) {
       shipments.value = shipments.value.filter(item => (
@@ -122,26 +127,26 @@ async function selectShipment(shipment: CustomerShipment, fetchDetail = true) {
     // detail refresh is temporarily unavailable.
     requestError.value = failure.message
   } finally {
-    isLoadingDetail.value = false
+    if (version === shipmentVersion) isLoadingDetail.value = false
   }
 }
 
-async function loadShipmentsForOrders(orderList: CustomerOrder[]) {
+async function loadShipmentsForOrders(orderList: CustomerOrder[], requested: string, version: number) {
   isLoadingShipments.value = true
   shipments.value = []
   selectedShipment.value = null
-  const candidates = orderList.filter(order => !['PENDING_PAYMENT', 'CANCELLED', 'DELETED'].includes(order.status)).slice(0, 12)
+  const candidates = orderList.filter(order => (!requested || order.order_no === requested)
+    && !['PENDING_PAYMENT', 'CANCELLED', 'DELETED'].includes(order.status)).slice(0, 12)
   const results = await Promise.allSettled(candidates.map(order => api.getShipments(order.order_no)))
+  if (version !== logisticsVersion) return
   for (const result of results) {
     if (result.status === 'fulfilled') {
       shipments.value.push(...(result.value.list || []).filter(shipment => shipment.status !== 'DELETED'))
     }
   }
-  const requested = requestedOrderNo.value
-  const first = requested
-    ? shipments.value.find(shipment => shipment.order_no === requested) || shipments.value[0]
-    : shipments.value[0]
+  const first = shipments.value[0]
   if (first) await selectShipment(first)
+  if (version !== logisticsVersion) return
   isLoadingShipments.value = false
 
   if (!shipments.value.length && candidates.length && results.every(result => result.status === 'rejected')) {
@@ -150,35 +155,43 @@ async function loadShipmentsForOrders(orderList: CustomerOrder[]) {
 }
 
 async function loadLogistics() {
-  const userId = await session.requireSignIn()
-  if (!userId) {
-    isLoading.value = false
-    return
-  }
-
+  const version = ++logisticsVersion
+  const requested = requestedOrderNo.value
+  shipmentVersion += 1
   isLoading.value = true
+  isLoadingShipments.value = false
+  isLoadingDetail.value = false
+  selectedShipment.value = null
+  deliveryConfirmOpen.value = false
   requestError.value = ''
   try {
+    const userId = await session.requireSignIn()
+    if (version !== logisticsVersion || !userId) return
     const [profileResult, orderResult] = await Promise.all([
       profile.value ? Promise.resolve(profile.value) : api.getProfile(userId),
       api.getOrders(1, 25)
     ])
+    if (version !== logisticsVersion) return
     profile.value = profileResult
     orders.value = orderResult.list || []
 
-    if (requestedOrderNo.value && !orders.value.some(order => order.order_no === requestedOrderNo.value)) {
+    if (requested && !orders.value.some(order => order.order_no === requested)) {
       try {
-        orders.value.unshift(await api.getOrder(requestedOrderNo.value))
+        const order = await api.getOrder(requested)
+        if (version !== logisticsVersion) return
+        orders.value.unshift(order)
       } catch (error: unknown) {
+        if (version !== logisticsVersion) return
         requestError.value = customerRequestMessage(error, t('accountLogistics.errors.requestedOrder'))
       }
     }
 
-    await loadShipmentsForOrders(orders.value)
+    await loadShipmentsForOrders(orders.value, requested, version)
   } catch (error: unknown) {
+    if (version !== logisticsVersion) return
     requestError.value = customerRequestMessage(error, t('accountLogistics.errors.load'))
   } finally {
-    isLoading.value = false
+    if (version === logisticsVersion) isLoading.value = false
   }
 }
 
@@ -232,6 +245,8 @@ function closeShipmentDeliveryConfirm() {
 async function confirmShipmentDelivery() {
   const shipment = selectedShipment.value
   if (!shipment || !['IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(shipment.status) || deliveryLoading.value) return
+  const isCurrentShipment = () => selectedShipment.value?.shipment_no === shipment.shipment_no
+    && selectedShipment.value.order_no === shipment.order_no
   deliveryConfirmOpen.value = false
   deliveryError.value = ''
   deliveryLoading.value = true
@@ -240,18 +255,22 @@ async function confirmShipmentDelivery() {
       ? crypto.randomUUID()
       : `customer-delivery-${Date.now()}-${Math.random().toString(36).slice(2)}`
     const detail = await api.markShipmentDelivered(shipment.order_no, shipment.shipment_no, key)
-    selectedShipment.value = detail
+    if (isCurrentShipment()) {
+      shipmentVersion += 1
+      isLoadingDetail.value = false
+      selectedShipment.value = detail
+    }
     const index = shipments.value.findIndex(item => item.shipment_no === detail.shipment_no && item.order_no === detail.order_no)
     if (index >= 0) shipments.value[index] = detail
   } catch (error: unknown) {
-    deliveryError.value = customerRequestMessage(error, t('accountLogistics.errors.delivery'))
+    if (isCurrentShipment()) deliveryError.value = customerRequestMessage(error, t('accountLogistics.errors.delivery'))
   } finally {
     deliveryLoading.value = false
   }
 }
 
 watch(requestedOrderNo, () => {
-  if (import.meta.client && !isLoading.value) void loadLogistics()
+  if (import.meta.client) void loadLogistics()
 })
 
 onMounted(() => {

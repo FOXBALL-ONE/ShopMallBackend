@@ -1,5 +1,6 @@
 package top.foxball.shopmall.service.payment
 
+import com.stripe.model.Dispute
 import com.stripe.model.Event
 import com.stripe.model.EventDataObjectDeserializer
 import com.stripe.model.Refund
@@ -31,6 +32,7 @@ import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
@@ -42,6 +44,7 @@ import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.DomainEventPublisher
+import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.impl.OrderPaymentServiceImpl
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentQueryRequest
@@ -107,6 +110,45 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
 
     @MockitoSpyBean
     private lateinit var webhookRepository: StripeWebhookEventRepository
+
+    @Test
+    fun `full dispute loss and late checkout persist the closed order and release inventory once`() {
+        val order = createOrder("CHARGEBACK", OrderStatus.PAID, OrderPaymentStatus.PAID)
+        val variants = createInventory(order, sales = 1)
+        val orderId = requireNotNull(order.id)
+        val intentId = requireNotNull(order.paymentIntentId)
+        val resource = Dispute().apply { id = "dp_chargeback"; paymentIntent = intentId }
+        val dispute = PaymentDisputeCase("dp_chargeback", "lost", order.totalAmount, "USD", "fraudulent", null)
+        `when`(stripeDisputeService.retrieve("dp_chargeback", intentId)).thenAnswer {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+            dispute
+        }
+
+        processWebhook(webhook("evt_chargeback_lost", "charge.dispute.closed", resource))
+        processWebhook(webhook("evt_chargeback_duplicate", "charge.dispute.updated", resource))
+        processWebhook(webhook("evt_paid_after_chargeback", "checkout.session.completed", checkoutSession(order)))
+        service.reconcileCancellation(orderId)
+
+        val closed = reload(orderId)
+        assertEquals(OrderStatus.CANCELLED, closed.status)
+        assertEquals(OrderPaymentStatus.CANCELLED, closed.paymentStatus)
+        assertEquals("STRIPE_CHARGEBACK_LOST", closed.cancelReason)
+        assertEquals(order.paidAt, closed.paidAt)
+        assertEquals(0, closed.refundedAmount.signum())
+        assertFalse(closed.paymentCancellationPending)
+        assertInventory(variants, stock = 6, sales = 0)
+        val audit = orderEvents(orderId).single { it.eventType == PaymentDisputeCase.EVENT_TYPE }
+        val recorded = assertNotNull(PaymentDisputeCase.decodeOrNull(audit.payload))
+        assertEquals(0, dispute.amount.compareTo(recorded.amount))
+        assertEquals(dispute.disputeId, recorded.disputeId)
+        assertEquals(dispute.providerStatus, recorded.providerStatus)
+        assertEquals(dispute.currency, recorded.currency)
+        assertEquals(dispute.reason, recorded.reason)
+        assertEquals(dispute.respondBy, recorded.respondBy)
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, audit.status)
+        assertEquals(setOf("CANCELLED", PaymentDisputeCase.EVENT_TYPE), orderEvents(orderId).map { it.eventType }.toSet())
+        verifyNoInteractions(coordinator)
+    }
 
     @Test
     fun `paid webhook persists order before SKU updates clear the persistence context`() {

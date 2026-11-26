@@ -17,6 +17,7 @@ import com.stripe.model.PaymentIntent
 import com.stripe.model.Refund
 import com.stripe.model.checkout.Session
 import com.stripe.net.RequestOptions
+import com.stripe.param.EventListParams
 import com.stripe.param.PaymentIntentCancelParams
 import com.stripe.param.PaymentIntentRetrieveParams
 import com.stripe.param.RefundCreateParams
@@ -41,10 +42,13 @@ import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.service.payMent.PaymentTransaction
 import top.foxball.shopmall.service.payMent.PaymentWebhookEvent
 import top.foxball.shopmall.service.payMent.PaymentWebhookRequest
+import tools.jackson.databind.json.JsonMapper
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.net.URI
+import java.security.MessageDigest
 import java.time.Instant
+import java.util.HexFormat
 
 /** Stripe Checkout 与项目支付契约之间的无状态适配器。 */
 @Service
@@ -65,6 +69,9 @@ class StripeService(
     override fun createPayment(request: PaymentCreateRequest): PaymentTransaction {
         val successUrl = requireNotNull(request.returnUrl) { "Stripe Checkout requires a success URL" }
         val cancelUrl = requireNotNull(request.cancelUrl) { "Stripe Checkout requires a cancel URL" }
+        require(request.amount.currency != "USD" || StripeUsdAmount.meetsMinimum(request.amount.value)) {
+            "Stripe USD Checkout requires a total of at least 0.50 USD"
+        }
         val minorAmount = toMinorUnit(request.amount)
 
         val params = SessionCreateParams.builder()
@@ -94,15 +101,29 @@ class StripeService(
                     .build(),
             )
             .apply {
-                request.expiresAt?.let { setExpiresAt(it.epochSecond) }
                 request.metadata.forEach(::putMetadata)
             }
-            .build()
+        val options = RequestOptions.builder().setIdempotencyKey(request.idempotencyKey).build()
         val session = stripeCall {
-            stripeClient.v1().checkout().sessions().create(
-                params,
-                RequestOptions.builder().setIdempotencyKey(request.idempotencyKey).build(),
-            )
+            val sessions = stripeClient.v1().checkout().sessions()
+            request.expiresAt?.let { params.setExpiresAt(it.epochSecond) }
+            try {
+                sessions.create(params.build(), options)
+            } catch (ex: IdempotencyException) {
+                if (request.expiresAt == null || ex.code == "idempotency_key_in_use" ||
+                    ex.stripeError?.message?.startsWith(IDEMPOTENCY_PARAMETER_MISMATCH) != true
+                ) throw ex
+                sessions.create(params.setExpiresAt(null).build(), options)
+            } catch (ex: InvalidRequestException) {
+                if (request.expiresAt == null || ex.statusCode != 400 ||
+                    ex.stripeError?.message != EXPIRY_TOO_SOON
+                ) throw ex
+                val keyDigest = MessageDigest.getInstance("SHA-256").digest(request.idempotencyKey.toByteArray())
+                val recoveryOptions = RequestOptions.builder()
+                    .setIdempotencyKey("stripe-checkout-expiry-recovery:${HexFormat.of().formatHex(keyDigest)}")
+                    .build()
+                sessions.create(params.setExpiresAt(null).build(), recoveryOptions)
+            }
         }
         return session.toCheckoutTransaction(request.amount)
     }
@@ -192,6 +213,22 @@ class StripeService(
     fun retrieveCheckoutSession(sessionId: String): StripeCheckoutSession =
         stripeCall { stripeClient.v1().checkout().sessions().retrieve(sessionId) }.toCheckoutSession()
 
+    internal fun checkoutCompletedAt(session: StripeCheckoutSession, completedEventId: String?): Instant? = stripeCall {
+        if (completedEventId != null) {
+            val event = stripeClient.v1().events().retrieve(completedEventId)
+            check(event.id == completedEventId) { "Checkout completion event id mismatch" }
+            return@stripeCall checkNotNull(event.checkoutCompletionTime(session.id)) { "Checkout completion event mismatch" }
+        }
+        val created = session.createdAt ?: return@stripeCall null
+        stripeClient.v1().events().list(
+            EventListParams.builder()
+                .setType("checkout.session.completed")
+                .setCreated(EventListParams.Created.builder().setGte(created.epochSecond).build())
+                .setLimit(100L)
+                .build(),
+        ).autoPagingIterable().firstNotNullOfOrNull { it.checkoutCompletionTime(session.id) }
+    }
+
     /** 仅使仍处于 open 状态的 Checkout 会话失效，已完成或已过期的会话保持原状态。 */
     fun expireCheckoutSession(sessionId: String): StripeCheckoutSession {
         val session = stripeCall { stripeClient.v1().checkout().sessions().retrieve(sessionId) }
@@ -205,12 +242,11 @@ class StripeService(
 
     private fun Session.toCheckoutTransaction(amount: PaymentAmount): PaymentTransaction {
         val sessionId = requireNotNull(id) { "Stripe Checkout Session id is missing" }
-        val sessionUrl = requireNotNull(url) { "Stripe Checkout Session URL is missing" }
         return PaymentTransaction(
             providerPaymentId = paymentIntent,
             amount = amount,
             status = checkoutStatus(status, paymentStatus),
-            clientAction = PaymentClientAction.Redirect(URI(sessionUrl)),
+            clientAction = url?.let { PaymentClientAction.Redirect(URI(it)) } ?: PaymentClientAction.None,
             checkoutReference = sessionId,
             rawStatus = status,
             expiresAt = expiresAt?.let(Instant::ofEpochSecond),
@@ -226,7 +262,18 @@ class StripeService(
         paymentStatus = paymentStatus,
         amount = amountTotal?.let { paymentAmount(it, currency) },
         collectionStatus = checkoutStatus(status, paymentStatus),
+        createdAt = created?.let(Instant::ofEpochSecond),
     )
+
+    private fun Event.checkoutCompletionTime(sessionId: String): Instant? {
+        if (type != "checkout.session.completed" || data == null) return null
+        val session = mapper.readTree(dataObjectDeserializer.rawJson)
+        if (session.path("object").asString(null) != "checkout.session" ||
+            session.path("id").asString(null) != sessionId ||
+            session.path("status").asString(null) != "complete"
+        ) return null
+        return created?.let(Instant::ofEpochSecond)
+    }
 
     private fun PaymentIntent.toPaymentTransaction(): PaymentTransaction = PaymentTransaction(
         providerPaymentId = requireNotNull(id) { "Stripe PaymentIntent id is missing" },
@@ -362,7 +409,11 @@ class StripeService(
 
     private companion object {
         const val MINOR_UNIT_SCALE = 2
+        const val IDEMPOTENCY_PARAMETER_MISMATCH =
+            "Keys for idempotent requests can only be used with the same parameters"
+        const val EXPIRY_TOO_SOON = "The `expires_at` timestamp must be at least 30 minutes from Checkout Session creation."
         val SUPPORTED_CURRENCIES = setOf("USD", "EUR")
+        val mapper = JsonMapper()
     }
 
     /** URI 会转义 Checkout 占位符；向 Stripe 发送参数前恢复它要求的字面量。 */
@@ -410,6 +461,7 @@ data class StripeCheckoutSession(
     val paymentStatus: String? = null,
     val amount: PaymentAmount? = null,
     val collectionStatus: PaymentStatus = PaymentStatus.UNKNOWN,
+    val createdAt: Instant? = null,
 )
 
 data class StripeRefundDetails(

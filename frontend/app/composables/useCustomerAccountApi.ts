@@ -45,6 +45,7 @@ export interface CustomerRequestError {
 export interface CustomerRequestDetails {
   status: number
   message: string
+  error?: string
   retryAfterSeconds: number | null
   transportFailure: boolean
 }
@@ -53,14 +54,16 @@ export function customerRequestDetails(
   error: unknown,
   fallback = 'Something went wrong. Please try again.'
 ): CustomerRequestDetails {
-  const value = error as CustomerRequestError
-  const payload = value.data ?? value.response?._data
-  const status = Number(payload?.status ?? value.response?.status ?? value.statusCode ?? value.status)
+  const value = error as CustomerRequestError | null | undefined
+  const payload = value?.data ?? value?.response?._data
+  const status = Number(payload?.status ?? value?.response?.status ?? value?.statusCode ?? value?.status)
   const retryAfterSeconds = Number(payload?.retry_after)
+  const code = (payload?.data as { error?: unknown } | null | undefined)?.error
 
   return {
     status: Number.isFinite(status) && status > 0 ? status : 500,
-    message: payload?.message ?? value.statusMessage ?? value.message ?? fallback,
+    message: payload?.message ?? value?.statusMessage ?? value?.message ?? fallback,
+    error: typeof code === 'string' ? code : undefined,
     retryAfterSeconds: Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0
       ? Math.ceil(retryAfterSeconds)
       : null,

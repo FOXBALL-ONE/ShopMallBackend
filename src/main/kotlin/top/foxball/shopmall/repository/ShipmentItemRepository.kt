@@ -28,7 +28,9 @@ interface ShipmentItemRepository : JpaRepository<ShipmentItem, Long> {
 
     @Query(
         "select i.orderItemId as orderItemId, sum(i.quantity) as allocatedQuantity " +
-            "from ShipmentItem i where i.orderItemId in :ids and i.allocationStatus = :status " +
+            "from ShipmentItem i join i.shipment s where i.orderItemId in :ids and " +
+            "(i.allocationStatus = :status or s.shippedAt is not null or s.deliveredAt is not null or " +
+            "s.status in ('IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED')) " +
             "group by i.orderItemId",
     )
     fun findActiveAllocations(
@@ -37,8 +39,9 @@ interface ShipmentItemRepository : JpaRepository<ShipmentItem, Long> {
     ): List<ActiveOrderItemAllocation>
 
     @Query(
-        "select count(i) from ShipmentItem i where i.orderItemId in :ids " +
-            "and i.allocationStatus = :status",
+        "select count(i) from ShipmentItem i join i.shipment s where i.orderItemId in :ids and " +
+            "(i.allocationStatus = :status or s.shippedAt is not null or s.deliveredAt is not null or " +
+            "s.status in ('IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED'))",
     )
     fun countActiveAllocations(
         @Param("ids") ids: Collection<Long>,

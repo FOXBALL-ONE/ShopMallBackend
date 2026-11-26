@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { customerCheckoutTarget, customerPaymentDeadline, customerQuoteMatches, shouldRequoteOrder } from '../app/utils/customer-payment.ts'
+import { orderPaymentMessages } from '../app/i18n/order-payment.ts'
+import { classifyOrderSubmissionFailure, customerCheckoutTarget, customerPaymentDeadline, customerQuoteMatches } from '../app/utils/customer-payment.ts'
 
 const order = { order_no: 'ORDER-1', currency: 'CNY', payment_provider: 'alipay' }
 const now = Date.parse('2026-11-22T04:00:00Z')
@@ -43,9 +44,31 @@ test('无偏移的报价到期时间使用 UTC；报价必须覆盖请求的 SKU
   assert.equal(customerQuoteMatches(quote, input, now + 300_000), false)
 })
 
-test('仅在服务端明确拒绝报价时解除幂等重试锁', () => {
-  assert.equal(shouldRequoteOrder(409, '结账报价已失效或不再适用，请刷新报价并重新确认'), true)
-  assert.equal(shouldRequoteOrder(409, '上一次下单请求仍在处理中，请稍后重试'), false)
-  assert.equal(shouldRequoteOrder(409, '幂等键已用于不同请求'), false)
-  assert.equal(shouldRequoteOrder(409, 'Unknown conflict'), false)
+test('下单恢复根据错误码判断，兼容旧响应并保守处理未知结果', () => {
+  const classify = (status, fields = {}) => classifyOrderSubmissionFailure({
+    status, message: 'Localised detail', retryAfterSeconds: null, transportFailure: false, ...fields,
+  })
+  assert.equal(classify(409, { error: 'ORDER_REQUEST_PROCESSING' }), 'processing')
+  assert.equal(classify(409, { error: 'IDEMPOTENCY_KEY_MISMATCH', retryAfterSeconds: 1 }), 'conflict')
+  assert.equal(classify(409, { error: 'CHECKOUT_QUOTE_INVALID' }), 'quote-invalid')
+  assert.equal(classify(403, { error: 'ORDER_IDEMPOTENCY_KEY_INVALID' }), 'key-invalid')
+  assert.equal(classify(429, { error: 'ORDER_WINDOW_LIMIT', retryAfterSeconds: 20 }), 'window-limit')
+  assert.equal(classify(409, { message: '幂等键已用于不同请求' }), 'conflict')
+  assert.equal(classify(409, { message: '结账报价已失效或不再适用，请刷新报价并重新确认' }), 'quote-invalid')
+  assert.equal(classify(409, { retryAfterSeconds: 1 }), 'processing')
+  assert.equal(classify(409, { message: '距上次下单不足 5 分钟，请稍后再试' }), 'window-limit')
+  assert.equal(classify(403, { message: '幂等键无效或不属于当前用户' }), 'key-invalid')
+  assert.equal(classify(403), 'rejected')
+  assert.equal(classify(409, { message: '下单幂等键冲突，请重试查询原订单' }), 'unknown')
+  assert.equal(classify(503, { error: 'IDEMPOTENCY_KEY_MISMATCH' }), 'unknown')
+  assert.equal(classify(403, { error: 'ORDER_IDEMPOTENCY_KEY_INVALID', transportFailure: true }), 'unknown')
+})
+
+test('结账恢复提示覆盖顾客端三个语种', () => {
+  assert.deepEqual(Object.keys(orderPaymentMessages).sort(), ['en-US', 'ru-RU', 'zh-CN'])
+  for (const key of ['orderConflict', 'reviewNewQuote', 'orderProcessing', 'retryExisting', 'orderKeyInvalid', 'legacyOrderUnknown', 'viewOrders']) {
+    const labels = Object.values(orderPaymentMessages).map(locale => locale.customerPayment[key])
+    assert.ok(labels.every(label => typeof label === 'string' && label.trim()), key)
+    assert.equal(new Set(labels).size, labels.length, key)
+  }
 })

@@ -9,6 +9,8 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.util.Currency
 
+internal const val STRIPE_CHARGEBACK_LOST = "STRIPE_CHARGEBACK_LOST"
+
 @Service
 class StripeDisputeService(private val client: StripeClient, private val clock: Clock) {
     fun retrieve(disputeId: String, paymentIntentId: String): PaymentDisputeCase {

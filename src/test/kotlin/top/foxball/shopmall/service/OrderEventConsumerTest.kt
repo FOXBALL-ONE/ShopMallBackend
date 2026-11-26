@@ -1,13 +1,18 @@
 package top.foxball.shopmall.service
 
+import io.lettuce.core.RedisCommandExecutionException
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers
 import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.Range
 import org.springframework.data.redis.connection.RedisStreamCommands
+import org.springframework.data.redis.connection.lettuce.LettuceExceptionConverter
 import org.springframework.data.redis.connection.stream.Consumer
 import org.springframework.data.redis.connection.stream.MapRecord
 import org.springframework.data.redis.connection.stream.ReadOffset
@@ -19,6 +24,7 @@ import org.springframework.data.redis.core.StringRedisTemplate
 import top.foxball.shopmall.config.OrderProperties
 import top.foxball.shopmall.service.impl.OrderEventConsumer
 import top.foxball.shopmall.service.impl.OutboxMessageHandler
+import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -28,6 +34,9 @@ class OrderEventConsumerTest {
     private val operations = mock(StreamOperations::class.java) as StreamOperations<String, String, String>
     private val handler = mock(OutboxMessageHandler::class.java)
     private val consumer = OrderEventConsumer(redis, handler, OrderProperties())
+    private val missingGroup = LettuceExceptionConverter().convert(
+        RedisCommandExecutionException("NOGROUP No such key or consumer group"),
+    )
 
     @Test
     fun `new consumer group starts before existing stream records`() {
@@ -50,6 +59,75 @@ class OrderEventConsumerTest {
         )
         assertEquals("0-0", offset.value.offset)
         verify(operations).delete("order:events", bootstrapId)
+    }
+
+    @Test
+    fun `existing consumer group resumes stream processing after a wrapped BUSYGROUP error`() {
+        val record = streamRecord(mapOf("outboxId" to "44", "aggregateType" to "PAYMENT", "eventType" to "STRIPE_WEBHOOK"))
+        val bootstrapId = RecordId.of("4-0")
+        `when`(operations.add("order:events", mapOf("bootstrap" to "true"))).thenReturn(bootstrapId)
+        `when`(operations.createGroup("order:events", ReadOffset.from("0-0"), "order-consumer-group"))
+            .thenThrow(LettuceExceptionConverter().convert(
+                RedisCommandExecutionException("BUSYGROUP Consumer Group name already exists"),
+            ))
+
+        consumer.poll()
+
+        verify(operations).delete("order:events", bootstrapId)
+        verify(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `unrelated group creation error prevents reads and retries initialization on the next poll`() {
+        val record = streamRecord(mapOf("outboxId" to "44"))
+        val bootstrapId = RecordId.of("4-0")
+        `when`(operations.add("order:events", mapOf("bootstrap" to "true"))).thenReturn(bootstrapId)
+        `when`(operations.createGroup("order:events", ReadOffset.from("0-0"), "order-consumer-group"))
+            .thenThrow(LettuceExceptionConverter().convert(
+                RedisCommandExecutionException("NOPERM Cannot create group for stream BUSYGROUP"),
+            ))
+            .thenReturn("OK")
+
+        consumer.poll()
+
+        verify(operations).delete("order:events", bootstrapId)
+        verifyNoInteractions(handler)
+
+        consumer.poll()
+
+        verify(handler).handle(44, "", 0, "")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `poll recreates a group lost after a wrapped NOGROUP read failure`() {
+        val record = streamRecord(mapOf("outboxId" to "44"))
+        `when`(readEntries()).thenReturn(emptyList()).thenThrow(missingGroup).thenReturn(listOf(record))
+
+        consumer.poll()
+        consumer.poll()
+        consumer.poll()
+
+        verify(operations, times(2)).createGroup("order:events", ReadOffset.from("0-0"), "order-consumer-group")
+        verify(handler).handle(44, "", 0, "")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `poll recreates a group lost during pending entry reclaim`() {
+        val record = streamRecord(mapOf("outboxId" to "44"))
+        `when`(readEntries()).thenReturn(emptyList()).thenReturn(listOf(record))
+        `when`(operations.pending("order:events", "order-consumer-group", Range.unbounded<String>(), 100, Duration.ofSeconds(60)))
+            .thenThrow(missingGroup)
+
+        consumer.poll()
+        consumer.reclaimPending()
+        consumer.poll()
+
+        verify(operations, times(2)).createGroup("order:events", ReadOffset.from("0-0"), "order-consumer-group")
+        verify(handler).handle(44, "", 0, "")
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
     @Test
@@ -125,13 +203,13 @@ class OrderEventConsumerTest {
     private fun streamRecord(values: Map<String, String>): MapRecord<String, String, String> {
         val record = MapRecord.create("order:events", values).withId(RecordId.of("3-0"))
         `when`(redis.opsForStream<String, String>()).thenReturn(operations)
-        `when`(
-            operations.read(
-                ArgumentMatchers.any(Consumer::class.java),
-                ArgumentMatchers.any(StreamReadOptions::class.java),
-                ArgumentMatchers.any<StreamOffset<String>>(),
-            ),
-        ).thenReturn(listOf(record))
+        `when`(readEntries()).thenReturn(listOf(record))
         return record
     }
+
+    private fun readEntries() = operations.read(
+        ArgumentMatchers.any(Consumer::class.java),
+        ArgumentMatchers.any(StreamReadOptions::class.java),
+        ArgumentMatchers.any<StreamOffset<String>>(),
+    )
 }

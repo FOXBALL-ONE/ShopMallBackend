@@ -17,7 +17,7 @@ import {
   useCustomerAccountApi
 } from '~/composables/useCustomerAccountApi'
 import { customerCanPayOrder, customerPaymentResultState, formatAddressLine, parseProductSnapshot } from '~/utils/customer-display'
-import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteMatches, isMobilePaymentDevice, openCustomerPaymentTab, shouldRequoteOrder } from '~/utils/customer-payment'
+import { classifyOrderSubmissionFailure, customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteMatches, isMobilePaymentDevice, openCustomerPaymentTab } from '~/utils/customer-payment'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -53,6 +53,8 @@ const selectedAddressId = ref('')
 const clientMessage = ref('')
 const pendingOrder = ref<CustomerOrder | null>(null)
 const pendingSubmission = ref<OrderCheckoutSessionContext | null>(null)
+const submissionState = ref<'processing' | 'unknown'>('unknown')
+const hasOrderConflict = ref(false)
 const selectedCurrency = ref<CheckoutCurrency>('USD')
 const mobile = ref(false)
 const quote = ref<CustomerOrderQuote | null>(null)
@@ -70,13 +72,15 @@ const retryAvailableAt = ref<number | null>(null)
 const now = ref(Date.now())
 let clockTimer: ReturnType<typeof setInterval> | null = null
 let quoteRequest = 0
+let accountRevision = 0
 
+const checkoutCustomerId = computed(() => session.isAuthenticated.value ? session.userId.value : null)
 const cartItems = computed(() => customerCart.selectedItems.value)
 const hasUnavailableItems = computed(() => cartItems.value.some(item => !item.purchasable || item.stock <= 0 || item.quantity > item.stock))
-const exceedsOrderLineLimit = computed(() => !pendingOrder.value && cartItems.value.length > 10)
+const exceedsOrderLineLimit = computed(() => !pendingOrder.value && !pendingSubmission.value && cartItems.value.length > 10)
 const selectedAddress = computed(() => addresses.value.find(address => address.id === selectedAddressId.value) || null)
 const quoteInput = computed<CustomerQuoteInput | null>(() => {
-  if (isLoading.value || preparationFailed.value || pendingOrder.value || pendingSubmission.value || !selectedAddress.value
+  if (isLoading.value || preparationFailed.value || pendingOrder.value || pendingSubmission.value || hasOrderConflict.value || !selectedAddress.value
     || !cartItems.value.length || hasUnavailableItems.value || exceedsOrderLineLimit.value) return null
   return {
     variant_ids: cartItems.value.map(item => item.variant_id),
@@ -119,6 +123,22 @@ const lines = computed<CheckoutLine[]>(() => {
         quantity: item.quantity,
         lineTotal: item.line_total,
         unitPrice: item.unit_price
+      }
+    })
+  }
+
+  if (pendingSubmission.value) {
+    return (pendingSubmission.value.submission?.quote.items ?? []).map(quoted => {
+      const item = customerCart.items.value.find(item => item.variant_id === quoted.variant_id)
+      return {
+        key: `quote-${quoted.variant_id}`,
+        name: item?.name ?? `#${quoted.variant_id}`,
+        detail: (item ? [item.color, item.size || item.top_size, item.bottom_size].filter(Boolean).join(' / ') : '')
+          || t('checkoutPage.pieceFallback'),
+        image: item?.primary_image ?? null,
+        quantity: quoted.quantity,
+        lineTotal: quoted.line_total,
+        unitPrice: quoted.unit_price
       }
     })
   }
@@ -226,8 +246,30 @@ watch(now, (time) => {
   void refreshQuote()
 })
 
+watch(checkoutCustomerId, () => {
+  accountRevision += 1
+  quoteRequest += 1
+  addresses.value = []
+  selectedAddressId.value = ''
+  clientMessage.value = ''
+  selectedCurrency.value = 'USD'
+  pendingOrder.value = null
+  pendingSubmission.value = null
+  submissionState.value = 'unknown'
+  hasOrderConflict.value = false
+  availableOptions.value = []
+  quote.value = null
+  quoteNeedsReview.value = false
+  retryAvailableAt.value = null
+  hasOpenedPayment.value = false
+  void loadCheckout()
+}, { flush: 'sync' })
+
 async function loadCheckout() {
+  const revision = accountRevision
   const userId = await session.requireSignIn()
+  if (revision !== accountRevision) return
+  requestError.value = ''
   if (!userId) {
     isLoading.value = false
     return
@@ -235,18 +277,19 @@ async function loadCheckout() {
 
   isLoading.value = true
   preparationFailed.value = false
-  requestError.value = ''
   try {
     const [, addressResult] = await Promise.all([
       customerCart.refresh(true),
       api.getAddresses()
     ])
+    if (revision !== accountRevision) return
     addresses.value = addressResult.list
     selectedAddressId.value = addressResult.list.find(address => address.is_default)?.id || addressResult.list[0]?.id || ''
 
     const storedContext = checkoutSession.read()
     if (storedContext?.orderNo) {
       const order = await api.getOrder(storedContext.orderNo)
+      if (revision !== accountRevision) return
       if (order.payment_cancellation_pending) {
         pendingOrder.value = order
       } else if (order.status === 'CANCELLED' || order.status === 'DELETED') {
@@ -259,24 +302,40 @@ async function loadCheckout() {
       } else {
         checkoutSession.clear(order.order_no)
       }
-    } else if (storedContext?.submission) {
+    } else if (storedContext) {
       pendingSubmission.value = storedContext
-      const input = storedContext.submission.input
-      selectedCurrency.value = storedContext.submission.quote.currency
-      selectedAddressId.value = input.address_id
-      clientMessage.value = input.client_message ?? ''
+      if (storedContext.submission) {
+        const { input, quote } = storedContext.submission
+        selectedCurrency.value = quote.currency
+        selectedAddressId.value = input.address_id
+        clientMessage.value = input.client_message ?? ''
+      }
+    }
+    const savedRetry = storedContext?.retryAvailableAt
+    if ((pendingOrder.value || pendingSubmission.value) && typeof savedRetry === 'number' && Number.isFinite(savedRetry)) {
+      now.value = Date.now()
+      if (savedRetry > now.value) retryAvailableAt.value = savedRetry
     }
   } catch (error: unknown) {
+    if (revision !== accountRevision) return
     preparationFailed.value = true
     requestError.value = customerRequestMessage(error, t('checkoutPage.errors.prepare'))
   } finally {
-    isLoading.value = false
+    if (revision === accountRevision) isLoading.value = false
   }
+}
+
+function setRetryDelay(seconds: number) {
+  now.value = Date.now()
+  retryAvailableAt.value = now.value + seconds * 1000
+  const context = checkoutSession.read()
+  if (context) checkoutSession.write({ ...context, retryAvailableAt: retryAvailableAt.value })
 }
 
 async function openPaymentCheckout() {
   now.value = Date.now()
-  if (!canPay.value || import.meta.server) return
+  if (!canPay.value || !checkoutCustomerId.value || import.meta.server) return
+  const revision = accountRevision
 
   const paymentWindow = openCustomerPaymentTab()
   if (!paymentWindow) {
@@ -298,6 +357,7 @@ async function openPaymentCheckout() {
       if (!context?.submission) {
         const purchaseQuote = currentQuote.value
         const selection = quoteInput.value
+        const selectionKey = quoteInputKey.value
         if (!purchaseQuote || !selection) return
         checkoutSelection = customerCart.beginCheckout()
         const input: CustomerPlaceOrderInput = {
@@ -308,13 +368,14 @@ async function openPaymentCheckout() {
           currency: purchaseQuote.currency,
           quote_id: purchaseQuote.quote_id
         }
-          const issued = await api.issueOrderIdempotencyKey()
-        if (!customerCart.isCurrent(checkoutSelection)) return
-          if (!customerQuoteMatches(purchaseQuote, selection)) {
-            quoteNeedsReview.value = true
-            void refreshQuote()
-            return
-          }
+        const issued = await api.issueOrderIdempotencyKey()
+        if (revision !== accountRevision || !customerCart.isCurrent(checkoutSelection)) return
+        if (selectionKey !== quoteInputKey.value || currentQuote.value?.quote_id !== purchaseQuote.quote_id
+          || !customerQuoteMatches(purchaseQuote, selection)) {
+          quoteNeedsReview.value = true
+          void refreshQuote()
+          return
+        }
         context = {
           customerId: checkoutSelection.customerId!,
           idempotencyKey: issued.idempotency_key,
@@ -325,7 +386,7 @@ async function openPaymentCheckout() {
         checkoutSession.write(context)
       }
 
-      if (!context.submission || session.userId.value !== context.customerId) return
+      if (!context.submission || checkoutCustomerId.value !== context.customerId) return
       const orderInput = context.submission.input
       let uncertain = Boolean(pendingSubmission.value)
       pendingSubmission.value = context
@@ -335,33 +396,40 @@ async function openPaymentCheckout() {
           order = await api.placeOrder(orderInput, context.idempotencyKey)
           break
         } catch (error: unknown) {
-          if (session.userId.value !== context.customerId) return
+          if (revision !== accountRevision) return
           const failure = customerRequestDetails(error)
-          if (failure.transportFailure || failure.status >= 500) {
-            uncertain = true
-            if (attempt === 0 && session.userId.value === context.customerId) continue
-          }
+          const state = classifyOrderSubmissionFailure(failure)
+          const retryDelay = failure.retryAfterSeconds ?? 0
 
-          if (failure.status === 409 && failure.retryAfterSeconds) {
-            throw error
-          }
-          if (shouldRequoteOrder(failure.status, failure.message)) {
+          if (state === 'conflict' || state === 'quote-invalid' || state === 'key-invalid' || state === 'window-limit'
+            || (state === 'rejected' && !uncertain)) {
             pendingSubmission.value = null
             checkoutSession.clear()
+          }
+          if (state === 'conflict' || state === 'quote-invalid' || state === 'key-invalid') {
             quote.value = null
+            hasOrderConflict.value = state === 'conflict'
             quoteNeedsReview.value = true
+            if (state === 'key-invalid') requestError.value = t('customerPayment.orderKeyInvalid')
             return
           }
-          if (!uncertain && failure.status !== 409) {
-            pendingSubmission.value = null
-            checkoutSession.clear()
+          if (state === 'processing' || state === 'unknown') {
+            submissionState.value = state
+            if (retryDelay > 0) setRetryDelay(retryDelay)
+            if (state === 'unknown' && (failure.transportFailure || failure.status >= 500)
+              && attempt === 0 && retryDelay === 0) {
+              uncertain = true
+              continue
+            }
+            return
           }
+          submissionState.value = 'unknown'
           throw error
         }
       }
 
-      if (session.userId.value !== context.customerId) return
-      checkoutSession.write({ ...context, orderNo: order.order_no, submission: undefined })
+      if (revision !== accountRevision) return
+      checkoutSession.write({ ...context, orderNo: order.order_no, retryAvailableAt: undefined, submission: undefined })
       pendingOrder.value = order
       pendingSubmission.value = null
       quoteNeedsReview.value = false
@@ -379,6 +447,7 @@ async function openPaymentCheckout() {
     // Refresh an existing order before reopening checkout; an async payment may have
     // started in another tab while this page was left open.
     const payment = await api.getOrderPayment(order.order_no)
+    if (revision !== accountRevision) return
     order.status = payment.status
     order.payment_status = payment.payment_status
     order.expires_at = payment.expires_at
@@ -394,11 +463,13 @@ async function openPaymentCheckout() {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         checkout = await api.openOrderCheckout(order.order_no, mobile.value)
+        if (revision !== accountRevision) return
         break
       } catch (error: unknown) {
+        if (revision !== accountRevision) return
         checkoutError = error
         const failure = customerRequestDetails(error)
-        if (attempt === 0 && (failure.transportFailure || failure.status >= 500)) continue
+        if (attempt === 0 && !failure.retryAfterSeconds && (failure.transportFailure || failure.status >= 500)) continue
         break
       }
     }
@@ -406,6 +477,7 @@ async function openPaymentCheckout() {
     if (!checkout) {
       try {
         const payment = await api.getOrderPayment(order.order_no)
+        if (revision !== accountRevision) return
         if (!customerCanPayOrder(payment)) {
           if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(order.order_no)
           await navigateTo(`/orders/${encodeURIComponent(order.order_no)}/payment/result`)
@@ -427,13 +499,11 @@ async function openPaymentCheckout() {
       color: 'info'
     })
   } catch (error: unknown) {
+    if (revision !== accountRevision) return
     const failure = customerRequestDetails(error, t('checkoutPage.errors.open'))
     const retryDelay = failure.retryAfterSeconds ?? 0
     const hasRetryDelay = retryDelay > 0
-    if (hasRetryDelay) {
-      now.value = Date.now()
-      retryAvailableAt.value = now.value + retryDelay * 1000
-    }
+    if (hasRetryDelay) setRetryDelay(retryDelay)
     requestError.value = hasRetryDelay ? '' : failure.message
     toast.add({
       title: hasRetryDelay ? t('checkoutPage.errors.temporarilyUnavailable') : t('checkoutPage.errors.notOpened'),
@@ -454,6 +524,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  accountRevision += 1
   quoteRequest += 1
   if (clockTimer) clearInterval(clockTimer)
 })
@@ -497,9 +568,18 @@ onBeforeUnmount(() => {
           <button v-else type="button" :aria-label="t('checkoutPage.dismiss')" @click="requestError = ''"><UIcon name="i-lucide-x" /></button>
         </div>
 
-        <div v-if="retrySeconds > 0" class="checkout-notice waiting" role="status">
+        <div v-if="retrySeconds > 0 && !pendingSubmission" class="checkout-notice waiting" role="status">
           <UIcon name="i-lucide-hourglass" />
           <span><strong>{{ t('checkoutPage.rateLimitedTitle') }}</strong> {{ t('checkoutPage.rateLimitedCopy', { time: retryLabel }) }}</span>
+        </div>
+
+        <div v-if="hasOrderConflict" class="checkout-notice waiting" role="status">
+          <UIcon name="i-lucide-circle-alert" />
+          <span>{{ t('customerPayment.orderConflict') }}</span>
+          <div class="checkout-notice-actions">
+            <NuxtLink to="/account/orders">{{ t('customerPayment.viewOrders') }}</NuxtLink>
+            <button type="button" @click="hasOrderConflict = false">{{ t('customerPayment.reviewNewQuote') }}</button>
+          </div>
         </div>
 
         <div v-if="pendingOrder && (isPaymentProcessing || isCancellationPending)" class="checkout-notice waiting" role="status">
@@ -514,7 +594,11 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="pendingSubmission && !isSubmitting" class="checkout-notice waiting" role="status">
           <UIcon name="i-lucide-hourglass" />
-          <span>{{ t('customerPayment.retryExisting') }}</span>
+          <span v-if="!pendingSubmission.submission">{{ t('customerPayment.legacyOrderUnknown') }}</span>
+          <span v-else>
+            {{ t(submissionState === 'processing' ? 'customerPayment.orderProcessing' : 'customerPayment.retryExisting') }}
+            {{ retrySeconds > 0 ? t('checkoutPage.rateLimitedCopy', { time: retryLabel }) : '' }}
+          </span>
           <NuxtLink to="/account/orders">{{ t('customerPayment.viewOrders') }}</NuxtLink>
         </div>
 
@@ -649,7 +733,7 @@ onBeforeUnmount(() => {
           <div>{{ quoteError }} <button class="retry-quote" type="button" :disabled="isQuoting" @click="refreshQuote">{{ t('customerPayment.retryQuote') }}</button></div>
         </div>
 
-        <div v-if="hasUnavailableItems && !pendingOrder" class="summary-warning">
+        <div v-if="hasUnavailableItems && !pendingOrder && !pendingSubmission" class="summary-warning">
           <UIcon name="i-lucide-circle-alert" /> {{ t('checkoutPage.unavailable') }}
         </div>
         <div v-if="exceedsOrderLineLimit" class="summary-warning">
@@ -711,6 +795,8 @@ onBeforeUnmount(() => {
 .checkout-notice span { flex: 1; }
 .checkout-notice button { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; color: inherit; background: transparent; cursor: pointer; }
 .checkout-notice button .iconify { width: 14px; height: 14px; }
+.checkout-notice-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 0 0 auto; }
+.checkout-notice-actions button { width: auto; height: auto; text-align: start; text-decoration: underline; }
 .checkout-notice.error { border-color: rgba(157,54,67,.3); color: #8d3140; background: #fff2f2; }
 .checkout-notice.waiting { border-color: rgba(172,119,30,.32); color: #765116; background: #fff8e9; }
 .checkout-notice.reserved { border-color: rgba(45,93,80,.3); color: #285448; background: #eef7f3; }

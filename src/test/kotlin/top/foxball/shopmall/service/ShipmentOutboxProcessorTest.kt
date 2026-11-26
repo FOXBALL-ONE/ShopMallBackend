@@ -1,6 +1,8 @@
 package top.foxball.shopmall.service
 
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.springframework.transaction.PlatformTransactionManager
@@ -10,7 +12,9 @@ import org.springframework.transaction.support.SimpleTransactionStatus
 import top.foxball.shopmall.config.LogisticsProperties
 import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.OrderEntity
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
+import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
@@ -27,6 +31,7 @@ import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
+import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
@@ -34,6 +39,7 @@ import java.util.Optional
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 
 class ShipmentOutboxProcessorTest {
     private val orderRepository = mock(OrderRepository::class.java)
@@ -136,6 +142,139 @@ class ShipmentOutboxProcessorTest {
     }
 
     @Test
+    fun `administrator cancellation waits for the in flight label and retries against its tracking number`() {
+        val reason = "CUSTOMER_REQUEST"
+        val order = OrderEntity(id = 5, customerId = 1, status = OrderStatus.PAID)
+        val shipment = shipment(ShipmentStatus.LABEL_PENDING).apply { trackingNo = null }
+        `when`(orderRepository.lockById(5)).thenReturn(order)
+        `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        `when`(shipmentItemRepository.findAllByShipment_IdOrderById(10)).thenReturn(emptyList())
+        `when`(
+            shipmentRepository.markCancelledFromPending(10, ShipmentStatus.CANCEL_PENDING, ShipmentStatus.CANCELLED),
+        ).thenAnswer {
+            shipment.status = ShipmentStatus.CANCELLED
+            1
+        }
+        `when`(shipmentItemRepository.releaseAllocatedByShipmentId(10, clock.instant(), reason)).thenReturn(1)
+        carrier.beforeLabelResponse = {
+            shipment.status = ShipmentStatus.CANCEL_PENDING
+            shipment.cancelReason = reason
+            processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+            assertEquals(ShipmentStatus.CANCEL_PENDING, shipment.status)
+            assertEquals(emptyList(), carrier.cancelRequests)
+        }
+
+        processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+        assertEquals("TRACK-10", shipment.trackingNo)
+        verify(eventPublisher).publishInTx("SHIPMENT", 10, "SHIPMENT_CANCEL_REQUESTED", "{\"shipmentId\":10}")
+
+        carrier.cancelResult = CancelLabelResult.RETRYABLE_FAILURE
+        assertFailsWith<CarrierException> { processor.handle(10, "SHIPMENT_CANCEL_REQUESTED") }
+        assertEquals(ShipmentStatus.CANCEL_PENDING, shipment.status)
+        verify(shipmentItemRepository, never()).releaseAllocatedByShipmentId(10, clock.instant(), reason)
+        carrier.cancelResult = CancelLabelResult.CANCELLED_OR_NOT_FOUND
+        processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+        processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+
+        assertEquals(List(2) { CancelLabelRequest("S-10", "TRACK-10") }, carrier.cancelRequests)
+        assertEquals(ShipmentStatus.CANCELLED, shipment.status)
+        verify(shipmentItemRepository).releaseAllocatedByShipmentId(10, clock.instant(), reason)
+        verify(eventPublisher).publishInTx("SHIPMENT", 10, "SHIPMENT_CANCELLED", "{\"shipmentId\":10}")
+    }
+
+    @Test
+    fun `replaying label creation after dispatch never calls the carrier again`() {
+        val shipment = shipment(ShipmentStatus.IN_TRANSIT)
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        `when`(orderRepository.lockById(5)).thenReturn(
+            OrderEntity(id = 5, customerId = 1, status = OrderStatus.SHIPPED),
+        )
+
+        processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+
+        assertNull(carrier.lastLabelRequest)
+    }
+
+    @Test
+    fun `late label after Stripe chargeback is stored and cancelled with a new reference`() {
+        val pendingError = "全额拒付，待确认承运商面单已作废"
+        val order = OrderEntity(id = 5, customerId = 1, status = OrderStatus.PAID)
+        val shipment = shipment(ShipmentStatus.LABEL_PENDING).apply { trackingNo = null }
+        `when`(orderRepository.lockById(5)).thenReturn(order)
+        `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        `when`(shipmentItemRepository.findAllByShipment_IdOrderById(10)).thenReturn(emptyList())
+        `when`(
+            shipmentRepository.markCancelledFromPending(10, ShipmentStatus.CANCEL_PENDING, ShipmentStatus.CANCELLED),
+        ).thenAnswer {
+            shipment.status = ShipmentStatus.CANCELLED
+            1
+        }
+        `when`(shipmentItemRepository.releaseAllocatedByShipmentId(10, clock.instant(), STRIPE_CHARGEBACK_LOST))
+            .thenReturn(1, 0)
+        carrier.labelResponse = LabelResponse("https://carrier.test/label", "TRACK-10")
+        carrier.beforeLabelResponse = {
+            order.status = OrderStatus.CANCELLED
+            order.paymentStatus = OrderPaymentStatus.CANCELLED
+            shipment.status = ShipmentStatus.CANCEL_PENDING
+            shipment.cancelReason = STRIPE_CHARGEBACK_LOST
+            shipment.lastTrackError = pendingError
+            carrier.beforeLabelResponse = null
+            carrier.lastLabelRequest = null
+            processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+            assertNull(carrier.lastLabelRequest)
+            processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+            assertEquals(ShipmentStatus.CANCELLED, shipment.status)
+            assertNull(shipment.lastTrackError)
+        }
+
+        processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+
+        assertEquals(ShipmentStatus.CANCEL_PENDING, shipment.status)
+        assertEquals("TRACK-10", shipment.trackingNo)
+        assertEquals("https://carrier.test/label", shipment.carrierLabelUrl)
+        assertEquals(pendingError, shipment.lastTrackError)
+        verify(eventPublisher).publishInTx("SHIPMENT", 10, "SHIPMENT_CANCEL_REQUESTED", "{\"shipmentId\":10}")
+
+        processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+        processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+
+        assertEquals(
+            listOf(CancelLabelRequest("S-10", null), CancelLabelRequest("S-10", "TRACK-10", "cancel:S-10:TRACK-10")),
+            carrier.cancelRequests,
+        )
+        assertEquals(ShipmentStatus.CANCELLED, shipment.status)
+        assertNull(shipment.lastTrackError)
+        verify(eventPublisher, times(2)).publishInTx("SHIPMENT", 10, "SHIPMENT_CANCELLED", "{\"shipmentId\":10}")
+    }
+
+    @Test
+    fun `cancel response without tracking cannot close a Stripe chargeback shipment with a newly assigned tracking number`() {
+        val shipment = shipment(ShipmentStatus.CANCEL_PENDING).apply {
+            trackingNo = null
+            cancelReason = STRIPE_CHARGEBACK_LOST
+            lastTrackError = "全额拒付，待确认承运商面单已作废"
+        }
+        `when`(orderRepository.lockById(5)).thenReturn(OrderEntity(id = 5, customerId = 1, status = OrderStatus.CANCELLED))
+        `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        carrier.beforeCancelResponse = { shipment.trackingNo = "TRACK-10" }
+
+        processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+
+        assertEquals(listOf(CancelLabelRequest("S-10", null)), carrier.cancelRequests)
+        assertEquals(ShipmentStatus.CANCEL_PENDING, shipment.status)
+        assertEquals("全额拒付，待确认承运商面单已作废", shipment.lastTrackError)
+        verify(shipmentRepository, never())
+            .markCancelledFromPending(10, ShipmentStatus.CANCEL_PENDING, ShipmentStatus.CANCELLED)
+    }
+
+    @Test
     fun `successful remote cancellation releases allocation and publishes event`() {
         val shipment = shipment(ShipmentStatus.CANCEL_PENDING).apply { cancelReason = "CUSTOMER_REQUEST" }
         `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
@@ -193,13 +332,21 @@ class ShipmentOutboxProcessorTest {
         var labelResponse = LabelResponse(null, "TRACK-10")
         var cancelResult = CancelLabelResult.CANCELLED_OR_NOT_FOUND
         var lastLabelRequest: LabelRequest? = null
+        var beforeLabelResponse: (() -> Unit)? = null
+        var beforeCancelResponse: (() -> Unit)? = null
+        val cancelRequests = mutableListOf<CancelLabelRequest>()
 
         override fun createLabel(request: LabelRequest): LabelResponse {
             lastLabelRequest = request
+            beforeLabelResponse?.invoke()
             return labelResponse
         }
 
-        override fun cancelLabel(request: CancelLabelRequest): CancelLabelResult = cancelResult
+        override fun cancelLabel(request: CancelLabelRequest): CancelLabelResult {
+            cancelRequests += request
+            beforeCancelResponse?.invoke()
+            return cancelResult
+        }
 
         override fun queryTracking(trackingNo: String): List<TrackingEvent> = emptyList()
 
