@@ -17,7 +17,7 @@ import {
   useCustomerAccountApi
 } from '~/composables/useCustomerAccountApi'
 import { customerCanPayOrder, customerPaymentResultState, formatAddressLine, parseProductSnapshot } from '~/utils/customer-display'
-import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteMatches, isMobilePaymentDevice, shouldRequoteOrder } from '~/utils/customer-payment'
+import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteMatches, isMobilePaymentDevice, openCustomerPaymentTab, shouldRequoteOrder } from '~/utils/customer-payment'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -162,9 +162,11 @@ const payButtonLabel = computed(() => {
   if (retrySeconds.value > 0) return t('checkoutPage.retryIn', { time: retryLabel.value })
   if (pendingOrder.value) return t('customerPayment.continue', { provider: providerName.value })
   if (pendingSubmission.value) return t('customerPayment.retryOrder')
-  return currentQuote.value
-    ? t('customerPayment.confirmAmount', { amount: `${formatMoney(currentQuote.value.total_amount, currency.value)} ${currency.value}` })
-    : t('customerPayment.confirm')
+  if (!currentQuote.value) return t('customerPayment.confirm')
+  const amount = `${formatMoney(currentQuote.value.total_amount, currency.value)} ${currency.value}`
+  return provider.value === 'alipay'
+    ? t('customerPayment.payWithAmount', { provider: providerName.value, amount })
+    : t('customerPayment.confirmAmount', { amount })
 })
 
 const deadlineLabel = computed(() => {
@@ -276,16 +278,12 @@ async function openPaymentCheckout() {
   now.value = Date.now()
   if (!canPay.value || import.meta.server) return
 
-  const sameTab = mobile.value && provider.value === 'alipay'
-  const paymentWindow = sameTab ? null : window.open('/checkout/redirecting', '_blank')
-  if (!sameTab && !paymentWindow) {
+  const paymentWindow = openCustomerPaymentTab()
+  if (!paymentWindow) {
     requestError.value = t('checkoutPage.errors.popup')
     toast.add({ title: t('checkoutPage.errors.popupTitle'), description: requestError.value, color: 'warning' })
     return
   }
-  try {
-    if (paymentWindow) paymentWindow.opener = null
-  } catch {}
 
   isSubmitting.value = true
   requestError.value = ''
@@ -420,11 +418,7 @@ async function openPaymentCheckout() {
     }
     const target = customerCheckoutTarget(checkout, order)
     if (!target) throw new Error(t('checkoutPage.errors.invalidLink'))
-    if (sameTab) {
-      window.location.assign(target)
-      return
-    }
-    if (!paymentWindow || paymentWindow.closed) throw new Error(t('checkoutPage.errors.popup'))
+    if (paymentWindow.closed) throw new Error(t('checkoutPage.errors.popup'))
     paymentWindow.location.replace(target)
     hasOpenedPayment.value = true
     toast.add({
@@ -447,7 +441,7 @@ async function openPaymentCheckout() {
       color: hasRetryDelay ? 'warning' : 'error'
     })
   } finally {
-    if (!hasOpenedPayment.value && paymentWindow && !paymentWindow.closed) paymentWindow.close()
+    if (!hasOpenedPayment.value && !paymentWindow.closed) paymentWindow.close()
     if (checkoutSelection) customerCart.endCheckout(checkoutSelection)
     isSubmitting.value = false
   }

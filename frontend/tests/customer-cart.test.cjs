@@ -95,8 +95,16 @@ function harness(api, mobile = false) {
   let context = null
   const notices = []
   const redirects = []
+  const openedTabs = []
+  const browserWindow = {
+    open(url, target) {
+      openedTabs.push([url, target])
+      return { closed: false, close() { this.closed = true }, location: { replace: target => redirects.push(target) } }
+    },
+  }
+  const browserPayment = execute('utils/customer-payment.ts', { URL, window: browserWindow })
   return {
-    cart, session, notices, redirects,
+    cart, session, notices, redirects, openedTabs,
     setCheckoutContext(value) { context = value },
     anotherCart(otherSession = session) {
       sessionForCart = otherSession
@@ -132,10 +140,7 @@ function harness(api, mobile = false) {
         }),
         useToast: () => ({ add: notice => notices.push(notice) }),
         navigateTo: async () => {},
-        window: {
-          open: () => ({ closed: false, close() { this.closed = true }, location: { replace: target => redirects.push(target) } }),
-          location: { assign: target => redirects.push(target) },
-        },
+        window: browserWindow,
         URL,
       }, {
         '~/composables/useCustomerAccountApi': {
@@ -147,7 +152,7 @@ function harness(api, mobile = false) {
           }),
         },
         '~/utils/customer-display': display,
-        '~/utils/customer-payment': { ...customerPayment, isMobilePaymentDevice: () => mobile },
+        '~/utils/customer-payment': { ...browserPayment, isMobilePaymentDevice: () => mobile },
       }, '\nmobile.value = isMobilePaymentDevice(); export const probe = { loadCheckout, openPaymentCheckout, canPay, selectedCurrency, currentQuote, lines, quoteNeedsReview };').probe
     },
   }
@@ -407,7 +412,7 @@ test('checkout cannot create a replacement order when the existing order could n
   assert.equal(quotes, 0)
 })
 
-test('mobile retry uses an existing Alipay order without creating or quoting another order', async () => {
+test('mobile retry opens the existing Alipay order in a new tab', async () => {
   const order = {
     order_no: 'CNY-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT',
     currency: 'CNY', payment_provider: 'alipay', items: [], expires_at: new Date(Date.now() + 300_000).toISOString(),
@@ -420,6 +425,7 @@ test('mobile retry uses an existing Alipay order without creating or quoting ano
     getOrderPayment: async () => order,
     quoteOrder: async () => { throw new Error('Existing orders should not be quoted') },
     openOrderCheckout: async (orderNo, mobile) => {
+      assert.deepEqual(h.openedTabs, [['/checkout/redirecting', '_blank']])
       requestedCheckouts.push([orderNo, mobile])
       return { ...order, checkout_url: 'https://openapi.alipay.com/gateway.do?out_trade_no=CNY-order' }
     },

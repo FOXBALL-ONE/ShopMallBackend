@@ -13,6 +13,19 @@ export function isMobilePaymentDevice() {
   )
 }
 
+export function openCustomerPaymentTab() {
+  const tab = window.open('/checkout/redirecting', '_blank')
+  if (!tab) return null
+
+  try {
+    tab.opener = null
+    return tab
+  } catch {
+    tab.close()
+    return null
+  }
+}
+
 export function customerPaymentDeadline(value: string | null | undefined) {
   if (!value) return Number.NaN
   return Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`)

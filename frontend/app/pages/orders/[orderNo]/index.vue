@@ -22,7 +22,7 @@ import {
   parseProductSnapshot
 } from '~/utils/customer-display'
 import { useStorefrontI18n } from '~/composables/useStorefrontI18n'
-import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, isMobilePaymentDevice } from '~/utils/customer-payment'
+import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, isMobilePaymentDevice, openCustomerPaymentTab } from '~/utils/customer-payment'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -323,15 +323,11 @@ async function openPaymentCheckout() {
 
   const activeOrder = order.value
   const mobile = isMobilePaymentDevice()
-  const sameTab = mobile && customerOrderPaymentProvider(activeOrder) === 'alipay'
-  const paymentWindow = sameTab ? null : window.open('/checkout/redirecting', '_blank')
-  if (!sameTab && !paymentWindow) {
+  const paymentWindow = openCustomerPaymentTab()
+  if (!paymentWindow) {
     requestError.value = t('orderDetail.errors.popup')
     return
   }
-  try {
-    if (paymentWindow) paymentWindow.opener = null
-  } catch {}
 
   isOpeningPayment.value = true
   requestError.value = ''
@@ -342,7 +338,7 @@ async function openPaymentCheckout() {
     activeOrder.expires_at = payment.expires_at
     activeOrder.payment_cancellation_pending = payment.payment_cancellation_pending
     if (!customerCanPayOrder(payment) || !(customerPaymentDeadline(payment.expires_at) > Date.now())) {
-      if (paymentWindow && !paymentWindow.closed) paymentWindow.close()
+      if (!paymentWindow.closed) paymentWindow.close()
       if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(activeOrder.order_no)
       await navigateTo(`/orders/${encodeURIComponent(activeOrder.order_no)}/payment/result`)
       return
@@ -350,11 +346,7 @@ async function openPaymentCheckout() {
     const checkout = await api.openOrderCheckout(activeOrder.order_no, mobile)
     const target = customerCheckoutTarget(checkout, activeOrder)
     if (!target) throw new Error(t('orderDetail.errors.invalidLink'))
-    if (sameTab) {
-      window.location.assign(target)
-      return
-    }
-    if (!paymentWindow || paymentWindow.closed) throw new Error(t('orderDetail.errors.popup'))
+    if (paymentWindow.closed) throw new Error(t('orderDetail.errors.popup'))
     paymentWindow.location.replace(target)
     toast.add({
       title: t('customerPayment.opened', { provider: providerName.value }),
@@ -362,8 +354,8 @@ async function openPaymentCheckout() {
       color: 'info'
     })
   } catch (error: unknown) {
-    if (paymentWindow && !paymentWindow.closed) paymentWindow.close()
-    const failure = customerRequestDetails(error, t('orderDetail.errors.checkout'))
+    if (!paymentWindow.closed) paymentWindow.close()
+    const failure = customerRequestDetails(error, t('checkoutPage.errors.open'))
     try {
       const payment = await api.getOrderPayment(activeOrder.order_no)
       if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(activeOrder.order_no)
