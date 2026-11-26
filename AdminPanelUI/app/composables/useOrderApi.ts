@@ -14,13 +14,13 @@ import type {
 
 export const ORDER_STATUS_OPTIONS: Array<{ label: string; value: OrderStatus }> = [
     {label: "待付款", value: "PENDING_PAYMENT"},
-    {label: "已支付 / 待发货", value: "PAID"},
+    {label: "已付款", value: "PAID"},
     {label: "退款中", value: "REFUNDING"},
     {label: "因退款作废", value: "REFUNDED"},
     {label: "已发货", value: "SHIPPED"},
     {label: "已送达", value: "DELIVERED"},
-    {label: "已完成", value: "COMPLETED"},
-    {label: "已取消 / 已退款", value: "CANCELLED"},
+    {label: "已结单", value: "COMPLETED"},
+    {label: "已取消", value: "CANCELLED"},
     {label: "已删除", value: "DELETED"},
 ];
 

@@ -28,8 +28,10 @@ import top.foxball.shopmall.logistics.LabelRequest
 import top.foxball.shopmall.logistics.LabelResponse
 import top.foxball.shopmall.logistics.TrackingEvent
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
+import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.time.Clock
@@ -46,6 +48,8 @@ class ShipmentOutboxProcessorTest {
     private val shipmentRepository = mock(ShipmentRepository::class.java)
     private val shipmentItemRepository = mock(ShipmentItemRepository::class.java)
     private val eventPublisher = mock(DomainEventPublisher::class.java)
+    private val stripeWebhookEvents = mock(StripeWebhookEventRepository::class.java)
+    private val outboxEvents = mock(OutboxEventRepository::class.java)
     private val carrier = TestCarrier()
     private val carrierRegistry = CarrierRegistry(listOf(carrier), LogisticsProperties())
     private val clock = Clock.fixed(Instant.parse("2026-07-25T08:00:00Z"), ZoneOffset.UTC)
@@ -63,6 +67,8 @@ class ShipmentOutboxProcessorTest {
         shipmentItemRepository,
         carrierRegistry,
         eventPublisher,
+        stripeWebhookEvents,
+        outboxEvents,
         transactionManager,
         clock,
     )
@@ -82,7 +88,7 @@ class ShipmentOutboxProcessorTest {
         `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
         `when`(shipmentItemRepository.findAllByShipment_IdOrderById(10)).thenReturn(listOf(item))
         `when`(orderRepository.lockById(5)).thenReturn(
-            OrderEntity(id = 5, customerId = 1, status = top.foxball.shopmall.entity.jdbc.OrderStatus.PAID),
+            OrderEntity(id = 5, customerId = 1, status = OrderStatus.PAID, paymentIntentId = "pi_remote_label"),
         )
         // 条件 UPDATE 命中（DB 层 LABEL_PENDING → LABEL_CREATED）；mock 返回 1 表示推进成功。
         `when`(

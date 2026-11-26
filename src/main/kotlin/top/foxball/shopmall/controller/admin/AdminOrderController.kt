@@ -57,6 +57,7 @@ class AdminOrderController(
         @RequestParam("customer_id", required = false) @Min(1) customerId: Long?,
         @RequestParam("customer_username", required = false) @Size(max = 50) customerUsername: String?,
         @RequestParam("order_no", required = false) @Size(max = 32) orderNo: String?,
+        @RequestParam("fulfillment_pending", required = false, defaultValue = "false") fulfillmentPending: Boolean = false,
     ): ResponseEntity<Response> {
         data class OrderData(
             val id: Long,
@@ -69,6 +70,14 @@ class AdminOrderController(
             val status: String,
             @param:JsonProperty("payment_status")
             val paymentStatus: String,
+            @param:JsonProperty("fulfillment_pending")
+            val fulfillmentPending: Boolean,
+            @param:JsonProperty("can_delete")
+            val canDelete: Boolean,
+            @param:JsonProperty("can_permanently_delete")
+            val canPermanentlyDelete: Boolean,
+            @param:JsonProperty("deletion_block_reason")
+            val deletionBlockReason: String?,
             @param:JsonProperty("payment_provider")
             val paymentProvider: String,
             @param:JsonProperty("total_amount")
@@ -93,7 +102,7 @@ class AdminOrderController(
         } ?: customerId
         val pagedData = orderService.listAdmin(
             adminId,
-            AdminOrderQuery(page - 1, pageSize, status, resolvedCustomerId, orderNo),
+            AdminOrderQuery(page - 1, pageSize, status, resolvedCustomerId, orderNo, fulfillmentPending),
         )
         val customerUsernames = userService.getUsernamesByIds(
             pagedData.content.map { it.order.customerId }.distinct(),
@@ -107,6 +116,10 @@ class AdminOrderController(
                 customerUsername = requireNotNull(customerUsernames[order.customerId]) { "订单客户不存在" },
                 status = order.status.name,
                 paymentStatus = order.paymentStatus.name,
+                fulfillmentPending = view.adminCapabilities.fulfillmentPending,
+                canDelete = view.adminCapabilities.canDelete,
+                canPermanentlyDelete = view.adminCapabilities.canPermanentlyDelete,
+                deletionBlockReason = view.adminCapabilities.deletionBlockReason,
                 paymentProvider = order.effectivePaymentProvider,
                 totalAmount = order.totalAmount,
                 currency = order.currency,
@@ -180,6 +193,14 @@ class AdminOrderController(
             val status: String,
             @param:JsonProperty("payment_status")
             val paymentStatus: String,
+            @param:JsonProperty("fulfillment_pending")
+            val fulfillmentPending: Boolean,
+            @param:JsonProperty("can_delete")
+            val canDelete: Boolean,
+            @param:JsonProperty("can_permanently_delete")
+            val canPermanentlyDelete: Boolean,
+            @param:JsonProperty("deletion_block_reason")
+            val deletionBlockReason: String?,
             @param:JsonProperty("items_subtotal")
             val itemsSubtotal: BigDecimal,
             @param:JsonProperty("shipping_fee")
@@ -203,6 +224,8 @@ class AdminOrderController(
             val alipayStartedAt: LocalDateTime?,
             @param:JsonProperty("payment_reconciled_at")
             val paymentReconciledAt: LocalDateTime?,
+            @param:JsonProperty("payment_reconcile_error")
+            val paymentReconcileError: String?,
             @param:JsonProperty("payment_intent_id")
             val paymentIntentId: String?,
             @param:JsonProperty("stripe_checkout_session_id")
@@ -272,6 +295,10 @@ class AdminOrderController(
             customerUsername = customerUsername,
             status = order.status.name,
             paymentStatus = order.paymentStatus.name,
+            fulfillmentPending = details.capabilities.fulfillmentPending,
+            canDelete = details.capabilities.canDelete,
+            canPermanentlyDelete = details.capabilities.canPermanentlyDelete,
+            deletionBlockReason = details.capabilities.deletionBlockReason,
             itemsSubtotal = order.itemsSubtotal,
             shippingFee = order.shippingFee,
             taxAmount = order.taxAmount,
@@ -288,6 +315,7 @@ class AdminOrderController(
             alipaySellerId = order.alipaySellerId.takeIf { paymentProvider == "alipay" },
             alipayStartedAt = order.alipayStartedAt,
             paymentReconciledAt = order.paymentReconciledAt,
+            paymentReconcileError = order.paymentReconcileError,
             paymentIntentId = order.paymentIntentId,
             stripeCheckoutSessionId = order.stripeCheckoutSessionId,
             stripeRefundId = order.stripeRefundId,

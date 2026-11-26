@@ -1,22 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CustomerAddress, CustomerOrder, CustomerProfile, CustomerShippingAddress } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
 import {
   customerCanPayOrder,
-  customerOrderDisplayStatus,
   customerStatusTone,
   orderItemCount,
   parseProductSnapshot
 } from '~/utils/customer-display'
+import { customerOrderFilters, customerOrderFulfillmentStatus, customerOrderMayHaveShipments } from '~/utils/customer-order'
 
-type OrderFilter = 'ALL' | 'OPEN' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED'
+type OrderFilter = keyof typeof customerOrderFilters
 
 definePageMeta({ middleware: ['customer-auth'] })
 
 const api = useCustomerAccountApi()
 const session = useCustomerSession()
-const router = useRouter()
 const toast = useToast()
 const { formatDate, formatMoney, orderStatusLabel, t } = useStorefrontI18n()
 
@@ -25,18 +24,12 @@ useHead(() => ({
   meta: [{ name: 'description', content: t('accountOrders.seoDescription') }]
 }))
 
-const filterOptions = computed<Array<{ key: OrderFilter; label: string }>>(() => [
-  { key: 'ALL', label: t('accountOrders.filters.all') },
-  { key: 'OPEN', label: t('accountOrders.filters.open') },
-  { key: 'SHIPPED', label: t('accountOrders.filters.shipped') },
-  { key: 'DELIVERED', label: t('accountOrders.filters.delivered') },
-  { key: 'CANCELLED', label: t('accountOrders.filters.cancelled') }
-])
+const filterOptions = Object.keys(customerOrderFilters) as OrderFilter[]
 
 const profile = ref<CustomerProfile | null>(null)
 const orders = ref<CustomerOrder[]>([])
 const addresses = ref<CustomerAddress[]>([])
-const activeFilter = ref<OrderFilter>('ALL')
+const activeFilter = ref<OrderFilter>('all')
 const page = ref(1)
 const pageSize = 8
 const totalPages = ref(1)
@@ -48,17 +41,11 @@ const isRefreshing = ref(false)
 const isCancelling = ref(false)
 const settingDefaultOrderNo = ref<string | null>(null)
 const requestError = ref('')
-
-const visibleOrders = computed(() => orders.value.filter(order => {
-  if (activeFilter.value === 'ALL') return true
-  if (activeFilter.value === 'OPEN') return ['PENDING_PAYMENT', 'PAID'].includes(order.status)
-  if (activeFilter.value === 'SHIPPED') return ['SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(order.status)
-  if (activeFilter.value === 'DELIVERED') return ['DELIVERED', 'COMPLETED'].includes(order.status)
-  return ['REFUNDING', 'REFUNDED', 'CANCELLED', 'DELETED'].includes(order.status)
-}))
+let loadVersion = 0
+let disposed = false
 
 const pageLabel = computed(() => `${page.value} / ${Math.max(totalPages.value, 1)}`)
-const resultLabel = computed(() => t('accountOrders.results', visibleOrders.value.length))
+const resultLabel = computed(() => t('accountOrders.results', orders.value.length))
 
 function orderAddress(order: CustomerOrder) {
   const address = order.shipping_address
@@ -99,48 +86,62 @@ function toggleOrder(orderNo: string) {
 }
 
 function setFilter(filter: OrderFilter) {
+  if (filter === activeFilter.value) return
   activeFilter.value = filter
+  page.value = 1
+  totalPages.value = 1
   expandedOrderNo.value = null
+  cancelTarget.value = null
+  orders.value = []
+  void loadOrders()
 }
 
 async function loadOrders(showLoading = true) {
-  const userId = await session.requireSignIn()
-  if (!userId) {
-    isLoading.value = false
-    return
-  }
-
-  if (showLoading) isLoading.value = true
-  else isRefreshing.value = true
+  const version = ++loadVersion
+  const requestedPage = page.value
+  const statuses = customerOrderFilters[activeFilter.value]
+  let userId: number | null = null
+  const current = () => version === loadVersion && (!userId || session.userId.value === userId)
+  isLoading.value = showLoading
+  isRefreshing.value = !showLoading
   requestError.value = ''
   try {
+    userId = await session.requireSignIn()
+    if (!current() || !userId) return
     const [profileResult, ordersResult, addressResult] = await Promise.all([
-      profile.value ? Promise.resolve(profile.value) : api.getProfile(userId),
-      api.getOrders(page.value, pageSize),
+      profile.value?.id === userId ? Promise.resolve(profile.value) : api.getProfile(userId),
+      api.getOrders(requestedPage, pageSize, statuses),
       api.getAddresses()
     ])
+    if (!current()) return
     profile.value = profileResult
-    orders.value = ordersResult.list || []
     addresses.value = addressResult.list || []
     totalPages.value = Math.max(Number(ordersResult.pagination?.count || 1), 1)
-    if (page.value > totalPages.value) {
+    if (requestedPage > totalPages.value) {
       page.value = totalPages.value
       await loadOrders(showLoading)
       return
     }
+    orders.value = ordersResult.list || []
   } catch (error: unknown) {
-    requestError.value = customerRequestMessage(error, t('accountOrders.loadError'))
+    if (current()) requestError.value = customerRequestMessage(error, t('accountOrders.loadError'))
   } finally {
-    isLoading.value = false
-    isRefreshing.value = false
+    if (version === loadVersion) {
+      isLoading.value = false
+      isRefreshing.value = false
+    }
   }
 }
 
 async function changePage(nextPage: number) {
   if (nextPage < 1 || nextPage > totalPages.value || nextPage === page.value || isLoading.value) return
+  const filter = activeFilter.value
   page.value = nextPage
+  expandedOrderNo.value = null
+  cancelTarget.value = null
+  orders.value = []
   await loadOrders()
-  window.scrollTo({ top: 0, behavior: 'smooth' })
+  if (!disposed && filter === activeFilter.value && page.value === nextPage) window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 function openCancel(order: CustomerOrder) {
@@ -162,19 +163,38 @@ async function cancelOrder(order: CustomerOrder) {
 
   isCancelling.value = true
   requestError.value = ''
+  const userId = session.userId.value
+  const reason = cancelReason.value.trim()
   try {
-    await api.cancelOrder(order.order_no, cancelReason.value.trim() || undefined)
-    isCancelling.value = false
-    closeCancel()
-    toast.add({
-      title: t('accountOrders.cancelledTitle'),
-      description: t('accountOrders.cancelledDescription', { orderNo: order.order_no }),
-      color: 'success'
-    })
-    await loadOrders(false)
-  } catch (error: unknown) {
-    requestError.value = customerRequestMessage(error, t('accountOrders.cancelError'))
-    toast.add({ title: t('accountOrders.cancelErrorTitle'), description: requestError.value, color: 'error' })
+    let cancelError = ''
+    try {
+      await api.cancelOrder(order.order_no, reason || undefined)
+    } catch (error: unknown) {
+      cancelError = customerRequestMessage(error, t('accountOrders.cancelError'))
+    }
+    if (disposed || session.userId.value !== userId) return
+    const verified = await api.getOrder(order.order_no).catch(() => null)
+    if (disposed || session.userId.value !== userId) return
+    if (cancelTarget.value === order.order_no) {
+      cancelTarget.value = null
+      cancelReason.value = ''
+    }
+    if (verified?.order_no === order.order_no && verified.status === 'CANCELLED' && !verified.payment_cancellation_pending) {
+      toast.add({
+        title: t('accountOrders.cancelledTitle'),
+        description: t('accountOrders.cancelledDescription', { orderNo: order.order_no }),
+        color: 'success'
+      })
+    } else {
+      toast.add({
+        title: verified?.payment_cancellation_pending ? t('customerPayment.cancelling') : t('accountOrders.cancelErrorTitle'),
+        description: verified?.payment_cancellation_pending
+          ? t('customerPayment.cancellationPending')
+          : cancelError || t('accountOrders.cancelUnconfirmed'),
+        color: verified?.payment_cancellation_pending ? 'info' : 'warning'
+      })
+    }
+    await loadOrders(isLoading.value)
   } finally {
     isCancelling.value = false
   }
@@ -203,12 +223,13 @@ async function setOrderAddressAsDefault(order: CustomerOrder) {
   }
 }
 
-async function viewLogistics(order: CustomerOrder) {
-  await router.push({ path: '/account/logistics', query: { order_no: order.order_no } })
-}
-
 onMounted(() => {
   void loadOrders()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  loadVersion += 1
 })
 </script>
 <template>
@@ -218,12 +239,7 @@ onMounted(() => {
     :intro="t('accountOrders.intro')"
     :profile="profile"
   >
-    <div v-if="isLoading" class="orders-loading" aria-live="polite">
-      <div class="orders-loading-toolbar" />
-      <div v-for="index in 3" :key="index" class="orders-loading-card" />
-    </div>
-
-    <template v-else>
+    <div>
       <div v-if="requestError" class="account-notice account-notice-warning" role="status">
         <UIcon name="i-lucide-info" />
         <span>{{ requestError }}</span>
@@ -233,9 +249,9 @@ onMounted(() => {
       <section class="orders-toolbar">
         <div>
           <p class="store-eyebrow">{{ t('accountOrders.history') }}</p>
-          <h2>{{ resultLabel }}</h2>
+          <h2 v-if="!isLoading">{{ resultLabel }}</h2>
         </div>
-        <button class="refresh-button" type="button" :disabled="isRefreshing" @click="loadOrders(false)">
+        <button class="refresh-button" type="button" :disabled="isLoading || isRefreshing" @click="loadOrders(false)">
           <UIcon :name="isRefreshing ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ 'is-spinning': isRefreshing }" />
           {{ isRefreshing ? t('accountOrders.refreshing') : t('accountOrders.refresh') }}
         </button>
@@ -244,27 +260,31 @@ onMounted(() => {
       <nav class="order-filters" :aria-label="t('accountOrders.filters.label')">
         <button
           v-for="filter in filterOptions"
-          :key="filter.key"
+          :key="filter"
           type="button"
-          :class="{ active: activeFilter === filter.key }"
-          @click="setFilter(filter.key)"
+          :class="{ active: activeFilter === filter }"
+          :aria-pressed="activeFilter === filter"
+          @click="setFilter(filter)"
         >
-          {{ filter.label }}
+          {{ t(`accountOrders.filters.${filter}`) }}
         </button>
       </nav>
 
-      <div v-if="!visibleOrders.length" class="orders-empty">
+      <div v-if="isLoading" class="orders-loading" aria-live="polite">
+        <div v-for="index in 3" :key="index" class="orders-loading-card" />
+      </div>
+      <div v-else-if="!orders.length && !requestError" class="orders-empty">
         <span class="empty-order-number">03</span>
         <div>
           <p class="panel-kicker">{{ t('accountOrders.emptyEyebrow') }}</p>
-          <h2>{{ orders.length ? t('accountOrders.emptyFilteredTitle') : t('accountOrders.emptyTitle') }}</h2>
-          <p>{{ orders.length ? t('accountOrders.emptyFilteredCopy') : t('accountOrders.emptyCopy') }}</p>
+          <h2>{{ activeFilter !== 'all' ? t('accountOrders.emptyFilteredTitle') : t('accountOrders.emptyTitle') }}</h2>
+          <p>{{ activeFilter !== 'all' ? t('accountOrders.emptyFilteredCopy') : t('accountOrders.emptyCopy') }}</p>
           <NuxtLink class="store-button" to="/collections/shop"><UIcon name="i-lucide-arrow-up-right" /> {{ t('accountOrders.explore') }}</NuxtLink>
         </div>
       </div>
 
-      <section v-else class="order-list" :aria-label="t('accountOrders.orderList')">
-        <article v-for="(order, index) in visibleOrders" :key="order.order_no" class="order-card" :class="{ expanded: expandedOrderNo === order.order_no }">
+      <section v-else-if="orders.length" class="order-list" :aria-label="t('accountOrders.orderList')">
+        <article v-for="(order, index) in orders" :key="order.order_no" class="order-card" :class="{ expanded: expandedOrderNo === order.order_no }">
           <header class="order-card-header">
             <div class="order-card-number">{{ String((page - 1) * pageSize + index + 1).padStart(2, '0') }}</div>
             <div class="order-card-heading">
@@ -273,7 +293,10 @@ onMounted(() => {
               <p>{{ t('accountOrders.pieces', orderItemCount(order.items)) }} · {{ orderAddress(order) }}</p>
             </div>
             <div class="order-card-total">
-              <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderDisplayStatus(order))}`">{{ orderStatusLabel(customerOrderDisplayStatus(order)) }}</span>
+              <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderFulfillmentStatus(order))}`">
+                {{ customerOrderFulfillmentStatus(order) === 'UNSHIPPED' ? t('orderFulfillment.unshipped') : orderStatusLabel(customerOrderFulfillmentStatus(order)) }}
+              </span>
+              <small>{{ order.payment_cancellation_pending ? t('customerPayment.cancelling') : t(`orderPaymentStatus.${order.payment_status}`) }}</small>
               <strong>{{ formatMoney(order.total_amount, order.currency) }}</strong>
             </div>
             <button class="order-expand-button" type="button" :aria-expanded="expandedOrderNo === order.order_no" :aria-label="expandedOrderNo === order.order_no ? t('accountOrders.closeOrder', { orderNo: order.order_no }) : t('accountOrders.openOrder', { orderNo: order.order_no })" @click="toggleOrder(order.order_no)">
@@ -352,9 +375,10 @@ onMounted(() => {
               <NuxtLink class="outline-button" :to="`/orders/${encodeURIComponent(order.order_no)}`">
                 <UIcon name="i-lucide-receipt-text" /> {{ t('accountOrders.viewDetails') }}
               </NuxtLink>
-              <button v-if="['SHIPPED', 'DELIVERED', 'COMPLETED'].includes(order.status)" class="outline-button" type="button" @click="viewLogistics(order)">
+              <NuxtLink v-if="customerOrderMayHaveShipments(order)" class="outline-button" :to="{ path: '/account/logistics', query: { order_no: order.order_no } }">
                 <UIcon name="i-lucide-truck" /> {{ t('accountOrders.track') }}
-              </button>
+              </NuxtLink>
+              <CustomerOrderRebuy :order="order" :disabled="isCancelling" />
               <button v-if="orderCanCancel(order)" class="text-button text-button-danger" type="button" @click="cancelTarget === order.order_no ? closeCancel() : openCancel(order)">
                 <UIcon name="i-lucide-circle-x" /> {{ cancelTarget === order.order_no ? t('accountOrders.closeCancellation') : t('accountOrders.cancel') }}
               </button>
@@ -379,7 +403,7 @@ onMounted(() => {
         <span>{{ t('accountOrders.page', { page: pageLabel }) }}</span>
         <button type="button" :disabled="page >= totalPages || isLoading" @click="changePage(page + 1)">{{ t('accountOrders.next') }} <UIcon name="i-lucide-arrow-right" /></button>
       </footer>
-    </template>
+    </div>
   </CustomerAccountShell>
 </template>
 <style scoped>

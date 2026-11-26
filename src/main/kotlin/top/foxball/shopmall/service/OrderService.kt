@@ -32,6 +32,7 @@ data class QuoteOrderCommand(
 data class OrderPageQuery(
     val page: Int = 0,
     val size: Int = 20,
+    val statuses: Set<OrderStatus>? = null,
 )
 
 data class AdminOrderQuery(
@@ -40,17 +41,27 @@ data class AdminOrderQuery(
     val status: OrderStatus? = null,
     val customerId: Long? = null,
     val orderNo: String? = null,
+    val fulfillmentPending: Boolean = false,
 )
 
 data class OrderView(
     val order: OrderEntity,
     val items: List<OrderItem>,
+    val adminCapabilities: AdminOrderCapabilities = AdminOrderCapabilities(),
 )
 
 data class AdminOrderDetails(
     val order: OrderEntity,
     val items: List<OrderItem>,
     val allocatedQuantities: Map<Long, Int>,
+    val capabilities: AdminOrderCapabilities = AdminOrderCapabilities(),
+)
+
+data class AdminOrderCapabilities(
+    val fulfillmentPending: Boolean = false,
+    val canDelete: Boolean = false,
+    val canPermanentlyDelete: Boolean = false,
+    val deletionBlockReason: String? = null,
 )
 
 data class OrderPaymentView(

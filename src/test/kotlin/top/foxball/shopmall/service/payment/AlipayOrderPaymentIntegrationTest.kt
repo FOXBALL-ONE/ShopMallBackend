@@ -5,7 +5,9 @@ import com.alipay.api.internal.util.AlipaySignature
 import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.anyMap
+import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
@@ -47,6 +49,8 @@ import top.foxball.shopmall.service.impl.PaymentInventoryService
 import top.foxball.shopmall.service.payMent.alipay.AlipayGateway
 import top.foxball.shopmall.service.payMent.alipay.AlipayGatewayException
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
+import top.foxball.shopmall.service.payMent.alipay.AlipayRefundQuery
+import top.foxball.shopmall.service.payMent.alipay.AlipayRefundRejectedException
 import top.foxball.shopmall.service.payMent.alipay.AlipayTrade
 import java.math.BigDecimal
 import java.net.URLEncoder
@@ -278,7 +282,8 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertTrue(payments.acceptWebhook(paymentNotice))
         assertEquals(OrderStatus.PENDING_PAYMENT, orders.findStatusById(orderId))
         `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_CLOSED"))
-        `when`(gateway.queryRefund(order.orderNo, "merchant-refund", tradeNo(order))).thenReturn(order.totalAmount)
+        `when`(gateway.queryRefund(order.orderNo, "merchant-refund", tradeNo(order)))
+            .thenReturn(AlipayRefundQuery.Confirmed(order.totalAmount))
 
         payments.reconcile(orderId)
         payments.reconcile(orderId)
@@ -510,7 +515,8 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertTrue(outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "PAID").isEmpty())
 
         val attempt = requireNotNull(current.refundAttemptKey)
-        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order))).thenReturn(null, order.totalAmount)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+            .thenReturn(null, AlipayRefundQuery.Confirmed(order.totalAmount))
         payments.reconcileRefund(orderId, attempt)
         payments.reconcileRefund(orderId, attempt)
         val refunded = orders.findById(orderId).orElseThrow()
@@ -558,7 +564,8 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
 
         payments.reconcile(orderId)
         val attempt = requireNotNull(orders.findById(orderId).orElseThrow().refundAttemptKey)
-        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order))).thenReturn(null, order.totalAmount)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+            .thenReturn(null, AlipayRefundQuery.Confirmed(order.totalAmount))
         payments.reconcileRefund(orderId, attempt)
         payments.reconcileRefund(orderId, attempt)
 
@@ -682,6 +689,205 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertEquals(5, variant.warehouseVolume)
         assertEquals(1L, variant.salesVolume)
         assertTrue(outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "CANCELLED").isEmpty())
+    }
+
+    @Test
+    fun `conclusive refund rejection restores the order and recovery confirms with the original attempt`() {
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundPreviousStatus = OrderStatus.PAID
+            refundAttemptKey = "refund-rejected-$id"
+            alipayTradeNo = tradeNo(this)
+        }.let(orders::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val attempt = requireNotNull(order.refundAttemptKey)
+        val variantId = stockFor(order)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order))).thenReturn(null)
+
+        doThrow(AlipayRefundRejectedException("ACQ.TRADE_HAS_FINISHED"))
+            .`when`(gateway).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
+        payments.reconcileRefund(orderId, attempt)
+
+        val rejected = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderStatus.PAID, rejected.status)
+        assertEquals(OrderPaymentStatus.REFUND_FAILED, rejected.paymentStatus)
+        assertEquals(attempt, rejected.refundAttemptKey)
+        assertEquals("ALIPAY_REFUND_WINDOW_CLOSED", rejected.paymentReconcileError)
+        assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+        assertFalse(orders.findPaymentRecoveryIds(0, PageRequest.of(0, 100)).contains(orderId))
+
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+            .thenReturn(AlipayRefundQuery.Confirmed(order.totalAmount))
+        payments.reconcileRefund(orderId, attempt, submit = false)
+
+        val confirmed = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderStatus.REFUNDED, confirmed.status)
+        assertEquals(OrderPaymentStatus.REFUNDED, confirmed.paymentStatus)
+        assertEquals(order.totalAmount, confirmed.refundedAmount)
+        assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUND_CONFIRMED").size)
+        verify(gateway).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
+    }
+
+    @Test
+    fun `unverified refund query never submits and retains recovery error`() {
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundPreviousStatus = OrderStatus.PAID
+            refundAttemptKey = "refund-unknown-$id"
+            alipayTradeNo = tradeNo(this)
+        }.let(orders::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val attempt = requireNotNull(order.refundAttemptKey)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+            .thenThrow(AlipayGatewayException("unverifiable"))
+
+        assertFailsWith<AlipayGatewayException> { payments.reconcileRefund(orderId, attempt) }
+
+        val current = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderPaymentStatus.REFUNDING, current.paymentStatus)
+        assertEquals(attempt, current.refundAttemptKey)
+        assertEquals("ALIPAY_REFUND_UNVERIFIED", current.paymentReconcileError)
+        verify(gateway, never()).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
+    }
+
+    @Test
+    fun `lost refund response with a prior partial amount recovers from the same attempt`() {
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundPreviousStatus = OrderStatus.PAID
+            refundAttemptKey = "remaining-refund-$id"
+            alipayTradeNo = tradeNo(this)
+            refundedAmount = BigDecimal("10.00")
+        }.let(orders::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val attempt = requireNotNull(order.refundAttemptKey)
+        val remaining = BigDecimal("40.00")
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+            .thenReturn(null, AlipayRefundQuery.Unconfirmed, AlipayRefundQuery.Processing, AlipayRefundQuery.Confirmed(remaining))
+        doThrow(AlipayGatewayException("timed out after submission"))
+            .`when`(gateway).refund(order.orderNo, attempt, remaining, tradeNo(order))
+
+        assertFailsWith<AlipayGatewayException> { payments.reconcileRefund(orderId) }
+        payments.reconcileRefund(orderId)
+        val pending = orders.findById(orderId).orElseThrow()
+        assertEquals(attempt, pending.refundAttemptKey)
+        assertEquals("ALIPAY_REFUND_UNVERIFIED", pending.paymentReconcileError)
+        val view = payments.queryRefund(pending)
+        assertEquals("PENDING", view.providerRefundStatus)
+        assertEquals(BigDecimal("10.00"), view.refundedAmount)
+        assertNull(view.refundAmount)
+        assertTrue(view.refunds.isEmpty())
+
+        payments.reconcileRefund(orderId)
+        val confirmed = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderPaymentStatus.REFUNDED, confirmed.paymentStatus)
+        assertEquals(attempt, confirmed.refundAttemptKey)
+        assertEquals(order.totalAmount, confirmed.refundedAmount)
+        val confirmation = outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUND_CONFIRMED").single()
+        assertEquals(remaining, top.foxball.shopmall.service.PaymentRefundNoticeCodec.decode(confirmation.payload).refund.amount.value)
+        verify(gateway).refund(order.orderNo, attempt, remaining, tradeNo(order))
+    }
+
+    @Test
+    fun `refund notice received during absence query prevents channel submission and keeps the original attempt`() {
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundPreviousStatus = OrderStatus.PAID
+            refundAttemptKey = "local-attempt-$id"
+            alipayTradeNo = tradeNo(this)
+        }.let(orders::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val attempt = requireNotNull(order.refundAttemptKey)
+        val external = notification(order) + mapOf(
+            "notify_id" to "concurrent-external-$orderId",
+            "out_biz_no" to "external-refund",
+            "refund_fee" to "10.00",
+        )
+        val local = external + mapOf("notify_id" to "concurrent-local-$orderId", "out_biz_no" to attempt)
+        `when`(gateway.verifyNotification(external)).thenReturn(true)
+        `when`(gateway.verifyNotification(local)).thenReturn(true)
+        val queryStarted = CountDownLatch(1)
+        val noticesApplied = CountDownLatch(1)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order))).thenAnswer {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+            queryStarted.countDown()
+            assertTrue(noticesApplied.await(10, TimeUnit.SECONDS))
+            null
+        }
+        Executors.newSingleThreadExecutor().use { executor ->
+            val reconcile = executor.submit { payments.reconcileRefund(orderId) }
+            try {
+                assertTrue(queryStarted.await(10, TimeUnit.SECONDS))
+                assertTrue(payments.acceptWebhook(external))
+                assertTrue(payments.acceptWebhook(local))
+            } finally {
+                noticesApplied.countDown()
+            }
+            reconcile.get(10, TimeUnit.SECONDS)
+        }
+        val current = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderPaymentStatus.REFUNDING, current.paymentStatus)
+        assertEquals(attempt, current.refundAttemptKey)
+        assertEquals("external-refund", current.alipayObservedRefundNo)
+        assertTrue(orders.findPaymentRecoveryIds(0, PageRequest.of(0, 100)).contains(orderId))
+        verify(gateway, never()).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
+    }
+
+    @Test
+    fun `late finished payment records an expired compensation without reopening the cancelled order`() {
+        val order = order().apply {
+            status = OrderStatus.CANCELLED
+            paymentStatus = OrderPaymentStatus.CANCELLED
+        }.let(orders::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val variantId = stockFor(order)
+        val late = notification(order) + ("trade_status" to "TRADE_FINISHED")
+        `when`(gateway.verifyNotification(late)).thenReturn(true)
+
+        repeat(2) { assertTrue(payments.acceptWebhook(late)) }
+
+        val current = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderStatus.CANCELLED, current.status)
+        assertEquals(OrderPaymentStatus.REFUND_FAILED, current.paymentStatus)
+        assertEquals("${order.orderNo}-cancel", current.refundAttemptKey)
+        assertEquals("ALIPAY_REFUND_WINDOW_CLOSED", current.paymentReconcileError)
+        assertNotNull(current.paidAt)
+        assertFalse(orders.findPaymentRecoveryIds(0, PageRequest.of(0, 100)).contains(orderId))
+        assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+        assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "ALIPAY_REFUND_REJECTED").size)
+        verify(gateway, never()).refund(order.orderNo, requireNotNull(current.refundAttemptKey), order.totalAmount, tradeNo(order))
+    }
+
+    @Test
+    fun `unverified external refund evidence pauses channel submission but can confirm the bound refund`() {
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundPreviousStatus = OrderStatus.PAID
+            refundAttemptKey = "bound-attempt-$id"
+            alipayTradeNo = tradeNo(this)
+            alipayRefundObservedAt = LocalDateTime.ofInstant(START, ZoneOffset.UTC)
+            alipayObservedRefundNo = "external-refund"
+        }.let(orders::saveAndFlush)
+        val orderId = requireNotNull(order.id)
+        val attempt = requireNotNull(order.refundAttemptKey)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order))).thenReturn(null)
+
+        payments.reconcileRefund(orderId, attempt)
+
+        val current = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderPaymentStatus.REFUNDING, current.paymentStatus)
+        assertEquals(attempt, current.refundAttemptKey)
+        assertEquals("ALIPAY_REFUND_REVIEW", current.paymentReconcileError)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo(order)))
+            .thenReturn(AlipayRefundQuery.Confirmed(order.totalAmount))
+        payments.reconcileRefund(orderId, attempt)
+        assertEquals(OrderPaymentStatus.REFUNDED, orders.findById(orderId).orElseThrow().paymentStatus)
+        verify(gateway, never()).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
     }
 
     private fun order(expired: Boolean = false): OrderEntity {

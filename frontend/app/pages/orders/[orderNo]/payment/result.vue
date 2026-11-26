@@ -50,6 +50,7 @@ const message = computed(() => requestMessage.value || (
 ))
 const resultTitle = computed(() => {
   if (state.value === 'success') return t('paymentPage.result.successTitle')
+  if (state.value === 'failed' && order.value?.status === 'CANCELLED') return t('accountOrders.cancelledTitle')
   if (state.value === 'failed') return t('paymentPage.result.failedTitle')
   if (state.value === 'pending') return t('paymentPage.result.pendingTitle')
   if (state.value === 'error') return t('paymentPage.result.errorTitle')
@@ -62,11 +63,12 @@ const resultEyebrow = computed(() => state.value === 'success'
   ? t('paymentPage.result.successEyebrow')
   : t('paymentPage.result.statusEyebrow'))
 
-function applyPaymentState(payment: Pick<CustomerOrderPayment, 'status' | 'payment_status' | 'payment_cancellation_pending'>) {
+function applyPaymentState(payment: Pick<CustomerOrderPayment, 'status' | 'payment_status' | 'payment_cancellation_pending' | 'expires_at'>) {
   if (order.value) {
     order.value.status = payment.status
     order.value.payment_status = payment.payment_status
     order.value.payment_cancellation_pending = payment.payment_cancellation_pending
+    order.value.expires_at = payment.expires_at
   }
   const nextState = customerPaymentResultState(payment)
   if (nextState === 'pending') {
@@ -144,6 +146,7 @@ async function loadResult() {
   try {
     const orderResult = await api.getOrder(orderNo.value)
     if (disposed) return
+    if (orderResult.order_no !== orderNo.value) throw new Error(t('paymentPage.result.loadFailed'))
     order.value = orderResult
 
     if (applyPaymentState(orderResult)) return
@@ -206,6 +209,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="result-actions">
             <NuxtLink class="primary-action" :to="`/orders/${encodeURIComponent(orderNo)}`"><UIcon name="i-lucide-receipt-text" /> {{ t('paymentPage.result.viewOrder') }}</NuxtLink>
+            <CustomerOrderRebuy v-if="order" :order="order" :disabled="isPolling || state === 'loading'" />
             <NuxtLink class="secondary-action" to="/collections/shop">{{ t('paymentPage.result.continueShopping') }} <UIcon name="i-lucide-arrow-right" /></NuxtLink>
             <button v-if="!isPolling && ['pending', 'error', 'processing', 'refunding', 'refundFailed', 'partiallyRefunded'].includes(state)" type="button" @click="retryVerification"><UIcon name="i-lucide-refresh-cw" /> {{ t('paymentPage.result.checkAgain') }}</button>
           </div>

@@ -17,6 +17,7 @@ import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
+import top.foxball.shopmall.entity.jdbc.customerFacingStatus
 import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
@@ -45,6 +46,7 @@ import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.AdminAccessService
+import top.foxball.shopmall.service.AdminOrderCapabilities
 import top.foxball.shopmall.service.AdminOrderDetails
 import top.foxball.shopmall.service.AdminOrderQuery
 import top.foxball.shopmall.service.CheckoutCurrency
@@ -428,7 +430,9 @@ class OrderServiceImpl(
 
     override fun listCustomer(customerId: Long, query: OrderPageQuery): Page<OrderView> {
         val pageable = pageRequest(query.page, query.size)
-        return toViewPage(orderRepository.findByCustomerIdOrderByCreatedAtDesc(customerId, pageable))
+        val statuses = query.statuses ?: OrderStatus.entries
+        if (statuses.isEmpty()) return Page.empty(pageable)
+        return toViewPage(orderRepository.findCustomerHistory(customerId, statuses, pageable))
     }
 
     override fun getCustomer(customerId: Long, orderNo: String): OrderView {
@@ -438,7 +442,9 @@ class OrderServiceImpl(
 
     @Transactional
     override fun saveShippingAddressAsDefault(customerId: Long, orderNo: String): DeliveryAddressItem {
-        val address = findCustomerOrder(customerId, orderNo).shippingAddress
+        val order = findCustomerOrder(customerId, orderNo)
+        if (order.status == OrderStatus.DELETED) throw OrderNotFoundException()
+        val address = order.shippingAddress
         return userService.saveDefaultDeliveryAddress(
             customerId,
             DeliveryAddressItem(
@@ -462,7 +468,7 @@ class OrderServiceImpl(
         val order = findCustomerOrder(customerId, orderNo)
         return OrderPaymentView(
             orderNo = order.orderNo,
-            status = order.status,
+            status = order.customerFacingStatus,
             paymentStatus = order.paymentStatus,
             checkoutSessionId = order.stripeCheckoutSessionId,
             expiresAt = order.expiresAt,
@@ -581,11 +587,25 @@ class OrderServiceImpl(
     @Transactional
     override fun complete(customerId: Long, orderNo: String): OrderEntity {
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
-        if (order.status == OrderStatus.DELETED) throw OrderNotFoundException()
+        val customerStatus = order.customerFacingStatus
+        if (customerStatus == OrderStatus.DELETED ||
+            (order.status == OrderStatus.DELETED && order.customerId != customerId)
+        ) throw OrderNotFoundException()
         if (order.customerId != customerId) throw ForbiddenException("只能操作自己的订单")
-        if (order.status == OrderStatus.COMPLETED) return order
+        if (customerStatus == OrderStatus.COMPLETED) return order
+        if (order.paymentStatus == OrderPaymentStatus.REFUNDING) {
+            throw OrderStatusException("订单退款处理中，暂时不能确认完成")
+        }
 
         val orderId = requireNotNull(order.id)
+        if (order.status == OrderStatus.DELETED) {
+            if (order.paymentCancellationPending || order.hasUnverifiedAlipayRefundEvidence() ||
+                order.alipayNoticePendingAt != null
+            ) throw OrderStatusException("订单支付或退款尚未结算，暂时不能确认完成")
+            order.deletedPreviousStatus = OrderStatus.COMPLETED
+            publishOrderEvent(orderId, "COMPLETED")
+            return order
+        }
         if (
             orderRepository.transitionStatus(
                 orderId,
@@ -605,14 +625,17 @@ class OrderServiceImpl(
     override fun listAdmin(adminId: Long, query: AdminOrderQuery): Page<OrderView> {
         adminAccessService.requireAdmin(adminId)
         val pageable = pageRequest(query.page, query.size)
-        return toViewPage(
-            orderRepository.findAllForAdmin(
-                query.status,
-                query.customerId,
-                query.orderNo?.trim()?.takeIf(String::isNotEmpty),
-                pageable,
-            ),
+        val orders = orderRepository.findAllForAdmin(
+            status = query.status,
+            customerId = query.customerId,
+            orderNo = query.orderNo?.trim()?.takeIf(String::isNotEmpty),
+            pageable = pageable,
+            fulfillmentPending = query.fulfillmentPending,
         )
+        val capabilities = adminCapabilities(orders.content)
+        return toViewPage(orders).map { view ->
+            view.copy(adminCapabilities = capabilities.getValue(requireNotNull(view.order.id)))
+        }
     }
 
     override fun getAdmin(adminId: Long, orderNo: String): AdminOrderDetails {
@@ -627,7 +650,8 @@ class OrderServiceImpl(
                 it.orderItemId to it.allocatedQuantity.toInt()
             }
         }
-        return AdminOrderDetails(order, items, allocatedQuantities)
+        val capabilities = adminCapabilities(listOf(order)).getValue(requireNotNull(order.id))
+        return AdminOrderDetails(order, items, allocatedQuantities, capabilities)
     }
 
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -675,6 +699,7 @@ class OrderServiceImpl(
         val orderId = requireNotNull(order.id)
         val closed = order.status in setOf(OrderStatus.CANCELLED, OrderStatus.DELETED)
         val refunded = order.status == OrderStatus.REFUNDED
+        val alipay = order.effectivePaymentProvider == "alipay"
         val errorMessage = if (allowedStatuses.size > 1) {
             "只有已收到付款且仍有可退款金额的订单，或退款补偿失败的取消、已删除订单可以退款"
         } else {
@@ -699,19 +724,30 @@ class OrderServiceImpl(
             }
             return view(order)
         }
+        val alipayRetry = alipay && order.paymentStatus == OrderPaymentStatus.REFUND_FAILED && order.refundAttemptKey != null
+        if (alipayRetry && order.alipayRefundWindowClosed()) {
+            throw OrderStatusException("支付宝退款窗口已关闭，请查询原退款单并人工处理")
+        }
+        if (alipay && !alipayRetry && (order.hasUnverifiedAlipayRefundEvidence() || order.alipayNoticePendingAt != null)) {
+            throw OrderStatusException("订单存在待核验的支付宝通知或退款记录，请先完成资金核查")
+        }
         val refundablePayment = (!refunded && order.paymentStatus in setOf(
             OrderPaymentStatus.PAID,
             OrderPaymentStatus.PARTIALLY_REFUNDED,
-        )) || ((closed || refunded) && order.paymentStatus == OrderPaymentStatus.REFUND_FAILED)
+        )) || alipayRetry || (!alipay && (closed || refunded) && order.paymentStatus == OrderPaymentStatus.REFUND_FAILED)
         if (order.status !in allowedStatuses || !refundablePayment || order.refundedAmount >= order.totalAmount) {
             throw OrderStatusException(errorMessage)
         }
 
         // 调用方持有订单行锁。markRefunding 会先 flush 再 clear，必须在批量更新前保存本次退款快照。
         order.refundPreviousStatus = order.status
-        order.refundPreviousPaymentStatus = order.paymentStatus
-        if (order.effectivePaymentProvider != "alipay" || order.refundAttemptKey == null) {
+        if (!alipayRetry) order.refundPreviousPaymentStatus = order.paymentStatus
+        if (!alipay || order.refundAttemptKey == null) {
             order.refundAttemptKey = UUID.randomUUID().toString()
+        }
+        if (alipay) {
+            order.paymentRevision += 1
+            order.alipayNextReconcileAt = null
         }
         order.stripeRefundId = null
         if (closed) order.paymentCancellationPending = true
@@ -739,11 +775,8 @@ class OrderServiceImpl(
     override fun delete(adminId: Long, orderNo: String): OrderEntity {
         adminAccessService.requireAdmin(adminId)
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
-        ensurePaymentSettledForDeletion(order)
+        deletionBlockReason(order, permanent = false)?.let { throw OrderStatusException(it) }
         if (order.status == OrderStatus.DELETED) return order
-        if (order.status !in setOf(OrderStatus.CANCELLED, OrderStatus.REFUNDED, OrderStatus.DELIVERED, OrderStatus.COMPLETED)) {
-            throw OrderStatusException("订单需先取消或完成履约才能删除")
-        }
         order.deletedPreviousStatus = order.status
         order.status = OrderStatus.DELETED
         return order
@@ -753,49 +786,84 @@ class OrderServiceImpl(
     override fun permanentlyDelete(adminId: Long, orderNo: String) {
         adminAccessService.requireAdmin(adminId)
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
-        if (order.status != OrderStatus.DELETED) {
-            throw OrderStatusException("只有已逻辑删除的订单才能永久删除")
-        }
-        ensurePaymentSettledForDeletion(order)
-        // 保留仍可能收到迟到收款的 Stripe 订单，用于识别回调并发起退款补偿。
-        if (order.deletedPreviousStatus !in setOf(OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED) &&
-            order.paymentStatus != OrderPaymentStatus.REFUNDED &&
-            (order.stripeCheckoutSessionId != null || order.paymentIntentId != null || order.alipayStartedAt != null)
-        ) {
-            throw OrderStatusException("有关联支付记录的取消订单需保留，不能永久删除")
-        }
+        deletionBlockReason(order, permanent = true)?.let { throw OrderStatusException(it) }
         val orderId = requireNotNull(order.id)
-        if (orderRepository.countShipmentsByOrderId(orderId) > 0) {
-            throw OrderStatusException("订单仍有关联运单，请先永久删除关联运单")
-        }
-        if (orderRepository.countSupportTicketsByOrderId(orderId) > 0) {
-            throw OrderStatusException("订单仍有关联售后工单，不能永久删除")
-        }
+        deletionRelationshipBlockReason(
+            hasShipments = orderRepository.findIdsWithShipments(listOf(orderId)).isNotEmpty(),
+            hasSupportTickets = orderRepository.findIdsWithSupportTickets(listOf(orderId)).isNotEmpty(),
+        )?.let { throw OrderStatusException(it) }
         orderItemRepository.deleteAllByOrderId(orderId)
         orderRepository.delete(order)
         orderRepository.flush()
     }
 
-    private fun ensurePaymentSettledForDeletion(order: OrderEntity) {
+    private fun adminCapabilities(orders: List<OrderEntity>): Map<Long, AdminOrderCapabilities> {
+        if (orders.isEmpty()) return emptyMap()
+        val blockReasons = orders.associate { order ->
+            requireNotNull(order.id) to deletionBlockReason(order, permanent = order.status == OrderStatus.DELETED)
+        }
+        val eligibleIds = orders.mapNotNull { order ->
+            requireNotNull(order.id).takeIf { order.status == OrderStatus.DELETED && blockReasons[it] == null }
+        }
+        val pending = orderRepository.findFulfillmentPendingIds(blockReasons.keys).toSet()
+        val withShipments = if (eligibleIds.isEmpty()) emptySet()
+        else orderRepository.findIdsWithShipments(eligibleIds).toSet()
+        val withSupportTickets = if (eligibleIds.isEmpty()) emptySet()
+        else orderRepository.findIdsWithSupportTickets(eligibleIds).toSet()
+        return orders.associate { order ->
+            val id = requireNotNull(order.id)
+            val archived = order.status == OrderStatus.DELETED
+            val reason = blockReasons[id] ?: deletionRelationshipBlockReason(id in withShipments, id in withSupportTickets)
+            id to AdminOrderCapabilities(
+                fulfillmentPending = id in pending,
+                canDelete = !archived && reason == null,
+                canPermanentlyDelete = archived && reason == null,
+                deletionBlockReason = reason,
+            )
+        }
+    }
+
+    private fun deletionBlockReason(order: OrderEntity, permanent: Boolean): String? {
+        if (permanent && order.status != OrderStatus.DELETED) return "只有已逻辑删除的订单才能永久删除"
         val cancelledOrLegacyDeleted = order.status == OrderStatus.CANCELLED ||
-            (order.status == OrderStatus.DELETED && order.deletedPreviousStatus !in setOf(
-                OrderStatus.SHIPPED,
-                OrderStatus.DELIVERED,
-                OrderStatus.COMPLETED,
-            ))
+            (order.status == OrderStatus.DELETED && order.deletedPreviousStatus !in FULFILLED_STATUSES)
         val pendingCompensation = cancelledOrLegacyDeleted &&
             order.paymentStatus in setOf(OrderPaymentStatus.PAID, OrderPaymentStatus.PARTIALLY_REFUNDED)
         if (
-            order.paymentCancellationPending || pendingCompensation ||
+            order.paymentCancellationPending || pendingCompensation || order.alipayNoticePendingAt != null ||
+            order.hasUnverifiedAlipayRefundEvidence() ||
             order.paymentStatus in setOf(
                 OrderPaymentStatus.PROCESSING,
                 OrderPaymentStatus.REFUNDING,
                 OrderPaymentStatus.REFUND_FAILED,
             )
         ) {
-            throw OrderStatusException("订单支付或退款尚未结算，不能删除，请先完成资金处理")
+            return "订单支付或退款尚未结算，不能删除，请先完成资金处理"
+        }
+        if (!permanent) {
+            return when (order.status) {
+                OrderStatus.DELETED, OrderStatus.CANCELLED, OrderStatus.REFUNDED, OrderStatus.COMPLETED -> null
+                OrderStatus.DELIVERED -> "已送达的订单需由顾客确认完成后才能归档"
+                else -> "订单需先取消或完成履约才能删除"
+            }
+        }
+        return when {
+            order.deletedPreviousStatus in FULFILLED_STATUSES || order.refundPreviousStatus in FULFILLED_STATUSES ||
+                order.shippedAt != null || order.deliveredAt != null -> "订单已有履约历史，不能永久删除"
+            order.paymentStatus != OrderPaymentStatus.REFUNDED &&
+                (order.stripeCheckoutSessionId != null || order.paymentIntentId != null ||
+                    order.alipayStartedAt != null || order.alipayTradeNo != null) ->
+                "有关联支付记录的取消订单需保留，不能永久删除"
+            else -> null
         }
     }
+
+    private fun deletionRelationshipBlockReason(hasShipments: Boolean, hasSupportTickets: Boolean): String? =
+        when {
+            hasShipments -> "订单仍有关联运单，请先永久删除关联运单"
+            hasSupportTickets -> "订单仍有关联售后工单，不能永久删除"
+            else -> null
+        }
 
     private fun consumeIssuedKey(customerId: Long, clientKey: String) {
         runCatching { orderIdempotencyKeyService.consume(customerId, clientKey) }
@@ -880,6 +948,7 @@ class OrderServiceImpl(
     private data class NormalizedLine(val variantId: Long, val quantity: Int)
 
     private companion object {
+        val FULFILLED_STATUSES = setOf(OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED)
         const val MAX_ORDER_LINES = 10
         const val MAX_CLIENT_MESSAGE_LENGTH = 500
         const val MAX_REASON_LENGTH = 200

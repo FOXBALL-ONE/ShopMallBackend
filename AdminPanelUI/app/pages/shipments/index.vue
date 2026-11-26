@@ -433,7 +433,21 @@ async function openCreate() {
   }
   orderLoading.value = true
   try {
-    orderDetail.value = await orderApi.detail(requestedOrderNo)
+    const detail = await orderApi.detail(requestedOrderNo)
+    if (orderNo.value.trim() !== requestedOrderNo) return
+    if (!['PAID', 'SHIPPED'].includes(detail.status) || ['REFUNDING', 'REFUNDED'].includes(detail.payment_status)) {
+      message.warning('只有已付款或已发货，且未在退款中或已退款的订单可以创建运单')
+      return
+    }
+    if (detail.payment_provider === 'alipay' && detail.payment_status === 'REFUND_FAILED') {
+      message.warning('支付宝退款失败，请先在订单详情核查退款记录')
+      return
+    }
+    orderDetail.value = detail
+    if (detail.fulfillment_pending === false) {
+      message.warning('该订单已无待发商品')
+      return
+    }
     if (availableOrderItems.value.length === 0) {
       message.warning('该订单没有可分配的商品行')
       return

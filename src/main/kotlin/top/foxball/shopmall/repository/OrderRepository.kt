@@ -14,10 +14,32 @@ import top.foxball.shopmall.entity.jdbc.OrderStatus
 import java.time.Instant
 import java.time.LocalDateTime
 
+private const val PENDING_FULFILLMENT =
+    "o.status in ('PAID', 'SHIPPED') and exists (" +
+        "select oi.id from OrderItem oi where oi.order.id = o.id and oi.quantity > coalesce((" +
+        "select sum(si.quantity) from ShipmentItem si join si.shipment s " +
+        "where si.orderItemId = oi.id and s.orderId = o.id and s.status <> 'CANCELLED' " +
+        "and (s.shippedAt is not null or s.deliveredAt is not null " +
+        "or s.status in ('IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED'))" +
+        "), 0))"
+
+private const val CUSTOMER_HISTORY_FILTER =
+    "o.customerId = :customerId and (" +
+        "(o.status <> 'DELETED' and o.status in :statuses) or " +
+        "(o.status = 'DELETED' and o.deletedPreviousStatus in ('COMPLETED', 'DELIVERED') " +
+        "and o.deletedPreviousStatus in :statuses))"
+
+private const val ADMIN_ORDER_FILTER =
+    "(:status is null or o.status = :status) and " +
+        "(:customerId is null or o.customerId = :customerId) and " +
+        "(:orderNo is null or o.orderNo = :orderNo) and " +
+        "(:fulfillmentPending = false or ($PENDING_FULFILLMENT))"
+
 interface OrderRepository : JpaRepository<OrderEntity, Long> {
     @Query(
         "select o.id from OrderEntity o where o.id > :after and " +
-            "(o.paymentStatus in ('PROCESSING', 'REFUNDING') or o.paymentCancellationPending = true or o.alipayNoticePendingAt is not null " +
+            "(o.paymentStatus in ('PROCESSING', 'REFUNDING') or o.alipayNoticePendingAt is not null " +
+            "or (o.paymentCancellationPending = true and (coalesce(o.paymentProvider, 'stripe') <> 'alipay' or o.paymentStatus <> 'REFUND_FAILED')) " +
             "or (o.status = 'PENDING_PAYMENT' and (o.stripeCheckoutSessionId is not null or o.alipayStartedAt is not null))) " +
             "order by o.id",
     )
@@ -60,12 +82,11 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
 
     @Query(
         "select o from OrderEntity o where o.orderNo = :orderNo and o.customerId = :customerId " +
-            "and o.status <> :excludedStatus",
+            "and (o.status <> 'DELETED' or o.deletedPreviousStatus in ('COMPLETED', 'DELIVERED'))",
     )
     fun findByOrderNoAndCustomerId(
         @Param("orderNo") orderNo: String,
         @Param("customerId") customerId: Long,
-        @Param("excludedStatus") excludedStatus: OrderStatus = OrderStatus.DELETED,
     ): OrderEntity?
 
     @Query(
@@ -79,24 +100,35 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
     ): Page<OrderEntity>
 
     @Query(
-        "select o from OrderEntity o where " +
-            "(:status is null or o.status = :status) and " +
-            "(:customerId is null or o.customerId = :customerId) and " +
-            "(:orderNo is null or o.orderNo = :orderNo) " +
-            "order by o.createdAt desc",
+        value = "select o from OrderEntity o where $CUSTOMER_HISTORY_FILTER order by o.createdAt desc, o.id desc",
+        countQuery = "select count(o) from OrderEntity o where $CUSTOMER_HISTORY_FILTER",
+    )
+    fun findCustomerHistory(
+        @Param("customerId") customerId: Long,
+        @Param("statuses") statuses: Collection<OrderStatus>,
+        pageable: Pageable,
+    ): Page<OrderEntity>
+
+    @Query(
+        value = "select o from OrderEntity o where $ADMIN_ORDER_FILTER order by o.createdAt desc, o.id desc",
+        countQuery = "select count(o) from OrderEntity o where $ADMIN_ORDER_FILTER",
     )
     fun findAllForAdmin(
         @Param("status") status: OrderStatus?,
         @Param("customerId") customerId: Long?,
         @Param("orderNo") orderNo: String?,
         pageable: Pageable,
+        @Param("fulfillmentPending") fulfillmentPending: Boolean = false,
     ): Page<OrderEntity>
 
-    @Query("select count(s) from Shipment s where s.orderId = :orderId")
-    fun countShipmentsByOrderId(@Param("orderId") orderId: Long): Long
+    @Query("select o.id from OrderEntity o where o.id in :orderIds and $PENDING_FULFILLMENT")
+    fun findFulfillmentPendingIds(@Param("orderIds") orderIds: Collection<Long>): List<Long>
 
-    @Query("select count(t) from SupportTicket t where t.order.id = :orderId")
-    fun countSupportTicketsByOrderId(@Param("orderId") orderId: Long): Long
+    @Query("select distinct s.orderId from Shipment s where s.orderId in :orderIds")
+    fun findIdsWithShipments(@Param("orderIds") orderIds: Collection<Long>): List<Long>
+
+    @Query("select distinct t.order.id from SupportTicket t where t.order.id in :orderIds")
+    fun findIdsWithSupportTickets(@Param("orderIds") orderIds: Collection<Long>): List<Long>
 
     fun findByPaymentIntentId(paymentIntentId: String): OrderEntity?
 

@@ -13,6 +13,7 @@ import type {
   CustomerOrderQuote,
   CustomerOrderRefund,
   CustomerOrderRefundStatus,
+  CustomerOrderStatus,
   CustomerOrdersResponse,
   CustomerPlaceOrderInput,
   CustomerProfile,
@@ -131,8 +132,12 @@ export function useCustomerAccountApi() {
       return http.delete<CustomerCart>('/cart')
     },
 
-    getOrders(page = 1, size = 25) {
-      return http.get<CustomerOrdersResponse>('/orders', { page, size })
+    getOrders(page = 1, size = 25, statuses?: readonly CustomerOrderStatus[]) {
+      return http.get<CustomerOrdersResponse>('/orders', {
+        page,
+        size,
+        ...(statuses?.length ? { status: statuses.join(',') } : {})
+      })
     },
 
     getOrder(orderNo: string) {

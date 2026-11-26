@@ -17,7 +17,7 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 
-function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', route = { query: {} } } = {}) {
+function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', route = { query: {} }, confirmDelete = () => {} } = {}) {
   let source = readFileSync(new URL(relative, root), 'utf8')
   if (relative.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const code = ts.transpileModule(`${source}\n${expose ? `exports.exposed = { ${expose} };` : ''}`, {
@@ -35,10 +35,10 @@ function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', ro
     useRuntimeConfig: () => ({ public: {} }), useHttp: () => http,
     useRoute: () => route, navigateTo: value => navigations.push(value),
     useRouter: () => ({ replace: async () => {} }),
-    useDeleteConfirmation: () => ({ confirmDeleteRequest() {} }),
+    useDeleteConfirmation: () => ({ confirmDeleteRequest: confirmDelete }),
     require: name => {
       if (name === 'vue') return { ...vue, onMounted() {} }
-      if (name === 'naive-ui') return { useMessage: () => message, NButton: 'NButton', NTag: 'NTag' }
+      if (name === 'naive-ui') return { useMessage: () => message, NButton: { name: 'NButton' }, NTag: { name: 'NTag' }, NTooltip: { name: 'NTooltip' } }
       if (name === '@lucide/vue') return {}
       if (name.startsWith('~/')) return load(`${name.slice(2)}.ts`).exports
       throw new Error(`Unexpected import: ${name}`)
@@ -52,6 +52,7 @@ const order = (overrides = {}) => ({
   id: 7, order_no: 'ORDER-7', customer_username: 'customer',
   status: 'PENDING_PAYMENT', payment_status: 'PROCESSING',
   payment_intent_id: 'pi_example', stripe_checkout_session_id: null,
+  fulfillment_pending: false, can_delete: false, can_permanently_delete: false, deletion_block_reason: null,
   total_amount: '12.50', currency: 'USD', ...overrides,
 })
 const payment = (overrides = {}) => ({
@@ -60,14 +61,15 @@ const payment = (overrides = {}) => ({
   currency: 'USD', amount_matches_order: true, ...overrides,
 })
 
-test('shipment creation keeps the loaded order and submits only once while pending', async t => {
+test('split shipment creation keeps the loaded order and submits only once while pending', async t => {
   const creation = deferred()
   const submissions = []
   const page = load('pages/shipments/index.vue', {
     expose: 'openCreate, submitCreate, orderNo',
     route: { query: { order_no: 'ORDER-7' } },
     api: { detail: async () => order({
-      status: 'PAID', payment_status: 'PAID', items: [{ id: 42, remaining_quantity: 2, product_snapshot: '{}' }],
+      status: 'SHIPPED', payment_status: 'PAID', fulfillment_pending: true,
+      items: [{ id: 42, remaining_quantity: 2, product_snapshot: '{}' }],
     }) },
     shipmentApi: {
       create: async (orderNo, payload) => {
@@ -85,6 +87,181 @@ test('shipment creation keeps the loaded order and submits only once while pendi
   creation.resolve({ shipment: { shipment_no: 'SHIP-7' } })
   await Promise.all([pending, duplicate])
   assert.deepEqual(submissions, [['ORDER-7', [42], [2]]])
+})
+
+test('shipment creation rejects delivered orders and fully allocated split orders', async t => {
+  let detail = order({ status: 'DELIVERED', payment_status: 'PAID', items: [{ id: 42, remaining_quantity: 2 }] })
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openCreate, createOpen',
+    route: { query: { order_no: 'ORDER-7' } },
+    api: { detail: async () => detail },
+  })
+  t.after(page.stop)
+  await page.openCreate()
+  assert.equal(page.createOpen.value, false)
+  assert.match(page.messages.at(-1).text, /只有已付款或已发货/)
+
+  detail = order({ status: 'SHIPPED', payment_status: 'PAID', items: [{ id: 42, remaining_quantity: 0 }] })
+  await page.openCreate()
+  assert.equal(page.createOpen.value, false)
+  assert.match(page.messages.at(-1).text, /已无待发商品/)
+})
+
+test('the fulfillment filter persists across API pages and distinguishes split orders', async t => {
+  const queries = []
+  const pending = order({ status: 'PAID', fulfillment_pending: true })
+  const split = order({ id: 8, order_no: 'ORDER-8', status: 'SHIPPED', fulfillment_pending: true })
+  const page = load('pages/orders/index.vue', {
+    expose: 'filters, pagination, searchOrders, changePage, resetFilters, orders, columns, pageStats, fulfillmentLabel',
+    api: {
+      list: async query => {
+        queries.push({ ...query })
+        return { list: [query.page === 1 ? pending : split], pagination: { count: 2 } }
+      },
+    },
+  })
+  t.after(page.stop)
+  page.pagination.page = 2
+  page.filters.fulfillmentPending = true
+  await page.searchOrders()
+  assert.equal(page.fulfillmentLabel(page.orders.value[0]), '待发货')
+  assert.equal(page.pageStats.value.splitAwaitingShipment, 0)
+  await page.changePage(2)
+  assert.equal(page.orders.value[0].order_no, 'ORDER-8')
+  assert.equal(page.pageStats.value.awaitingShipment, 1)
+  assert.equal(page.pageStats.value.splitAwaitingShipment, 1)
+  const statusCell = page.columns.find(column => column.key === 'status').render(page.orders.value[0])
+  assert.equal(statusCell.children[1].children.default(), '拆单待发')
+  const actionCell = page.columns.find(column => column.key === 'actions').render(page.orders.value[0])
+  actionCell.children[2].props.onClick()
+  assert.equal(page.navigations[0].path, '/shipments')
+  assert.equal(page.navigations[0].query.order_no, 'ORDER-8')
+  assert.equal(page.fulfillmentLabel({ ...split, fulfillment_pending: false }), '')
+  await page.resetFilters()
+  assert.deepEqual(queries, [
+    { page: 1, size: 25, fulfillment_pending: true },
+    { page: 2, size: 25, fulfillment_pending: true },
+    { page: 1, size: 25 },
+  ])
+})
+
+test('delivered and completed have separate stages and closed branches have no active fulfillment step', t => {
+  const page = load('pages/orders/index.vue', { expose: 'orderFlowSteps, orderFlowBranch, selectedOrder, statusLabel' })
+  t.after(page.stop)
+  assert.equal(page.statusLabel('DELIVERED'), '已送达')
+  assert.equal(page.statusLabel('COMPLETED'), '已结单')
+  assert.equal(page.orderFlowSteps.DELIVERED, 4)
+  assert.equal(page.orderFlowSteps.COMPLETED, 5)
+  for (const status of ['REFUNDING', 'REFUNDED', 'CANCELLED', 'DELETED']) {
+    assert.equal(page.orderFlowSteps[status], undefined)
+    page.selectedOrder.value = order({ status })
+    assert.equal(page.orderFlowBranch.value.label, page.statusLabel(status))
+  }
+  page.selectedOrder.value = order({ status: 'SHIPPED', payment_status: 'REFUND_FAILED' })
+  assert.equal(page.orderFlowBranch.value.label, '退款失败')
+  page.selectedOrder.value = order({ status: 'CANCELLED', payment_status: 'REFUNDING' })
+  assert.equal(page.orderFlowBranch.value.label, '退款中')
+  page.selectedOrder.value = order({ status: 'DELIVERED', payment_status: 'PAID' })
+  assert.equal(page.orderFlowBranch.value, null)
+  const source = readFileSync(new URL('pages/orders/index.vue', root), 'utf8')
+  assert.match(source, /v-if="orderFlowBranch"[\s\S]*v-else-if="orderFlowSteps\[selectedOrder.status\]"/)
+  assert.match(source, /<NStep title="待付款" \/>\s*<NStep title="已付款" \/>\s*<NStep title="已发货" \/>\s*<NStep title="已送达" \/>\s*<NStep title="已结单" \/>/)
+})
+
+test('deletion uses server capabilities and rechecks the confirmed action before mutating', async t => {
+  const calls = [], dialogs = []
+  const refundable = order({ status: 'REFUNDED', payment_status: 'REFUNDED', can_delete: true })
+  const archived = order({ status: 'DELETED', payment_status: 'REFUNDED', can_permanently_delete: true })
+  let detail = refundable
+  const page = load('pages/orders/index.vue', {
+    expose: 'confirmDelete, canDeleteOrder, orderDeletionReason, columns',
+    confirmDelete: dialog => dialogs.push(dialog),
+    api: {
+      detail: async orderNo => { calls.push(['detail', orderNo]); return detail },
+      deleteOrder: async orderNo => { calls.push(['delete', orderNo]) },
+      permanentlyDeleteOrder: async orderNo => { calls.push(['permanent', orderNo]) },
+      list: async () => ({ list: [], pagination: { count: 1 } }),
+    },
+  })
+  t.after(page.stop)
+  const delivered = order({ status: 'DELIVERED', payment_status: 'PAID', deletion_block_reason: '已送达的订单需由顾客确认完成后才能归档' })
+  assert.equal(page.canDeleteOrder(delivered), false)
+  const actionCell = page.columns.find(column => column.key === 'actions').render(delivered)
+  const tooltip = actionCell.children.at(-1)
+  assert.equal(tooltip.children.default(), delivered.deletion_block_reason)
+  assert.equal(tooltip.children.trigger().children[0].props.disabled, true)
+  page.confirmDelete(delivered)
+  assert.equal(dialogs.length, 0)
+  assert.equal(page.messages.at(-1).text, delivered.deletion_block_reason)
+
+  for (const restricted of [
+    order({ status: 'REFUNDED', payment_status: 'REFUND_FAILED', deletion_block_reason: '订单支付或退款尚未结算，不能删除，请先完成资金处理' }),
+    order({ status: 'DELETED', payment_status: 'REFUNDED', deletion_block_reason: '订单已有履约历史，不能永久删除' }),
+    order({ status: 'DELETED', payment_status: 'CANCELLED', deletion_block_reason: '有关联支付记录的取消订单需保留，不能永久删除' }),
+    order({ status: 'CANCELLED', payment_status: 'PAID', deletion_block_reason: '订单支付或退款尚未结算，不能删除，请先完成资金处理' }),
+  ]) {
+    page.confirmDelete(restricted)
+    assert.equal(dialogs.length, 0)
+    assert.equal(page.messages.at(-1).text, restricted.deletion_block_reason)
+  }
+  const missingCapability = { ...refundable }
+  delete missingCapability.can_delete
+  page.confirmDelete(missingCapability)
+  assert.equal(dialogs.length, 0)
+  assert.match(page.messages.at(-1).text, /暂未取得删除许可/)
+  assert.deepEqual(calls, [])
+
+  page.confirmDelete(refundable)
+  assert.equal(dialogs.at(-1).positiveText, '删除')
+  await dialogs.at(-1).onConfirm()
+  assert.deepEqual(calls.splice(0), [['detail', 'ORDER-7'], ['delete', 'ORDER-7']])
+
+  detail = archived
+  page.confirmDelete(refundable)
+  await dialogs.at(-1).onConfirm()
+  assert.deepEqual(calls.splice(0), [['detail', 'ORDER-7']])
+  assert.match(page.messages.at(-1).text, /订单状态已变化/)
+
+  detail = { ...archived, can_permanently_delete: false, deletion_block_reason: '订单仍有关联售后工单，不能永久删除' }
+  page.confirmDelete(archived)
+  assert.equal(dialogs.at(-1).positiveText, '永久删除')
+  await dialogs.at(-1).onConfirm()
+  assert.deepEqual(calls.splice(0), [['detail', 'ORDER-7']])
+  assert.equal(page.messages.at(-1).text, detail.deletion_block_reason)
+
+  detail = { ...archived, can_permanently_delete: false, payment_status: 'REFUND_FAILED', deletion_block_reason: '订单支付或退款尚未结算' }
+  page.confirmDelete(archived)
+  await dialogs.at(-1).onConfirm()
+  assert.deepEqual(calls.splice(0), [['detail', 'ORDER-7']])
+  assert.equal(page.messages.at(-1).text, detail.deletion_block_reason)
+
+  detail = archived
+  page.confirmDelete(archived)
+  await dialogs.at(-1).onConfirm()
+  assert.deepEqual(calls, [['detail', 'ORDER-7'], ['permanent', 'ORDER-7']])
+})
+
+test('a status-only response clears old capabilities when order refresh fails', async t => {
+  const detail = order({ status: 'REFUNDED', payment_status: 'REFUND_FAILED', can_delete: true, stripe_refund_id: 're_example' })
+  const calls = []
+  const page = load('pages/orders/index.vue', {
+    expose: 'selectedOrder, selectedOrderDetail, queryRefundStatus, confirmDelete',
+    confirmDelete: () => calls.push('confirm'),
+    api: {
+      queryRefundStatus: async () => ({ order_no: detail.order_no, order_status: 'REFUNDED', payment_status: 'REFUNDING' }),
+      detail: async () => { throw new Error('detail unavailable') },
+      list: async () => { throw new Error('list unavailable') },
+    },
+  })
+  t.after(page.stop)
+  page.selectedOrder.value = { ...detail }
+  page.selectedOrderDetail.value = { ...detail }
+  await page.queryRefundStatus()
+  assert.equal(page.selectedOrder.value.payment_status, 'REFUNDING')
+  assert.equal(page.selectedOrderDetail.value.can_delete, false)
+  page.confirmDelete(page.selectedOrder.value)
+  assert.deepEqual(calls, [])
+  assert.match(page.messages.at(-1).text, /暂未取得删除许可/)
 })
 
 test('a stale shipment detail cannot replace the current drawer', async t => {
@@ -336,6 +513,181 @@ test('REFUNDING orders cannot submit another refund, even if business status dif
     assert.equal(page.canRefundOrder(order({ status, payment_status: 'REFUNDING' })), false)
   }
   assert.equal(page.canRefundOrder(order({ status: 'REFUNDING', payment_status: 'PAID' })), false)
+})
+
+test('failed Alipay refunds on active orders enter details, expose records and can retry when clear', async t => {
+  const calls = []
+  const detail = order({
+    status: 'SHIPPED', payment_status: 'REFUND_FAILED', payment_provider: 'alipay', currency: 'CNY',
+    provider_refund_id: 'alipay-attempt', payment_reconcile_error: null, alipay_started_at: '2026-11-22T14:00:00',
+  })
+  const page = load('pages/orders/index.vue', {
+    expose: 'columns, selectedOrder, refundRecords, canRefundOrder, refundActionLabel, alipayRefundRejected, openRefund, submitRefund, queryRefundStatus',
+    api: {
+      detail: async () => detail,
+      queryPaymentStatus: async orderNo => {
+        calls.push(['queryPaymentStatus', orderNo])
+        return payment({
+          order_no: orderNo, order_status: 'SHIPPED', payment_status: 'REFUND_FAILED',
+          provider: 'alipay', payment_provider: 'alipay', provider_raw_status: 'TRADE_SUCCESS', currency: 'CNY',
+        })
+      },
+      list: async () => ({ list: [detail], pagination: { count: 1 } }),
+      queryRefundStatus: async orderNo => {
+        calls.push(['queryRefundStatus', orderNo])
+        return {
+          order_no: orderNo, order_status: 'SHIPPED', payment_status: 'REFUND_FAILED', payment_provider: 'alipay',
+          provider_refund_id: 'alipay-attempt', provider_refund_status: 'FAILED', refund_amount: null,
+          refunded_amount: 0, remaining_refundable_amount: 12.50, refunds: [],
+        }
+      },
+      refund: async orderNo => {
+        calls.push(['refund', orderNo])
+        return order({ status: 'REFUNDING', payment_status: 'REFUNDING' })
+      },
+    },
+  })
+  t.after(page.stop)
+  const action = page.columns.find(column => column.key === 'actions').render(detail).children[1]
+  assert.equal(action.children.default(), '核查退款')
+  await action.props.onClick()
+  await page.queryRefundStatus()
+  assert.equal(page.refundRecords.value[0].provider_refund_id, 'alipay-attempt')
+  assert.equal(page.refundRecords.value[0].provider_refund_status, 'FAILED')
+  assert.equal(page.refundRecords.value[0].refund_amount, null)
+  assert.equal(page.alipayRefundRejected.value, false)
+  assert.equal(page.refundActionLabel(page.selectedOrder.value), '重试退款')
+  assert.equal(page.canRefundOrder(page.selectedOrder.value), true)
+  assert.equal(page.canRefundOrder({ ...detail, status: 'PAID' }), true)
+  assert.equal(page.canRefundOrder({ ...detail, payment_provider: 'stripe' }), false)
+  for (const status of ['CANCELLED', 'DELETED', 'REFUNDED']) {
+    assert.equal(page.canRefundOrder({ ...detail, status, payment_provider: 'stripe' }), true)
+  }
+  page.openRefund(page.selectedOrder.value)
+  await page.submitRefund()
+  assert.deepEqual(calls, [
+    ['queryPaymentStatus', 'ORDER-7'],
+    ['queryRefundStatus', 'ORDER-7'],
+    ['queryPaymentStatus', 'ORDER-7'],
+    ['refund', 'ORDER-7'],
+  ])
+})
+
+test('Alipay refund review explains persisted blockers and rechecks them before submission', async t => {
+  const paid = order({ status: 'PAID', payment_status: 'PAID', payment_provider: 'alipay', payment_reconcile_error: null })
+  let detail = paid
+  let refundRequests = 0
+  const page = load('pages/orders/index.vue', {
+    expose: 'openDetail, selectedOrder, canRefundOrder, currentRefundReviewReason, openRefund, submitRefund, refundActionError',
+    api: {
+      detail: async () => detail,
+      refund: async () => { refundRequests++ },
+    },
+  })
+  t.after(page.stop)
+  await page.openDetail(paid)
+  page.openRefund(page.selectedOrder.value)
+  detail = { ...paid, payment_reconcile_error: 'ALIPAY_REFUND_REVIEW' }
+  await page.submitRefund()
+  assert.equal(refundRequests, 0)
+  assert.equal(page.canRefundOrder(page.selectedOrder.value), false)
+  assert.match(page.refundActionError.value, /待核验的退款凭据.*核对退款流水/)
+
+  for (const [code, text] of [
+    ['ALIPAY_CLOSED_PAID_REVIEW', /交易已关闭且存在收款记录/],
+    ['ALIPAY_REFUND_UNVERIFIED', /尚未核实支付宝退款结果/],
+    ['ALIPAY_REFUND_WINDOW_CLOSED', /支付宝退款期限已过/],
+    ['ALIPAY_REFUND_NOT_ALLOWED', /支付宝拒绝对该交易发起退款/],
+  ]) {
+    detail = { ...paid, payment_status: 'REFUND_FAILED', payment_reconcile_error: code }
+    await page.openDetail(paid)
+    assert.match(page.currentRefundReviewReason.value, text)
+    assert.equal(page.canRefundOrder(page.selectedOrder.value), false)
+  }
+})
+
+test('an older Alipay detail response falls back to read-only lookup and blocks ambiguous refunds', async t => {
+  const calls = []
+  const detail = order({ status: 'PAID', payment_status: 'REFUND_FAILED', payment_provider: 'alipay',
+    provider_refund_id: 'alipay-attempt', alipay_started_at: '2026-11-22T14:00:00' })
+  const page = load('pages/orders/index.vue', {
+    expose: 'openRefund, submitRefund, refundActionError',
+    api: {
+      detail: async () => detail,
+      queryPaymentStatus: async orderNo => {
+        calls.push(['read only', orderNo])
+        return payment({ payment_provider: 'alipay', failure_code: 'ALIPAY_CLOSED_PAID_REVIEW', amount_matches_order: true })
+      },
+      reconcilePayment: async () => { calls.push(['reconcile']) },
+      refund: async () => { calls.push(['refund']) },
+    },
+  })
+  t.after(page.stop)
+  page.openRefund(detail)
+  await page.submitRefund()
+  assert.deepEqual(calls, [['read only', 'ORDER-7']])
+  assert.match(page.refundActionError.value, /核对退款流水及金额/)
+})
+
+test('Alipay refund requires a matching, confirmed collection from the latest lookup', async t => {
+  const detail = order({
+    status: 'PAID', payment_status: 'PAID', payment_provider: 'alipay', currency: 'CNY',
+    alipay_started_at: '2026-11-22T14:00:00', payment_reconcile_error: null,
+  })
+  let lookup
+  const calls = []
+  const page = load('pages/orders/index.vue', {
+    expose: 'openRefund, closeRefund, openDetail, submitRefund, refundActionError',
+    api: {
+      detail: async () => ({ ...detail }),
+      queryPaymentStatus: async () => lookup,
+      reconcilePayment: async () => calls.push('reconcile'),
+      refund: async () => calls.push('refund'),
+    },
+  })
+  t.after(page.stop)
+  for (const [overrides, reason] of [
+    [{ provider_raw_status: 'TRADE_CLOSED', provider_status: 'UNKNOWN' }, /交易已关闭且存在收款记录/],
+    [{ provider_status: 'PENDING' }, /尚未核实支付宝收款/],
+    [{ failure_code: 'ALIPAY_UNEXPECTED_ERROR' }, /核对原交易及退款流水/],
+    [{ order_no: 'OTHER-ORDER' }, /查单结果与该支付宝订单不一致/],
+    [{ payment_status: 'REFUNDING' }, /查单期间订单状态已变化/],
+  ]) {
+    lookup = payment({ provider: 'alipay', provider_raw_status: 'TRADE_SUCCESS', currency: 'CNY' })
+    await page.openDetail(detail)
+    page.openRefund(detail)
+    lookup = { ...lookup, ...overrides }
+    await page.submitRefund()
+    assert.match(page.refundActionError.value, reason)
+    page.closeRefund()
+  }
+  assert.deepEqual(calls, [])
+})
+
+test('a refund notification recorded after preflight remains a manual review at submission', async t => {
+  const detail = order({
+    status: 'PAID', payment_status: 'PAID', payment_provider: 'alipay', currency: 'CNY',
+    alipay_started_at: '2026-11-22T14:00:00', payment_reconcile_error: null,
+  })
+  const calls = []
+  const page = load('pages/orders/index.vue', {
+    expose: 'openRefund, submitRefund, refundOpen, refundActionError',
+    api: {
+      detail: async () => detail,
+      queryPaymentStatus: async () => payment({ provider: 'alipay', provider_raw_status: 'TRADE_SUCCESS' }),
+      refund: async orderNo => {
+        calls.push(orderNo)
+        throw new Error('订单存在待核验的支付宝通知或退款记录，请先完成资金核查')
+      },
+    },
+  })
+  t.after(page.stop)
+  page.openRefund(detail)
+  await page.submitRefund()
+  assert.deepEqual(calls, ['ORDER-7'])
+  assert.equal(page.refundOpen.value, true)
+  assert.match(page.refundActionError.value, /支付宝通知或退款记录.*资金核查/)
+  assert.equal(page.messages.some(message => message.type === 'success'), false)
 })
 
 test('task API uses zero-based pages, omitted default status, and a reason form body', async () => {

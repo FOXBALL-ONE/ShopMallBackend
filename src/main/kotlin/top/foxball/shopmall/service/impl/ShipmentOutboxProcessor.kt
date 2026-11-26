@@ -4,6 +4,7 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
 import top.foxball.shopmall.entity.jdbc.CarrierCode
+import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
@@ -17,8 +18,10 @@ import top.foxball.shopmall.logistics.CarrierRegistry
 import top.foxball.shopmall.logistics.LabelRequest
 import top.foxball.shopmall.logistics.ShipmentItemSnapshot
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
+import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.time.Clock
@@ -30,6 +33,8 @@ class ShipmentOutboxProcessor(
     private val shipmentItemRepository: ShipmentItemRepository,
     private val carrierRegistry: CarrierRegistry,
     private val eventPublisher: DomainEventPublisher,
+    private val stripeWebhookEvents: StripeWebhookEventRepository,
+    private val outboxEvents: OutboxEventRepository,
     transactionManager: PlatformTransactionManager,
     private val clock: Clock,
 ) {
@@ -55,6 +60,7 @@ class ShipmentOutboxProcessor(
             if (shipment.status in settledLabelStatuses || shipment.status == ShipmentStatus.CANCELLED) {
                 return@execute null
             }
+            labelFundingHold(order)?.let { throw ShipmentStatusException("${it}，不可创建远程面单") }
             if (shipment.status == ShipmentStatus.LABEL_PENDING) {
                 if (order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED)) {
                     throw ShipmentStatusException("订单当前不可创建远程面单")
@@ -113,11 +119,15 @@ class ShipmentOutboxProcessor(
                 throw ShipmentStatusException("远程面单结果与当前运单状态冲突")
             }
             val wasLabelPending = shipment.status == ShipmentStatus.LABEL_PENDING
-            if (wasLabelPending && order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED)) {
-                throw ShipmentStatusException("订单当前不可创建远程面单")
+            if (wasLabelPending &&
+                (labelFundingHold(order) != null || order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED))
+            ) {
+                shipment.status = ShipmentStatus.CANCEL_PENDING
+                shipment.cancelReason = LABEL_FUNDING_HOLD_CANCEL_REASON
+                shipment.lastTrackError = LABEL_FUNDING_HOLD_CANCEL_ERROR
             }
             // 条件 UPDATE 只接受 LABEL_PENDING → LABEL_CREATED，回填承运商最终单号与面单信息。
-            if (wasLabelPending) {
+            if (shipment.status == ShipmentStatus.LABEL_PENDING) {
                 val changed = shipmentRepository.markLabelCreated(
                     shipmentId,
                     ShipmentStatus.LABEL_PENDING,
@@ -138,8 +148,10 @@ class ShipmentOutboxProcessor(
                 // CANCEL_PENDING：面单已成功创建但运单已进入取消流程，仍记录承运商返回的单号，然后立即走取消面单流程，不恢复 LABEL_CREATED。
                 shipment.trackingNo = trackingNo
                 shipment.trackingNoNormalized = carrier.normalizeTrackingNo(trackingNo)
-                shipment.carrierLabelUrl = response.labelUrl
-                shipment.trackingUrl = carrier.trackingUrl(trackingNo)
+                if (shipment.cancelReason != LABEL_FUNDING_HOLD_CANCEL_REASON) {
+                    shipment.carrierLabelUrl = response.labelUrl
+                    shipment.trackingUrl = carrier.trackingUrl(trackingNo)
+                }
                 // 面单回填后补发取消事件，确保即使原 SHIPMENT_CANCEL_REQUESTED 已被 ACK，cancelRemoteLabel 仍会被驱动去作废承运商侧面单并释放行项。
                 // cancelRemoteLabel 幂等：仅当 status==CANCEL_PENDING 才推进，重复触发安全。
                 eventPublisher.publishInTx(
@@ -150,6 +162,12 @@ class ShipmentOutboxProcessor(
                 )
             }
         }
+    }
+
+    private fun labelFundingHold(order: OrderEntity): String? = when {
+        order.hasShipmentRefundHold() || order.hasFullShipmentChargeback() -> "订单退款或资金争议尚待处理"
+        hasUnresolvedShipmentDispute(order, stripeWebhookEvents, outboxEvents) -> "订单存在 Stripe 支付争议"
+        else -> null
     }
 
     private fun cancelRemoteLabel(shipmentId: Long) {
@@ -230,10 +248,13 @@ class ShipmentOutboxProcessor(
     private fun paymentCancellationError(cancelReason: String?): String? = when (cancelReason) {
         PaymentInventoryService.REFUND_CANCEL_REASON -> PaymentInventoryService.REFUND_CANCEL_ERROR
         STRIPE_CHARGEBACK_LOST -> "全额拒付，待确认承运商面单已作废"
+        LABEL_FUNDING_HOLD_CANCEL_REASON -> LABEL_FUNDING_HOLD_CANCEL_ERROR
         else -> null
     }
 
     private companion object {
+        const val LABEL_FUNDING_HOLD_CANCEL_REASON = "REMOTE_LABEL_FUNDING_HOLD"
+        const val LABEL_FUNDING_HOLD_CANCEL_ERROR = "订单暂停发货，待确认承运商面单已作废"
         val settledLabelStatuses = setOf(
             ShipmentStatus.LABEL_CREATED,
             ShipmentStatus.IN_TRANSIT,

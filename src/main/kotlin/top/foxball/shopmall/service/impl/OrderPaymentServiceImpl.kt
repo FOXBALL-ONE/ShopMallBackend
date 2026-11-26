@@ -13,6 +13,8 @@ import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.customerFacingStatus
+import top.foxball.shopmall.entity.jdbc.hasRefundHistory
 import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.StripeWebhookEvent
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
@@ -317,11 +319,18 @@ class OrderPaymentServiceImpl(
 
     override fun queryCustomerRefundStatus(customerId: Long, orderNo: String): OrderRefundStatusView {
         val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
-        if (order.status == OrderStatus.DELETED) throw OrderNotFoundException()
+        if (order.customerFacingStatus == OrderStatus.DELETED ||
+            (order.status == OrderStatus.DELETED && order.customerId != customerId)
+        ) throw OrderNotFoundException()
         if (order.customerId != customerId) throw ForbiddenException("只能查询自己的订单退款")
-        if (order.effectivePaymentProvider == "alipay") return requireNotNull(alipayOrders).queryRefund(order)
+        if (order.effectivePaymentProvider == "alipay") {
+            val refund = requireNotNull(alipayOrders).queryRefund(order)
+            if (refund.orderStatus != OrderStatus.DELETED) return refund
+            val current = orderRepository.findById(requireNotNull(order.id)).orElseThrow { OrderNotFoundException() }
+            return refund.copy(orderStatus = current.customerFacingStatus)
+        }
         return try {
-            queryRefundStatus(snapshot(order))
+            queryRefundStatus(snapshot(order), customerOrder = order)
         } catch (ex: PaymentProviderException) {
             // 提供商退款记录已不存在（例如 mock 退款订单携带的伪 payment_intent），
             // 降级为本地订单数据返回，避免把 Stripe 的 404 resource_missing 透传给客户。
@@ -337,7 +346,7 @@ class OrderPaymentServiceImpl(
     /** 当 Stripe 已无对应退款记录时，用本地订单累计金额构造最小退款现状，只报告本地已知信息。 */
     private fun localRefundStatusFallback(order: OrderEntity): OrderRefundStatusView = OrderRefundStatusView(
         orderNo = order.orderNo,
-        orderStatus = order.status,
+        orderStatus = order.customerFacingStatus,
         paymentStatus = order.paymentStatus,
         stripeRefundId = null,
         providerRefundStatus = "PROVIDER_RECORD_UNAVAILABLE",
@@ -475,24 +484,27 @@ class OrderPaymentServiceImpl(
         }
     }
 
-    private fun queryRefundStatus(candidate: PaymentSnapshot): OrderRefundStatusView {
+    private fun queryRefundStatus(candidate: PaymentSnapshot, customerOrder: OrderEntity? = null): OrderRefundStatusView {
         if (candidate.paymentStatus !in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUND_FAILED,
-                OrderPaymentStatus.PARTIALLY_REFUNDED, OrderPaymentStatus.REFUNDED) && candidate.refundId == null
+                OrderPaymentStatus.PARTIALLY_REFUNDED, OrderPaymentStatus.REFUNDED) && candidate.refundId == null &&
+            customerOrder?.hasRefundHistory() != true
         ) throw OrderStatusException("当前订单没有可查询的退款")
         val paymentIntentId = resolvePaymentIntent(candidate)
         val refunds = stripeService.listPaymentRefunds(paymentIntentId)
         return requireNotNull(transactions.execute {
             val order = lockCurrent(candidate)
-            bindPayment(order, paymentIntentId)
-            synchronizeRefunds(order, refunds)
-            finishObservation(order)
+            if (customerOrder == null || order.status != OrderStatus.DELETED) {
+                bindPayment(order, paymentIntentId)
+                synchronizeRefunds(order, refunds)
+                finishObservation(order)
+            }
             val refund = refunds.singleOrNull()?.refund
             val pendingAmount = refunds.sumOf {
                 if (it.refund.status in PENDING_REFUND_STATUSES) it.refund.amount.value else BigDecimal.ZERO
             }
             OrderRefundStatusView(
                 orderNo = order.orderNo,
-                orderStatus = order.status,
+                orderStatus = if (customerOrder == null) order.status else order.customerFacingStatus,
                 paymentStatus = order.paymentStatus,
                 stripeRefundId = refund?.providerRefundId,
                 providerRefundStatus = refund?.status?.name,

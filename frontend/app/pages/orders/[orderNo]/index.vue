@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   CustomerOrder,
   CustomerOrderItem,
-  CustomerOrderStatus,
+  CustomerOrderRefundStatus,
   CustomerShipment,
   CustomerShipmentTrack
 } from '~/types/customer-account'
@@ -15,12 +15,18 @@ import {
 import {
   customerCanPayOrder,
   customerCanRefundOrder,
-  customerOrderDisplayStatus,
   customerStatusTone,
   formatAddressLine,
   orderItemCount,
   parseProductSnapshot
 } from '~/utils/customer-display'
+import {
+  customerCanConfirmShipment,
+  customerOrderFulfillmentStatus,
+  customerOrderHasRefundHistory,
+  customerOrderMayHaveShipments,
+  customerOrderRefundRecords
+} from '~/utils/customer-order'
 import { useStorefrontI18n } from '~/composables/useStorefrontI18n'
 import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, isMobilePaymentDevice, openCustomerPaymentTab } from '~/utils/customer-payment'
 
@@ -28,12 +34,12 @@ definePageMeta({ middleware: ['customer-auth'] })
 
 const { t, formatDate, formatMoney, orderStatusLabel } = useStorefrontI18n()
 
-const SHIPMENT_STATUSES = new Set<CustomerOrderStatus>(['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'])
 const lifecycleSteps = computed(() => [
   { label: t('orderDetail.lifecycle.placed'), icon: 'i-lucide-receipt-text' },
   { label: t('orderDetail.lifecycle.payment'), icon: 'i-lucide-credit-card' },
   { label: t('orderDetail.lifecycle.shipped'), icon: 'i-lucide-package-check' },
-  { label: t('orderDetail.lifecycle.delivered'), icon: 'i-lucide-house' }
+  { label: t('orderDetail.lifecycle.delivered'), icon: 'i-lucide-house' },
+  { label: t('orderStatus.COMPLETED'), icon: 'i-lucide-circle-check' }
 ])
 
 const route = useRoute()
@@ -54,15 +60,18 @@ const isRefundStatusLoading = ref(false)
 const isOpeningPayment = ref(false)
 const requestError = ref('')
 const shipmentError = ref('')
+const refundError = ref('')
 const cancelFormOpen = ref(false)
 const cancelReason = ref('')
 const refundFormOpen = ref(false)
 const refundReason = ref('')
 const refundReasonDetail = ref('')
-const refundProviderStatus = ref<string | null>(null)
+const refundStatus = ref<CustomerOrderRefundStatus | null>(null)
+const refundHistoryKnown = ref(false)
 const now = ref(Date.now())
 let clockTimer: ReturnType<typeof setInterval> | null = null
 let orderLoadVersion = 0
+let orderScope = 0
 
 const refundReasonOptions = [
   { value: 'Changed my mind', key: 'changedMind' },
@@ -79,7 +88,14 @@ useHead(() => ({
 
 const itemCount = computed(() => orderItemCount(order.value?.items))
 const providerName = computed(() => order.value ? t(`customerPayment.provider.${customerOrderPaymentProvider(order.value)}`) : '')
-const isClosed = computed(() => ['CANCELLED', 'REFUNDED', 'DELETED'].includes(order.value?.status || ''))
+const fulfillmentStatus = computed(() => order.value ? customerOrderFulfillmentStatus(order.value, shipments.value) : null)
+const fulfillmentLabel = computed(() => fulfillmentStatus.value === 'UNSHIPPED'
+  ? t('orderFulfillment.unshipped')
+  : orderStatusLabel(fulfillmentStatus.value))
+const paymentLabel = computed(() => order.value?.payment_cancellation_pending
+  ? t('customerPayment.cancelling')
+  : t(`orderPaymentStatus.${order.value?.payment_status}`))
+const isClosed = computed(() => ['CANCELLED', 'UNSHIPPED', 'DELETED'].includes(fulfillmentStatus.value || ''))
 const expiresAt = computed(() => {
   if (!order.value?.expires_at) return null
   const value = customerPaymentDeadline(order.value.expires_at)
@@ -91,10 +107,14 @@ const remainingSeconds = computed(() => expiresAt.value === null
 const isPaymentProcessing = computed(() => order.value?.payment_status === 'PROCESSING')
 const isPaymentExpired = computed(() => customerCanPayOrder(order.value) && remainingSeconds.value !== null && remainingSeconds.value <= 0)
 const canCancel = computed(() => customerCanPayOrder(order.value))
-const canComplete = computed(() => order.value?.status === 'DELIVERED')
-const canRequestRefund = computed(() => customerCanRefundOrder(order.value))
+const canComplete = computed(() => order.value?.status === 'DELIVERED' && order.value.payment_status !== 'REFUNDING')
+const canRequestRefund = computed(() => customerCanRefundOrder(order.value) && fulfillmentStatus.value === 'PAID'
+  && (refundStatus.value?.remaining_refundable_amount == null || Number(refundStatus.value.remaining_refundable_amount) > 0))
 const isRefunding = computed(() => order.value?.payment_status === 'REFUNDING')
-const canQueryRefundStatus = computed(() => ['REFUNDING', 'REFUND_FAILED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(order.value?.payment_status || ''))
+const canQueryRefundStatus = computed(() => refundHistoryKnown.value || customerOrderHasRefundHistory(order.value))
+const actionsBusy = computed(() => isLoading.value || isRefreshing.value || isCancelling.value || isCompleting.value
+  || isRefundRequesting.value || isOpeningPayment.value)
+const refundRecords = computed(() => customerOrderRefundRecords(refundStatus.value))
 const canResumePayment = computed(() => Boolean(
   customerCanPayOrder(order.value)
   && !isPaymentExpired.value
@@ -106,13 +126,20 @@ const deadlineLabel = computed(() => {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`
 })
 const currentStage = computed(() => {
-  const status = order.value?.status
+  const status = fulfillmentStatus.value
   if (status === 'PENDING_PAYMENT') return 0
   if (status === 'PAID') return 1
   if (status === 'SHIPPED') return 2
-  if (status === 'DELIVERED' || status === 'COMPLETED') return 3
-  return -1
+  if (status === 'DELIVERED') return 3
+  if (status === 'COMPLETED') return 4
+  return order.value?.paid_at ? 1 : 0
 })
+
+function refundRecordLabel(status: string | null) {
+  const normalized = status?.trim().toUpperCase() || 'UNKNOWN'
+  return t(`orderRefundHistory.status.${['PENDING', 'PROCESSING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED', 'PROVIDER_RECORD_UNAVAILABLE'].includes(normalized)
+    ? normalized.replace(/^CANCELED$/, 'CANCELLED') : 'UNKNOWN'}`)
+}
 
 const itemDisplayLabels = computed(() => ({
   fallbackName: t('orderDetail.pieceFallback'),
@@ -150,42 +177,80 @@ function safeTrackingUrl(value: string | null) {
   }
 }
 
-async function loadOrder(showLoading = true) {
+async function loadOrder(showLoading = true, forceRefundRead = false) {
   const requestedOrderNo = orderNo.value
   const loadVersion = ++orderLoadVersion
-  if (showLoading) isLoading.value = true
-  else isRefreshing.value = true
+  let userId: number | null = null
+  const current = () => loadVersion === orderLoadVersion && orderNo.value === requestedOrderNo
+    && (!userId || session.userId.value === userId)
+  isLoading.value = showLoading
+  isRefreshing.value = !showLoading
+  isRefundStatusLoading.value = false
   requestError.value = ''
   shipmentError.value = ''
 
   try {
-    const userId = await session.requireSignIn()
-    if (loadVersion !== orderLoadVersion || !userId) return
+    userId = await session.requireSignIn()
+    if (!current() || !userId) return
     if (!requestedOrderNo) {
       requestError.value = t('orderDetail.errors.missingReference')
       return
     }
 
-    const result = await api.getOrder(requestedOrderNo)
-    if (loadVersion !== orderLoadVersion) return
-    order.value = result
-
-    if (SHIPMENT_STATUSES.has(result.status)) {
-      try {
-        const { list } = await api.getShipments(result.order_no)
-        if (loadVersion !== orderLoadVersion) return
-        shipments.value = (list || []).filter(shipment => shipment.status !== 'DELETED')
-      } catch (error: unknown) {
-        if (loadVersion !== orderLoadVersion) return
-        shipments.value = []
-        shipmentError.value = customerRequestMessage(error, t('orderDetail.errors.shipment'))
-      }
-    } else {
-      shipments.value = []
+    const readDetails = async () => {
+      const orderRead = api.getOrder(requestedOrderNo).then(detail => {
+        if (!current()) return false
+        if (detail.order_no !== requestedOrderNo) throw new Error(t('orderDetail.errors.load'))
+        order.value = detail
+        refundHistoryKnown.value ||= customerOrderHasRefundHistory(detail)
+        requestError.value = ''
+        return true
+      }).catch((error: unknown) => {
+        if (current()) requestError.value = customerRequestMessage(error, t('orderDetail.errors.load'))
+        return false
+      })
+      const shipmentRead = api.getShipments(requestedOrderNo).then(({ list }) => {
+        if (!current()) return
+        shipments.value = (list || []).filter(shipment => shipment.status !== 'DELETED' && shipment.order_no === requestedOrderNo)
+        shipmentError.value = ''
+      }).catch(async (error: unknown) => {
+        await orderRead
+        if (current() && (shipments.value.length || (order.value && customerOrderMayHaveShipments(order.value)))) {
+          shipmentError.value = customerRequestMessage(error, t('orderDetail.errors.shipment'))
+        }
+      })
+      const [loaded] = await Promise.all([orderRead, shipmentRead])
+      return loaded
     }
+
+    let detailRead = false
+    const initialRead = !forceRefundRead && !canQueryRefundStatus.value
+    if (initialRead) detailRead = await readDetails()
+    if (!current()) return
+
+    if (forceRefundRead || canQueryRefundStatus.value) {
+      refundHistoryKnown.value = true
+      refundError.value = ''
+      isRefundStatusLoading.value = true
+      try {
+        const refund = await api.getOrderRefundStatus(requestedOrderNo)
+        if (!current()) return
+        if (refund.order_no !== requestedOrderNo) throw new Error(t('orderDetail.errors.refundStatus'))
+        refundStatus.value = refund
+        if (order.value) {
+          order.value = { ...order.value, payment_status: refund.payment_status, has_refund_history: true }
+        }
+      } catch (error: unknown) {
+        if (!current()) return
+        refundError.value = customerRequestMessage(error, t('orderDetail.errors.refundStatus'))
+      } finally {
+        if (current()) isRefundStatusLoading.value = false
+      }
+      detailRead = await readDetails()
+    }
+    return detailRead && current() ? order.value : undefined
   } catch (error: unknown) {
-    if (loadVersion !== orderLoadVersion) return
-    requestError.value = customerRequestMessage(error, t('orderDetail.errors.load'))
+    if (current()) requestError.value = customerRequestMessage(error, t('orderDetail.errors.load'))
   } finally {
     if (loadVersion === orderLoadVersion) {
       isLoading.value = false
@@ -195,58 +260,70 @@ async function loadOrder(showLoading = true) {
 }
 
 async function cancelOrder() {
-  if (!order.value || !canCancel.value || isCancelling.value) return
+  if (!order.value || !canCancel.value || actionsBusy.value) return
   if (import.meta.client && !window.confirm(t('accountOrders.cancelConfirm', { orderNo: order.value.order_no }))) return
 
+  const activeOrderNo = order.value.order_no
+  const scope = orderScope
+  const userId = session.userId.value
   isCancelling.value = true
   requestError.value = ''
   try {
-    const cancelled = await api.cancelOrder(order.value.order_no, cancelReason.value.trim() || undefined)
-    cancelFormOpen.value = false
-    cancelReason.value = ''
-    await loadOrder(false)
-    if (order.value?.order_no === cancelled.order_no && order.value.status === 'CANCELLED' && !order.value.payment_cancellation_pending) {
-      checkoutSession.clear(cancelled.order_no)
-      toast.add({ title: t('orderDetail.notices.cancelled'), description: t('orderDetail.notices.cancelledDescription', { orderNo: cancelled.order_no }), color: 'success' })
+    let cancelError = ''
+    try {
+      await api.cancelOrder(activeOrderNo, cancelReason.value.trim() || undefined)
+    } catch (error: unknown) {
+      cancelError = customerRequestMessage(error, t('orderDetail.errors.cancel'))
     }
-  } catch (error: unknown) {
-    const message = customerRequestMessage(error, t('orderDetail.errors.cancel'))
-    await loadOrder(false)
-    if (order.value?.payment_cancellation_pending) {
+    if (scope !== orderScope || session.userId.value !== userId) return
+    const verified = await loadOrder(false)
+    if (scope !== orderScope || session.userId.value !== userId) return
+    if (verified?.order_no === activeOrderNo && verified.status === 'CANCELLED' && !verified.payment_cancellation_pending) {
+      cancelFormOpen.value = false
+      cancelReason.value = ''
+      checkoutSession.clear(activeOrderNo)
+      toast.add({ title: t('orderDetail.notices.cancelled'), description: t('orderDetail.notices.cancelledDescription', { orderNo: activeOrderNo }), color: 'success' })
+    } else if (verified?.payment_cancellation_pending) {
       cancelFormOpen.value = false
       requestError.value = t('customerPayment.cancellationPending')
-    } else if (order.value?.status !== 'CANCELLED') {
-      requestError.value = message
-      toast.add({ title: t('orderDetail.errors.cancelTitle'), description: message, color: 'error' })
+    } else {
+      requestError.value = cancelError || t('accountOrders.cancelUnconfirmed')
+      toast.add({ title: t('orderDetail.errors.cancelTitle'), description: requestError.value, color: 'warning' })
     }
   } finally {
-    isCancelling.value = false
+    if (scope === orderScope) isCancelling.value = false
   }
 }
 
 async function completeOrder() {
-  if (!order.value || !canComplete.value || isCompleting.value) return
+  if (!order.value || !canComplete.value || actionsBusy.value) return
 
+  const activeOrderNo = order.value.order_no
+  const scope = orderScope
+  const userId = session.userId.value
   isCompleting.value = true
   requestError.value = ''
   try {
-    await api.completeOrder(order.value.order_no)
+    const completed = await api.completeOrder(activeOrderNo)
+    if (scope !== orderScope || session.userId.value !== userId) return
+    if (completed.order_no !== activeOrderNo || completed.status !== 'COMPLETED') throw new Error(t('orderCompletion.error'))
     toast.add({
       title: t('orderCompletion.completedTitle'),
-      description: t('orderCompletion.completedDescription', { orderNo: order.value.order_no }),
+      description: t('orderCompletion.completedDescription', { orderNo: activeOrderNo }),
       color: 'success'
     })
     await loadOrder(false)
   } catch (error: unknown) {
+    if (scope !== orderScope || session.userId.value !== userId) return
     requestError.value = customerRequestMessage(error, t('orderCompletion.error'))
     toast.add({ title: t('orderCompletion.errorTitle'), description: requestError.value, color: 'error' })
   } finally {
-    isCompleting.value = false
+    if (scope === orderScope) isCompleting.value = false
   }
 }
 
 function openRefundForm() {
-  if (!canRequestRefund.value || isRefundRequesting.value) return
+  if (!canRequestRefund.value || actionsBusy.value) return
   refundReason.value = ''
   refundReasonDetail.value = ''
   refundFormOpen.value = true
@@ -264,64 +341,50 @@ function closeRefundFormOnEscape(event: KeyboardEvent) {
 }
 
 async function requestRefund() {
-  if (!order.value || !canRequestRefund.value || isRefundRequesting.value) return
+  if (!order.value || !canRequestRefund.value || actionsBusy.value) return
 
+  const activeOrderNo = order.value.order_no
+  const scope = orderScope
+  const userId = session.userId.value
   isRefundRequesting.value = true
   requestError.value = ''
   try {
     await api.refundOrder(
-      order.value.order_no,
+      activeOrderNo,
       refundReason.value.trim() || undefined,
       refundReasonDetail.value.trim() || undefined
     )
+    if (scope !== orderScope || session.userId.value !== userId) return
     refundFormOpen.value = false
     refundReason.value = ''
     refundReasonDetail.value = ''
     toast.add({
       title: t('orderDetail.notices.refundRequested'),
-      description: t('orderDetail.notices.refundRequestedDescription'),
+      description: t('orderRefundHistory.requestSubmitted'),
       color: 'success'
     })
-    await loadOrder(false)
+    await loadOrder(false, true)
   } catch (error: unknown) {
+    if (scope !== orderScope || session.userId.value !== userId) return
     requestError.value = customerRequestMessage(error, t('orderDetail.errors.refund'))
     toast.add({ title: t('orderDetail.errors.refundTitle'), description: requestError.value, color: 'error' })
   } finally {
-    isRefundRequesting.value = false
+    if (scope === orderScope) isRefundRequesting.value = false
   }
 }
 
 async function queryRefundStatus() {
-  if (!order.value || !canQueryRefundStatus.value || isRefundStatusLoading.value) return
-
-  isRefundStatusLoading.value = true
-  requestError.value = ''
-  try {
-    const result = await api.getOrderRefundStatus(order.value.order_no)
-    refundProviderStatus.value = result.provider_refund_status
-    order.value.status = result.order_status
-    order.value.payment_status = result.payment_status
-    const providerRefundStatus = result.provider_refund_status?.trim().toUpperCase()
-    const refundFailed = result.payment_status === 'REFUND_FAILED' || ['FAILED', 'CANCELLED', 'CANCELED'].includes(providerRefundStatus || '')
-    toast.add({
-      title: refundFailed ? t('paymentPage.result.refundFailedTitle') : t('orderDetail.notices.refundUpdated'),
-      description: refundFailed
-        ? t('paymentPage.result.refundFailedMessage')
-        : t(`orderPaymentStatus.${result.payment_status}`),
-      color: refundFailed ? 'error' : result.payment_status === 'REFUNDED' ? 'success' : 'neutral'
-    })
-  } catch (error: unknown) {
-    requestError.value = customerRequestMessage(error, t('orderDetail.errors.refundStatus'))
-    toast.add({ title: t('orderDetail.errors.refundStatusTitle'), description: requestError.value, color: 'error' })
-  } finally {
-    isRefundStatusLoading.value = false
-  }
+  if (!order.value || !canQueryRefundStatus.value || actionsBusy.value) return
+  await loadOrder(false, true)
 }
 
 async function openPaymentCheckout() {
-  if (!order.value || !canResumePayment.value || isOpeningPayment.value || import.meta.server) return
+  if (!order.value || !canResumePayment.value || actionsBusy.value || import.meta.server) return
 
   const activeOrder = order.value
+  const scope = orderScope
+  const userId = session.userId.value
+  const current = () => scope === orderScope && session.userId.value === userId
   const mobile = isMobilePaymentDevice()
   const paymentWindow = openCustomerPaymentTab()
   if (!paymentWindow) {
@@ -333,6 +396,10 @@ async function openPaymentCheckout() {
   requestError.value = ''
   try {
     const payment = await api.getOrderPayment(activeOrder.order_no)
+    if (!current()) {
+      if (!paymentWindow.closed) paymentWindow.close()
+      return
+    }
     activeOrder.status = payment.status
     activeOrder.payment_status = payment.payment_status
     activeOrder.expires_at = payment.expires_at
@@ -344,6 +411,10 @@ async function openPaymentCheckout() {
       return
     }
     const checkout = await api.openOrderCheckout(activeOrder.order_no, mobile)
+    if (!current()) {
+      if (!paymentWindow.closed) paymentWindow.close()
+      return
+    }
     const target = customerCheckoutTarget(checkout, activeOrder)
     if (!target) throw new Error(t('orderDetail.errors.invalidLink'))
     if (paymentWindow.closed) throw new Error(t('orderDetail.errors.popup'))
@@ -355,9 +426,11 @@ async function openPaymentCheckout() {
     })
   } catch (error: unknown) {
     if (!paymentWindow.closed) paymentWindow.close()
+    if (!current()) return
     const failure = customerRequestDetails(error, t('checkoutPage.errors.open'))
     try {
       const payment = await api.getOrderPayment(activeOrder.order_no)
+      if (!current()) return
       if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(activeOrder.order_no)
       if (!customerCanPayOrder(payment)) {
         await navigateTo(`/orders/${encodeURIComponent(activeOrder.order_no)}/payment/result`)
@@ -366,11 +439,12 @@ async function openPaymentCheckout() {
     } catch {
       // Keep the checkout failure when the payment status fallback is unavailable.
     }
+    if (!current()) return
     requestError.value = failure.message
     toast.add({ title: t('orderDetail.errors.checkoutTitle'), description: failure.message, color: 'error' })
     await loadOrder(false)
   } finally {
-    isOpeningPayment.value = false
+    if (scope === orderScope) isOpeningPayment.value = false
   }
 }
 
@@ -380,8 +454,12 @@ onMounted(() => {
   void loadOrder()
 })
 
-watch(orderNo, (nextOrderNo, previousOrderNo) => {
-  if (!nextOrderNo || nextOrderNo === previousOrderNo) return
+watch(orderNo, () => {
+  orderScope += 1
+  isCancelling.value = false
+  isCompleting.value = false
+  isRefundRequesting.value = false
+  isOpeningPayment.value = false
   order.value = null
   shipments.value = []
   requestError.value = ''
@@ -389,14 +467,17 @@ watch(orderNo, (nextOrderNo, previousOrderNo) => {
   cancelReason.value = ''
   refundReason.value = ''
   refundReasonDetail.value = ''
-  refundProviderStatus.value = null
+  refundStatus.value = null
+  refundHistoryKnown.value = false
+  refundError.value = ''
   cancelFormOpen.value = false
   refundFormOpen.value = false
   void loadOrder()
-})
+}, { flush: 'sync' })
 
 onBeforeUnmount(() => {
   orderLoadVersion += 1
+  orderScope += 1
   if (clockTimer) clearInterval(clockTimer)
   document.removeEventListener('keydown', closeRefundFormOnEscape)
 })
@@ -422,9 +503,10 @@ onBeforeUnmount(() => {
             <p class="order-title-copy">{{ t('orderDetail.placedPieces', { date: formatDate(order.created_at, 'long'), count: itemCount }) }}</p>
           </div>
           <div class="order-title-status">
-            <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderDisplayStatus(order))}`">{{ orderStatusLabel(customerOrderDisplayStatus(order)) }}</span>
+            <span class="status-pill" :class="`tone-${customerStatusTone(fulfillmentStatus)}`">{{ fulfillmentLabel }}</span>
+            <small>{{ paymentLabel }}</small>
             <strong>{{ formatMoney(order.total_amount, order.currency) }}</strong>
-            <button type="button" :aria-label="isRefreshing ? t('orderDetail.refreshing') : t('orderDetail.refresh')" :disabled="isRefreshing" @click="loadOrder(false)">
+            <button type="button" :aria-label="isRefreshing ? t('orderDetail.refreshing') : t('orderDetail.refresh')" :disabled="actionsBusy" @click="loadOrder(false)">
               <UIcon :name="isRefreshing ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ spinning: isRefreshing }" />
               {{ isRefreshing ? t('orderDetail.refreshing') : t('orderDetail.refresh') }}
             </button>
@@ -436,7 +518,7 @@ onBeforeUnmount(() => {
     <div v-if="requestError" class="store-container order-notice error" role="status">
       <UIcon name="i-lucide-circle-alert" />
       <span>{{ requestError }}</span>
-      <button type="button" @click="loadOrder(false)">{{ t('orderDetail.tryAgain') }}</button>
+      <button type="button" :disabled="actionsBusy" @click="loadOrder(false)">{{ t('orderDetail.tryAgain') }}</button>
     </div>
 
     <section v-if="isLoading && !order" class="store-container order-loading" aria-live="polite">
@@ -465,7 +547,7 @@ onBeforeUnmount(() => {
             <span><UIcon :name="currentStage > index ? 'i-lucide-check' : step.icon" /></span>
             <div>
               <strong>{{ step.label }}</strong>
-              <small>{{ stepDate(index) ? formatDate(stepDate(index), 'long') : t('orderDetail.lifecycle.pending') }}</small>
+              <small v-if="stepDate(index) || currentStage < index">{{ stepDate(index) ? formatDate(stepDate(index), 'long') : t('orderDetail.lifecycle.pending') }}</small>
             </div>
           </li>
         </ol>
@@ -480,7 +562,7 @@ onBeforeUnmount(() => {
           <span v-else-if="!isPaymentExpired">{{ t('orderDetail.completePayment') }}</span>
           <span v-else>{{ t('orderDetail.refreshFinalStatus') }}</span>
         </div>
-            <button v-if="canResumePayment" type="button" :disabled="isOpeningPayment" @click="openPaymentCheckout">
+            <button v-if="canResumePayment" type="button" :disabled="actionsBusy" @click="openPaymentCheckout">
           <UIcon :name="isOpeningPayment ? 'i-lucide-loader-circle' : 'i-lucide-external-link'" :class="{ spinning: isOpeningPayment }" />
               {{ t(isOpeningPayment ? 'customerPayment.opening' : 'customerPayment.continue', { provider: providerName }) }}
         </button>
@@ -542,18 +624,24 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <section v-if="SHIPMENT_STATUSES.has(order.status)" class="order-section shipment-section">
+          <section v-if="shipments.length || shipmentError || ['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'].includes(fulfillmentStatus || '')" class="order-section shipment-section">
             <header class="section-heading">
               <div><p>{{ t('orderDetail.trackingSection') }}</p><h2>{{ t('orderDetail.deliveryProgress') }}</h2></div>
               <UIcon name="i-lucide-truck" />
             </header>
-            <div v-if="shipmentError" class="shipment-empty"><UIcon name="i-lucide-info" /><span>{{ shipmentError }}</span></div>
-            <div v-else-if="!shipments.length" class="shipment-empty"><UIcon name="i-lucide-package" /><span>{{ t('orderDetail.trackingEmpty') }}</span></div>
-            <div v-else class="shipment-list">
+            <div v-if="shipmentError" class="shipment-empty" role="status"><UIcon name="i-lucide-info" /><span>{{ shipmentError }}</span></div>
+            <div v-else-if="!shipments.length && !isLoading && !isRefreshing" class="shipment-empty"><UIcon name="i-lucide-package" /><span>{{ t('orderDetail.trackingEmpty') }}</span></div>
+            <div v-if="shipments.length" class="shipment-list">
               <article v-for="shipment in shipments" :key="shipment.shipment_no" class="shipment">
                 <header>
                   <div><span>{{ shipment.carrier.toUpperCase() }} · {{ shipment.shipment_no }}</span><strong>{{ orderStatusLabel(shipment.status) }}</strong></div>
-                  <a v-if="safeTrackingUrl(shipment.tracking_url)" :href="safeTrackingUrl(shipment.tracking_url)!" target="_blank" rel="noopener noreferrer">{{ t('orderDetail.trackParcel') }} <UIcon name="i-lucide-external-link" /></a>
+                  <div class="shipment-actions">
+                    <a v-if="safeTrackingUrl(shipment.tracking_url)" :href="safeTrackingUrl(shipment.tracking_url)!" target="_blank" rel="noopener noreferrer">{{ t('orderDetail.trackParcel') }} <UIcon name="i-lucide-external-link" /></a>
+                    <NuxtLink :to="{ path: '/account/logistics', query: { order_no: order.order_no, shipment_no: shipment.shipment_no } }">
+                      {{ t(customerCanConfirmShipment(shipment) ? 'accountLogistics.confirmDelivery' : 'accountOrders.track') }}
+                      <UIcon name="i-lucide-chevron-right" />
+                    </NuxtLink>
+                  </div>
                 </header>
                 <dl>
                   <div><dt>{{ t('orderDetail.trackingNumber') }}</dt><dd>{{ shipment.tracking_no || t('orderDetail.pending') }}</dd></div>
@@ -573,7 +661,7 @@ onBeforeUnmount(() => {
 
         <aside class="order-summary">
           <p class="store-eyebrow">{{ t('orderDetail.summary') }}</p>
-          <h2>{{ orderStatusLabel(customerOrderDisplayStatus(order)) }}</h2>
+          <h2>{{ fulfillmentLabel }}</h2>
           <dl class="summary-lines">
             <div><dt>{{ t('orderDetail.items') }}</dt><dd>{{ formatMoney(order.items_subtotal, order.currency) }}</dd></div>
             <div><dt>{{ t('orderDetail.shipping') }}</dt><dd>{{ formatMoney(order.shipping_fee, order.currency) }}</dd></div>
@@ -582,12 +670,12 @@ onBeforeUnmount(() => {
           </dl>
           <div class="summary-total"><span>{{ t('orderDetail.total') }}</span><strong>{{ formatMoney(order.total_amount, order.currency) }}</strong></div>
           <div v-if="canComplete" class="order-completion-action">
-            <button class="primary-button" type="button" :disabled="isCompleting" @click="completeOrder"><UIcon :name="isCompleting ? 'i-lucide-loader-circle' : 'i-lucide-circle-check'" :class="{ spinning: isCompleting }" /> {{ isCompleting ? t('orderCompletion.completing') : t('orderCompletion.complete') }}</button>
+            <button class="primary-button" type="button" :disabled="actionsBusy" @click="completeOrder"><UIcon :name="isCompleting ? 'i-lucide-loader-circle' : 'i-lucide-circle-check'" :class="{ spinning: isCompleting }" /> {{ isCompleting ? t('orderCompletion.completing') : t('orderCompletion.complete') }}</button>
           </div>
 
           <dl class="summary-dates">
             <div><dt>{{ t('orderDetail.orderNumber') }}</dt><dd>{{ order.order_no }}</dd></div>
-            <div><dt>{{ t('orderDetail.payment') }}</dt><dd>{{ t(`orderPaymentStatus.${order.payment_status}`) }}</dd></div>
+            <div><dt>{{ t('orderDetail.payment') }}</dt><dd>{{ paymentLabel }}</dd></div>
             <div><dt>{{ t('orderDetail.placed') }}</dt><dd>{{ formatDate(order.created_at, 'long') }}</dd></div>
             <div v-if="order.paid_at"><dt>{{ t('orderDetail.paid') }}</dt><dd>{{ formatDate(order.paid_at, 'long') }}</dd></div>
             <div v-if="order.cancelled_at"><dt>{{ t('orderDetail.cancelled') }}</dt><dd>{{ formatDate(order.cancelled_at, 'long') }}</dd></div>
@@ -598,11 +686,11 @@ onBeforeUnmount(() => {
           <div v-if="order.refund_reason_detail" class="cancel-reason"><span>{{ t('orderDetail.refundDetailsLabel') }}</span><p>{{ order.refund_reason_detail }}</p></div>
 
           <div class="summary-actions">
-            <button v-if="canResumePayment" class="primary-button" type="button" :disabled="isOpeningPayment" @click="openPaymentCheckout"><UIcon :name="isOpeningPayment ? 'i-lucide-loader-circle' : 'i-lucide-external-link'" :class="{ spinning: isOpeningPayment }" /> {{ t(isOpeningPayment ? 'customerPayment.opening' : 'customerPayment.continue', { provider: providerName }) }}</button>
-            <NuxtLink v-if="order.status === 'CANCELLED' && !order.payment_cancellation_pending" to="/checkout"><UIcon name="i-lucide-shopping-bag" /> {{ t('customerPayment.restartCheckout') }}</NuxtLink>
-            <button v-if="canCancel" class="danger-link" type="button" :disabled="isCancelling" @click="cancelFormOpen = !cancelFormOpen"><UIcon name="i-lucide-circle-x" /> {{ cancelFormOpen ? t('orderDetail.closeCancellation') : t('orderDetail.cancel') }}</button>
-            <button v-if="canRequestRefund" class="danger-link" type="button" :disabled="isRefundRequesting" @click="openRefundForm"><UIcon :name="isRefundRequesting ? 'i-lucide-loader-circle' : 'i-lucide-rotate-ccw'" :class="{ spinning: isRefundRequesting }" /> {{ isRefundRequesting ? t('orderDetail.requestingRefund') : order.payment_status === 'PARTIALLY_REFUNDED' ? t('orderDetail.requestRemainingRefund') : t('orderDetail.requestRefund') }}</button>
-            <button v-if="canQueryRefundStatus" class="outline-button" type="button" :disabled="isRefundStatusLoading" @click="queryRefundStatus"><UIcon :name="isRefundStatusLoading ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ spinning: isRefundStatusLoading }" /> {{ isRefundStatusLoading ? t('orderDetail.checkingRefund') : t('orderDetail.checkRefund') }}</button>
+            <button v-if="canResumePayment" class="primary-button" type="button" :disabled="actionsBusy" @click="openPaymentCheckout"><UIcon :name="isOpeningPayment ? 'i-lucide-loader-circle' : 'i-lucide-external-link'" :class="{ spinning: isOpeningPayment }" /> {{ t(isOpeningPayment ? 'customerPayment.opening' : 'customerPayment.continue', { provider: providerName }) }}</button>
+            <CustomerOrderRebuy :order="order" :disabled="actionsBusy" />
+            <button v-if="canCancel" class="danger-link" type="button" :disabled="actionsBusy" @click="cancelFormOpen = !cancelFormOpen"><UIcon name="i-lucide-circle-x" /> {{ cancelFormOpen ? t('orderDetail.closeCancellation') : t('orderDetail.cancel') }}</button>
+            <button v-if="canRequestRefund" class="danger-link" type="button" :disabled="actionsBusy" @click="openRefundForm"><UIcon :name="isRefundRequesting ? 'i-lucide-loader-circle' : 'i-lucide-rotate-ccw'" :class="{ spinning: isRefundRequesting }" /> {{ isRefundRequesting ? t('orderDetail.requestingRefund') : order.payment_status === 'PARTIALLY_REFUNDED' ? t('orderDetail.requestRemainingRefund') : t('orderDetail.requestRefund') }}</button>
+            <button v-if="canQueryRefundStatus" class="outline-button" type="button" :disabled="actionsBusy" @click="queryRefundStatus"><UIcon :name="isRefundStatusLoading ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ spinning: isRefundStatusLoading }" /> {{ isRefundStatusLoading ? t('orderDetail.checkingRefund') : t('orderDetail.checkRefund') }}</button>
             <NuxtLink
               class="support-ticket-link"
               :to="{ path: '/account/support-tickets', query: { create: '1', order_no: order.order_no } }"
@@ -614,18 +702,44 @@ onBeforeUnmount(() => {
 
           <div v-if="isRefunding" class="refund-notice">
             <UIcon name="i-lucide-circle-dollar-sign" />
-            <span>{{ t('orderDetail.refundInProgress') }}{{ refundProviderStatus ? ` · ${t('orderDetail.refundProviderStatus', { status: refundProviderStatus })}` : '' }}</span>
+            <span>{{ t('orderDetail.refundInProgress') }}</span>
           </div>
           <div v-else-if="order.payment_status === 'REFUND_FAILED'" class="refund-notice" role="status">
             <UIcon name="i-lucide-circle-alert" />
             <span>{{ t('paymentPage.result.refundFailedMessage') }}</span>
           </div>
 
+          <section v-if="canQueryRefundStatus" class="refund-history" :aria-label="t('orderRefundHistory.title')">
+            <h3>{{ t('orderRefundHistory.title') }}</h3>
+            <p v-if="refundError" role="status">{{ refundError }}</p>
+            <template v-if="refundStatus">
+              <p v-if="refundError">{{ t('orderRefundHistory.lastAvailable') }}</p>
+              <dl class="summary-lines">
+                <div>
+                  <dt>{{ t('orderRefundHistory.refunded') }}</dt>
+                  <dd>{{ refundStatus.refunded_amount == null ? t('orderRefundHistory.amountUnavailable') : formatMoney(refundStatus.refunded_amount, order.currency) }}</dd>
+                </div>
+                <div>
+                  <dt>{{ t('orderRefundHistory.remaining') }}</dt>
+                  <dd>{{ refundStatus.remaining_refundable_amount == null ? t('orderRefundHistory.amountUnavailable') : formatMoney(refundStatus.remaining_refundable_amount, order.currency) }}</dd>
+                </div>
+              </dl>
+              <ul v-if="refundRecords.length" class="refund-records">
+                <li v-for="(record, index) in refundRecords" :key="record.provider_refund_id || record.stripe_refund_id || index">
+                  <span>{{ refundRecordLabel(record.provider_refund_status) }}</span>
+                  <strong>{{ record.refund_amount == null ? t('orderRefundHistory.amountUnavailable') : formatMoney(record.refund_amount, record.currency || order.currency) }}</strong>
+                  <small v-if="record.provider_refund_id || record.stripe_refund_id">{{ t('orderRefundHistory.reference') }} · {{ record.provider_refund_id || record.stripe_refund_id }}</small>
+                </li>
+              </ul>
+              <p v-else-if="refundStatus.provider_refund_status">{{ refundRecordLabel(refundStatus.provider_refund_status) }}</p>
+            </template>
+          </section>
+
           <form v-if="cancelFormOpen && canCancel" class="cancel-form" @submit.prevent="cancelOrder">
             <label for="order-cancel-reason">{{ t('orderDetail.reason') }} <small>{{ t('orderDetail.optional') }}</small></label>
             <textarea id="order-cancel-reason" v-model="cancelReason" maxlength="200" rows="3" :placeholder="t('orderDetail.cancellationPlaceholder')" />
             <span>{{ cancelReason.length }} / 200</span>
-            <button type="submit" :disabled="isCancelling"><UIcon :name="isCancelling ? 'i-lucide-loader-circle' : 'i-lucide-trash-2'" :class="{ spinning: isCancelling }" /> {{ isCancelling ? t('orderDetail.cancelling') : t('orderDetail.confirmCancellation') }}</button>
+            <button type="submit" :disabled="actionsBusy"><UIcon :name="isCancelling ? 'i-lucide-loader-circle' : 'i-lucide-trash-2'" :class="{ spinning: isCancelling }" /> {{ isCancelling ? t('orderDetail.cancelling') : t('orderDetail.confirmCancellation') }}</button>
           </form>
         </aside>
       </div>
@@ -652,7 +766,7 @@ onBeforeUnmount(() => {
           <span class="refund-form-count">{{ refundReasonDetail.length }} / 200</span>
           <div class="refund-form-actions">
             <button type="button" class="outline-button" :disabled="isRefundRequesting" @click="closeRefundForm">{{ t('orderDetail.cancelAction') }}</button>
-            <button type="submit" class="danger-link" :disabled="isRefundRequesting"><UIcon :name="isRefundRequesting ? 'i-lucide-loader-circle' : 'i-lucide-rotate-ccw'" :class="{ spinning: isRefundRequesting }" /> {{ isRefundRequesting ? t('orderDetail.requestingRefund') : t('orderDetail.confirmRefund') }}</button>
+            <button type="submit" class="danger-link" :disabled="actionsBusy"><UIcon :name="isRefundRequesting ? 'i-lucide-loader-circle' : 'i-lucide-rotate-ccw'" :class="{ spinning: isRefundRequesting }" /> {{ isRefundRequesting ? t('orderDetail.requestingRefund') : t('orderDetail.confirmRefund') }}</button>
           </div>
         </form>
       </section>
@@ -673,6 +787,7 @@ onBeforeUnmount(() => {
 .order-title-layout h1 { margin: 0; font-family: 'Playfair Display', Georgia, serif; font-size: 49px; font-weight: 500; letter-spacing: 0; line-height: 1; }
 .order-title-copy { margin: 15px 0 0; color: var(--store-muted); font-size: 12px; }
 .order-title-status { display: flex; align-items: flex-end; flex-direction: column; gap: 12px; }
+.order-title-status > small { color: var(--store-muted); font-size: 11px; }
 .order-title-status > strong { font-family: 'Playfair Display', Georgia, serif; font-size: 31px; font-weight: 500; }
 .order-title-status button { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; color: var(--store-muted); background: none; cursor: pointer; font-family: 'DM Mono', monospace; font-size: 8px; text-transform: uppercase; }
 .order-title-status button:disabled { cursor: wait; opacity: .55; }
@@ -701,7 +816,7 @@ onBeforeUnmount(() => {
 .order-missing p:not(.store-eyebrow) { color: var(--store-muted); font-size: 12px; }
 
 .order-progress-band { border-bottom: 1px solid var(--store-line); background: #fff; }
-.order-progress { min-height: 105px; display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); align-items: center; padding-block: 18px; }
+.order-progress { min-height: 105px; display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); align-items: center; padding-block: 18px; }
 .order-progress li { position: relative; display: grid; grid-template-columns: 38px minmax(0,1fr); align-items: center; gap: 10px; list-style: none; }
 .order-progress li:not(:last-child)::after { position: absolute; top: 19px; right: 13px; left: 51px; height: 1px; background: var(--store-line); content: ''; }
 .order-progress li > span { width: 38px; height: 38px; z-index: 1; display: grid; place-items: center; border: 1px solid var(--store-line); color: var(--store-muted); background: #fff; }
@@ -796,6 +911,13 @@ onBeforeUnmount(() => {
 .summary-actions .support-ticket-link { border: 1px solid var(--store-wine); color: var(--store-wine); background: rgba(154,64,85,.06); }
 .summary-actions .support-ticket-link:hover { color: #fff; background: var(--store-wine); }
 .summary-actions .danger-link { border: 0; color: #963f4f; background: none; cursor: pointer; }
+.shipment-actions { align-items: flex-end; gap: 8px; }
+.refund-history { margin-top: 20px; font-size: 12px; }
+.refund-history h3 { margin: 0; font-size: 14px; }
+.refund-history p { margin: 8px 0 0; color: var(--store-muted); }
+.refund-records { display: grid; gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; }
+.refund-records li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding-top: 8px; border-top: 1px solid var(--store-line); }
+.refund-records small { grid-column: 1 / -1; overflow-wrap: anywhere; color: var(--store-muted); }
 .primary-button { min-height: 41px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 15px; border: 1px solid var(--store-ink); color: #fff; background: var(--store-ink); cursor: pointer; font-family: 'DM Mono', monospace; font-size: 8px; text-decoration: none; text-transform: uppercase; }
 .primary-button:hover { color: var(--store-ink); background: transparent; }
 .primary-button:disabled { cursor: wait; opacity: .55; }
@@ -832,7 +954,7 @@ onBeforeUnmount(() => {
   .order-item-image { width: 66px; height: 84px; }
   .order-item-quantity { display: none; }
   .order-progress { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 15px 0; }
-  .order-progress li:nth-child(2)::after { display: none; }
+  .order-progress li:nth-child(even)::after { display: none; }
 }
 
 @media (max-width: 720px) {
@@ -840,7 +962,7 @@ onBeforeUnmount(() => {
   .order-title-layout h1 { font-size: 42px; }
   .order-title-status { align-items: flex-start; }
   .order-progress { grid-template-columns: 1fr; padding-block: 20px; }
-  .order-progress li:not(:last-child)::after { top: 38px; right: auto; bottom: -15px; left: 18px; width: 1px; height: auto; }
+  .order-progress li:not(:last-child)::after { display: block; top: 38px; right: auto; bottom: -15px; left: 18px; width: 1px; height: auto; }
   .order-content, .order-loading { grid-template-columns: 1fr; }
   .order-summary { position: static; order: -1; }
   .order-payment-notice { grid-template-columns: 28px minmax(0,1fr); }

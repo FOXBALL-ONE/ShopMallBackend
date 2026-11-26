@@ -16,7 +16,10 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.customerFacingStatus
 import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
+import top.foxball.shopmall.entity.jdbc.hasRefundHistory
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.OrderPageQuery
@@ -337,6 +340,7 @@ class OrderController(
         @AuthenticationPrincipal userId: Long,
         @RequestParam("page", defaultValue = "1") @Min(1) page: Int,
         @RequestParam("size", defaultValue = "25") @Min(1) @Max(100) pageSize: Int,
+        @RequestParam("status", required = false) status: String? = null,
     ): ResponseEntity<Response> {
         data class ItemData(
             val id: Long,
@@ -382,6 +386,8 @@ class OrderController(
             val status: String,
             @param:JsonProperty("payment_status")
             val paymentStatus: String,
+            @param:JsonProperty("has_refund_history")
+            val hasRefundHistory: Boolean,
             @param:JsonProperty("items_subtotal")
             val itemsSubtotal: BigDecimal,
             @param:JsonProperty("shipping_fee")
@@ -433,7 +439,11 @@ class OrderController(
             val pagination: Pagination,
         )
 
-        val pagedData = orderService.listCustomer(userId, OrderPageQuery(page - 1, pageSize))
+        val statuses = status?.split(',')?.map { token ->
+            OrderStatus.entries.firstOrNull { it.name == token.trim() }
+                ?: throw ParamErrorException("status 必须是大写订单状态，多个状态用英文逗号分隔")
+        }?.toSet()
+        val pagedData = orderService.listCustomer(userId, OrderPageQuery(page - 1, pageSize, statuses))
         val list = pagedData.content.map { view ->
             val order = view.order
             val address = order.shippingAddress
@@ -441,8 +451,9 @@ class OrderController(
                 id = requireNotNull(order.id),
                 orderNo = order.orderNo,
                 customerId = order.customerId,
-                status = order.status.name,
+                status = order.customerFacingStatus.name,
                 paymentStatus = order.paymentStatus.name,
+                hasRefundHistory = order.hasRefundHistory(),
                 itemsSubtotal = order.itemsSubtotal,
                 shippingFee = order.shippingFee,
                 taxAmount = order.taxAmount,
@@ -587,6 +598,8 @@ class OrderController(
             val refundReason: String?,
             @param:JsonProperty("refund_reason_detail")
             val refundReasonDetail: String?,
+            @param:JsonProperty("has_refund_history")
+            val hasRefundHistory: Boolean,
             @param:JsonProperty("created_at")
             val createdAt: Instant?,
             @param:JsonProperty("updated_at")
@@ -601,8 +614,9 @@ class OrderController(
             id = requireNotNull(order.id),
             orderNo = order.orderNo,
             customerId = order.customerId,
-            status = order.status.name,
+            status = order.customerFacingStatus.name,
             paymentStatus = order.paymentStatus.name,
+            hasRefundHistory = order.hasRefundHistory(),
             itemsSubtotal = order.itemsSubtotal,
             shippingFee = order.shippingFee,
             taxAmount = order.taxAmount,
@@ -871,7 +885,7 @@ class OrderController(
         val rs = Response(
             id = requireNotNull(order.id),
             orderNo = order.orderNo,
-            status = order.status.name,
+            status = order.customerFacingStatus.name,
         )
         return builder.ok()
             .data(rs)

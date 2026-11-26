@@ -14,6 +14,8 @@ import top.foxball.shopmall.service.payMent.alipay.AlipayGateway
 import top.foxball.shopmall.service.payMent.alipay.AlipayGatewayException
 import top.foxball.shopmall.service.payMent.alipay.AlipayHttpsTransport
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
+import top.foxball.shopmall.service.payMent.alipay.AlipayRefundQuery
+import top.foxball.shopmall.service.payMent.alipay.AlipayRefundRejectedException
 import top.foxball.shopmall.service.payMent.alipay.AlipaySdkConfiguration
 import java.io.IOException
 import java.math.BigDecimal
@@ -253,6 +255,8 @@ class AlipaySdkTest {
             signed("alipay_trade_fastpay_refund_query_response", refundResult("REFUND_SUCCESS").replace(REFUND_NO, "wrong")),
             signed("alipay_trade_refund_response", """{"code":"10000","out_trade_no":"$ORDER_NO","trade_no":"$TRADE_NO","out_request_no":"other-refund"}"""),
             signed("alipay_trade_fastpay_refund_query_response", refundResult("REFUND_SUCCESS").replace("\"refund_status\":\"REFUND_SUCCESS\",", "")),
+            signed("alipay_trade_fastpay_refund_query_response", """{"code":"40004","sub_code":"ACQ.REFUND_NOT_EXIST"}"""),
+            signed("alipay_trade_fastpay_refund_query_response", """{"code":"40004","sub_code":"ACQ.REFUND_NOT_EXIST","refund_currency":"USD"}"""),
         ))
         assertTrue(gateway.close(ORDER_NO, TRADE_NO))
         assertTrue(transport.requests.first().contains("\"trade_no\":\"$TRADE_NO\""))
@@ -263,20 +267,55 @@ class AlipaySdkTest {
         assertFailsWith<AlipayGatewayException> {
             gateway.refund(ORDER_NO, REFUND_NO, BigDecimal("20.00"), expectedTradeNo = TRADE_NO)
         }
-        assertEquals(BigDecimal("20.00"), gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO))
+        assertEquals(
+            AlipayRefundQuery.Confirmed(BigDecimal("20.00")),
+            gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO),
+        )
         assertFailsWith<AlipayGatewayException> {
             gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = "another-trade")
         }
-        assertNull(gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO))
+        assertEquals(AlipayRefundQuery.Processing, gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO))
         assertFailsWith<AlipayGatewayException> { gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO) }
         assertFailsWith<AlipayGatewayException> {
             gateway.refund(ORDER_NO, REFUND_NO, BigDecimal("20.00"), expectedTradeNo = TRADE_NO)
         }
+        assertEquals(AlipayRefundQuery.Unconfirmed, gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO))
         assertNull(gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO))
+        assertFailsWith<AlipayGatewayException> { gateway.queryRefund(ORDER_NO, REFUND_NO, expectedTradeNo = TRADE_NO) }
         for ((index, request) in transport.requests.drop(5).withIndex()) {
             val content = JsonMapper().readTree(request)
             assertEquals(REFUND_NO, content.path("out_request_no").asString())
             assertEquals(if (index == 3) "another-trade" else TRADE_NO, content.path("trade_no").asString())
+        }
+    }
+
+    @Test
+    fun `only signed and correctly bound refund rejections are terminal`() {
+        val (gateway, transport) = gateway()
+        val name = "alipay_trade_refund_response"
+        val finished = """{"code":"40004","sub_code":"ACQ.TRADE_HAS_FINISHED"}"""
+        transport.responses.addAll(listOf(
+            signed(name, finished),
+            signed(name, """{"code":"40004","sub_code":"ACQ.TRADE_NOT_ALLOW_REFUND","out_request_no":"$REFUND_NO"}"""),
+            signed(name, """{"code":"40004","sub_code":"ACQ.SYSTEM_ERROR"}"""),
+            signed(name, """{"code":"40004","sub_code":"ACQ.SELLER_BALANCE_NOT_ENOUGH"}"""),
+            signed(name, """{"code":"40004","sub_code":"ACQ.DISCORDANT_REPEAT_REQUEST"}"""),
+            signed(name, """{"code":"40004","sub_code":"ACQ.TRADE_HAS_FINISHED","out_request_no":"other-refund"}"""),
+            signed(name, finished.replace("40004", "20000")),
+            """{"$name":$finished,"sign":"invalid"}""",
+        ))
+
+        for (expectedCode in listOf("ACQ.TRADE_HAS_FINISHED", "ACQ.TRADE_NOT_ALLOW_REFUND")) {
+            val rejected = assertFailsWith<AlipayRefundRejectedException> {
+                gateway.refund(ORDER_NO, REFUND_NO, BigDecimal("20.00"), TRADE_NO)
+            }
+            assertEquals(expectedCode, rejected.rejectionCode)
+        }
+        repeat(6) {
+            val unverified = assertFailsWith<AlipayGatewayException> {
+                gateway.refund(ORDER_NO, REFUND_NO, BigDecimal("20.00"), TRADE_NO)
+            }
+            assertFalse(unverified is AlipayRefundRejectedException)
         }
     }
 

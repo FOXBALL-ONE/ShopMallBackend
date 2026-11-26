@@ -109,7 +109,9 @@ class ShipmentServiceImpl(
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
         replay(adminId, CREATE_SHIPMENT, idempotencyKey, requestHash)?.let {
             val shipment = shipmentRepository.findById(it).orElse(null) ?: throw ShipmentNotFoundException()
-            if (shipment.status == ShipmentStatus.LABEL_PENDING) {
+            if (shipment.status == ShipmentStatus.LABEL_PENDING && !order.hasShipmentRefundHold() &&
+                !hasUnresolvedShipmentDispute(order, stripeWebhookEventRepository, outboxEventRepository)
+            ) {
                 requeueFailedShipmentTask(it, "SHIPMENT_LABEL_REQUESTED")
             }
             return ShipmentDetails(
@@ -123,6 +125,12 @@ class ShipmentServiceImpl(
             order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)
         ) {
             throw OrderStatusException("当前订单不可创建运单")
+        }
+        if (order.hasAlipayShipmentFundingHold()) {
+            throw OrderStatusException("订单支付宝退款尚待处理或核查，不可创建运单")
+        }
+        if (order.hasShipmentRefundHold()) {
+            throw OrderStatusException("订单退款尚待处理或核查，不可创建运单")
         }
         requireDisputeCleared(order)
         val orderId = requireNotNull(order.id)
@@ -410,7 +418,6 @@ class ShipmentServiceImpl(
                     .findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(shipmentId),
             )
         }
-        if (shipment.status == ShipmentStatus.LABEL_CREATED) requireDisputeCleared(order)
         note?.let { shipment.note = it }
         ensureDispatchedLocked(order, shipment, clock.instant())
         val shipmentId = requireNotNull(shipment.id)
@@ -751,22 +758,16 @@ class ShipmentServiceImpl(
     }
 
     private fun requireDisputeCleared(order: OrderEntity) {
-        val queuedDispute = order.paymentIntentId?.let {
-            stripeWebhookEventRepository.existsByPaymentIntentIdAndEventTypeInAndProcessedAtIsNull(
-                it, PaymentDisputeCase.webhookEventTypes,
-            )
-        } == true
-        if (queuedDispute || outboxEventRepository.existsByAggregateTypeAndAggregateIdAndEventTypeAndStatus(
-                "ORDER", requireNotNull(order.id), PaymentDisputeCase.EVENT_TYPE, OutboxEvent.Status.NEEDS_REPLAY,
-            )
-        ) throw OrderStatusException("订单存在 Stripe 支付争议，请先在支付任务中核查")
+        if (hasUnresolvedShipmentDispute(order, stripeWebhookEventRepository, outboxEventRepository)) {
+            throw OrderStatusException("订单存在 Stripe 支付争议，请先在支付任务中核查")
+        }
     }
 
     private fun ensureDispatchedLocked(order: OrderEntity, shipment: Shipment, occurredAt: Instant): Shipment {
         requireMutableShipment(shipment)
-        val chargebackLost = order.status == OrderStatus.CANCELLED &&
-            order.paymentStatus == OrderPaymentStatus.CANCELLED && order.cancelReason == STRIPE_CHARGEBACK_LOST
-        if (chargebackLost || order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)) {
+        val chargebackLost = order.hasFullShipmentChargeback()
+        val alipayFundingHold = order.hasAlipayShipmentFundingHold()
+        if (chargebackLost || order.hasShipmentRefundHold()) {
             if (shipment.status in setOf(
                     ShipmentStatus.IN_TRANSIT,
                     ShipmentStatus.OUT_FOR_DELIVERY,
@@ -776,11 +777,16 @@ class ShipmentServiceImpl(
                 return shipment
             }
             throw ShipmentStatusException(
-                if (chargebackLost) "订单已全额拒付，不可发货" else "订单退款中或已全额退款，不可发货",
+                when {
+                    chargebackLost -> "订单已全额拒付，不可发货"
+                    alipayFundingHold -> "订单支付宝退款尚待处理或核查，不可发货"
+                    else -> "订单退款尚待处理或核查，不可发货"
+                },
             )
         }
         val shipmentId = requireNotNull(shipment.id)
         if (shipment.status == ShipmentStatus.LABEL_CREATED) {
+            requireDisputeCleared(order)
             // 条件 UPDATE 只接受 LABEL_CREATED → IN_TRANSIT，重复在途事件返回 0 行。
             val changed = shipmentRepository.markInTransit(
                 shipmentId,
@@ -800,6 +806,7 @@ class ShipmentServiceImpl(
                 "{\"shipmentId\":$shipmentId}",
             )
         } else if (shipment.status == ShipmentStatus.LABEL_PENDING) {
+            requireDisputeCleared(order)
             // 设计文档 §3.4 要求承运商在远程面单 outbox 尚未处理(LABEL_PENDING)时直接回传
             // IN_TRANSIT/OUT_FOR_DELIVERY/DELIVERED 轨迹应先补做 LABEL_CREATED → IN_TRANSIT。
             // 但实际面单创建(承运商下单、回填 final trackingNo/carrierLabelUrl、发布
@@ -920,3 +927,25 @@ class ShipmentServiceImpl(
         const val CUSTOMER_DELIVER_SHIPMENT = "CUSTOMER_DELIVER_SHIPMENT"
     }
 }
+
+internal fun OrderEntity.hasShipmentRefundHold(): Boolean =
+    hasAlipayShipmentFundingHold() || paymentStatus in setOf(
+        OrderPaymentStatus.REFUNDING, OrderPaymentStatus.PARTIALLY_REFUNDED, OrderPaymentStatus.REFUNDED,
+    )
+
+internal fun OrderEntity.hasFullShipmentChargeback(): Boolean =
+    status == OrderStatus.CANCELLED && paymentStatus == OrderPaymentStatus.CANCELLED &&
+        cancelReason == STRIPE_CHARGEBACK_LOST
+
+internal fun hasUnresolvedShipmentDispute(
+    order: OrderEntity,
+    stripeWebhookEvents: StripeWebhookEventRepository,
+    outboxEvents: OutboxEventRepository,
+): Boolean =
+    order.paymentIntentId?.let {
+        stripeWebhookEvents.existsByPaymentIntentIdAndEventTypeInAndProcessedAtIsNull(
+            it, PaymentDisputeCase.webhookEventTypes,
+        )
+    } == true || outboxEvents.existsByAggregateTypeAndAggregateIdAndEventTypeAndStatus(
+        "ORDER", requireNotNull(order.id), PaymentDisputeCase.EVENT_TYPE, OutboxEvent.Status.NEEDS_REPLAY,
+    )

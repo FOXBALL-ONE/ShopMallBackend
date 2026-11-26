@@ -257,3 +257,21 @@ class OrderEntity(
 
 val OrderEntity.effectivePaymentProvider: String
     get() = paymentProvider ?: "stripe"
+
+val OrderEntity.customerFacingStatus: OrderStatus
+    get() = if (status == OrderStatus.DELETED &&
+        (deletedPreviousStatus == OrderStatus.COMPLETED || deletedPreviousStatus == OrderStatus.DELIVERED)
+    ) {
+        requireNotNull(deletedPreviousStatus)
+    } else {
+        status
+    }
+
+fun OrderEntity.hasRefundHistory(): Boolean =
+    refundRequestedAt != null || refundAttemptKey != null || stripeRefundId != null ||
+        refundedAt != null || refundedAmount.signum() > 0 || paymentStatus in setOf(
+            OrderPaymentStatus.REFUNDING,
+            OrderPaymentStatus.REFUND_FAILED,
+            OrderPaymentStatus.PARTIALLY_REFUNDED,
+            OrderPaymentStatus.REFUNDED,
+        )

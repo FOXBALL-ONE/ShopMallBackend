@@ -44,6 +44,10 @@ function cartData(owner, ids) {
 
 const display = execute('utils/customer-display.ts')
 const customerPayment = execute('utils/customer-payment.ts', { URL })
+const customerOrder = execute('utils/customer-order.ts', {}, {
+  './customer-display.ts': display,
+  './customer-payment.ts': customerPayment,
+})
 const accountApi = execute('composables/useCustomerAccountApi.ts')
 
 function orderError(status, message, { error, retryAfter, transportFailure } = {}) {
@@ -177,6 +181,7 @@ function harness(api, mobile = false) {
       }, {
         '~/composables/useCustomerAccountApi': { ...accountApi, useCustomerAccountApi: () => api },
         '~/utils/customer-display': display,
+        '~/utils/customer-order': customerOrder,
       }, '\nexport const probe = { loadLogistics, selectShipment, selectedShipment, confirmShipmentDelivery, shipments };').probe)
       return { ...page, route, stop: () => scope.stop() }
     },
@@ -193,6 +198,7 @@ function harness(api, mobile = false) {
         '~/composables/useCustomerAccountApi': { ...accountApi, useCustomerAccountApi: () => api },
         '~/composables/useStorefrontI18n': { useStorefrontI18n: () => i18n },
         '~/utils/customer-display': display,
+        '~/utils/customer-order': customerOrder,
         '~/utils/customer-payment': browserPayment,
       }, '\nexport const probe = { loadOrder, order, shipments };').probe)
       return { ...page, route, stop: () => scope.stop() }
@@ -556,6 +562,7 @@ test('logistics ignores stale shipment detail and delivery responses when switch
   const h = harness({
     getShipment: async () => detail.promise,
     markShipmentDelivered: async () => delivery.promise,
+    getOrder: async orderNo => ({ order_no: orderNo, status: 'SHIPPED' }),
   })
   const page = h.logistics('order-a')
   t.after(page.stop)

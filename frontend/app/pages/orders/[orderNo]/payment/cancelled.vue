@@ -23,9 +23,9 @@ const payment = ref<CustomerOrderPayment | null>(null)
 const state = ref<'loading' | 'pending' | 'closed' | 'error'>('loading')
 const messageKey = ref('checkingMessage')
 const requestMessage = ref('')
-const canResume = ref(false)
 const now = ref(Date.now())
 let clockTimer: ReturnType<typeof setInterval> | null = null
+let disposed = false
 
 const remainingSeconds = computed(() => {
   if (!payment.value?.expires_at) return 0
@@ -39,6 +39,7 @@ const remainingLabel = computed(() => {
 })
 
 const paymentWindowOpen = computed(() => state.value === 'pending' && remainingSeconds.value > 0)
+const checkoutTarget = computed(() => ({ path: '/checkout', query: { order: orderNo.value } }))
 const localizedMessage = computed(() => requestMessage.value || t(`paymentPage.cancelled.${messageKey.value}`))
 const displayMessage = computed(() => paymentWindowOpen.value
   ? localizedMessage.value
@@ -47,6 +48,7 @@ const displayMessage = computed(() => paymentWindowOpen.value
     : localizedMessage.value)
 
 const pageTitle = computed(() => {
+  if (state.value === 'closed' && payment.value?.status === 'CANCELLED') return t('accountOrders.cancelledTitle')
   if (state.value === 'closed' || (state.value === 'pending' && !paymentWindowOpen.value)) return t('paymentPage.cancelled.closedTitle')
   if (state.value === 'error') return t('paymentPage.cancelled.errorTitle')
   if (state.value === 'loading') return t('paymentPage.cancelled.checkingTitle')
@@ -55,7 +57,7 @@ const pageTitle = computed(() => {
 
 async function loadPayment() {
   const userId = await session.requireSignIn()
-  if (!userId) return
+  if (!userId || disposed) return
   if (!orderNo.value) {
     state.value = 'error'
     messageKey.value = 'missingOrder'
@@ -63,10 +65,20 @@ async function loadPayment() {
   }
 
   try {
-    const result = await api.getOrderPayment(orderNo.value)
+    const reference = orderNo.value
+    const result = await api.getOrderPayment(reference)
+    if (disposed || orderNo.value !== reference || session.userId.value !== userId) return
+    if (result.order_no !== reference) throw new Error(t('paymentPage.cancelled.unavailable'))
     payment.value = result
 
-    if (result.payment_cancellation_pending || customerPaymentResultState(result) !== 'pending') {
+    const resultState = customerPaymentResultState(result)
+    if (result.status === 'CANCELLED' && resultState === 'failed') {
+      checkoutSession.clear(reference)
+      state.value = 'closed'
+      messageKey.value = 'noPayment'
+      return
+    }
+    if (result.payment_cancellation_pending || resultState !== 'pending') {
       await navigateTo(`/orders/${encodeURIComponent(orderNo.value)}/payment/result`, { replace: true })
       return
     }
@@ -79,11 +91,10 @@ async function loadPayment() {
       return
     }
 
-    const context = checkoutSession.read()
-    canResume.value = context?.orderNo === orderNo.value
     state.value = 'pending'
-    messageKey.value = canResume.value ? 'resumable' : 'noKey'
+    messageKey.value = 'resumable'
   } catch (error: unknown) {
+    if (disposed || session.userId.value !== userId) return
     state.value = 'error'
     requestMessage.value = customerRequestMessage(error, t('paymentPage.cancelled.unavailable'))
   }
@@ -95,6 +106,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   if (clockTimer) clearInterval(clockTimer)
 })
 </script>
@@ -114,7 +126,8 @@ onBeforeUnmount(() => {
           <div class="cancelled-reference"><span>{{ t('paymentPage.cancelled.order') }}</span><strong>{{ orderNo }}</strong></div>
           <p v-if="paymentWindowOpen" class="cancelled-deadline">{{ t('paymentPage.cancelled.paymentWindow', { time: remainingLabel }) }}</p>
           <div class="cancelled-actions">
-            <NuxtLink v-if="paymentWindowOpen && canResume" class="primary-action" to="/checkout"><UIcon name="i-lucide-lock-keyhole" /> {{ t('paymentPage.cancelled.returnCheckout') }}</NuxtLink>
+            <NuxtLink v-if="paymentWindowOpen" class="primary-action" :to="checkoutTarget"><UIcon name="i-lucide-lock-keyhole" /> {{ t('paymentPage.cancelled.returnCheckout') }}</NuxtLink>
+            <CustomerOrderRebuy v-if="payment" :order="payment" />
             <NuxtLink class="secondary-action" :to="`/orders/${encodeURIComponent(orderNo)}`">{{ t('paymentPage.cancelled.viewOrder') }} <UIcon name="i-lucide-arrow-right" /></NuxtLink>
           </div>
         </div>
@@ -138,7 +151,7 @@ onBeforeUnmount(() => {
 .cancelled-reference span { color: var(--store-muted); font-family: 'DM Mono', monospace; font-size: 8px; text-transform: uppercase; }
 .cancelled-reference strong { font-size: 10px; }
 .cancelled-deadline { width: fit-content; margin-top: 10px !important; color: var(--store-wine) !important; font-family: 'DM Mono', monospace; font-size: 9px !important; }
-.cancelled-actions { display: flex; align-items: center; gap: 20px; margin-top: 28px; }
+.cancelled-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 20px; margin-top: 28px; }
 .primary-action, .secondary-action { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-family: 'DM Mono', monospace; font-size: 8px; letter-spacing: 0; text-decoration: none; text-transform: uppercase; }
 .primary-action { padding: 0 16px; border: 1px solid var(--store-ink); color: #fff; background: var(--store-ink); }
 .primary-action:hover { color: var(--store-ink); background: transparent; }

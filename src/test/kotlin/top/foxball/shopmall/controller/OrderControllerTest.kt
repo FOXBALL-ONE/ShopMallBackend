@@ -33,6 +33,7 @@ import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
 import top.foxball.shopmall.service.AdminOrderPaymentView
+import top.foxball.shopmall.service.AdminOrderCapabilities
 import top.foxball.shopmall.service.AdminOrderQuery
 import top.foxball.shopmall.service.AdminOrderDetails
 import top.foxball.shopmall.service.CheckoutAmounts
@@ -42,6 +43,7 @@ import top.foxball.shopmall.service.CheckoutQuoteItem
 import top.foxball.shopmall.service.OrderLineCommand
 import top.foxball.shopmall.service.OrderCheckoutService
 import top.foxball.shopmall.service.OrderCheckoutView
+import top.foxball.shopmall.service.OrderPageQuery
 import top.foxball.shopmall.service.OrderPaymentService
 import top.foxball.shopmall.service.OrderService
 import top.foxball.shopmall.service.OrderView
@@ -230,6 +232,48 @@ class OrderControllerTest {
     }
 
     @Test
+    fun `customer list binds multiple statuses and includes refund history`() {
+        authenticate(7L)
+        val view = orderView().also {
+            it.order.status = OrderStatus.PAID
+            it.order.paymentStatus = OrderPaymentStatus.PAID
+            it.order.refundAttemptKey = "failed-refund-attempt"
+        }
+        val requested = OrderPageQuery(1, 1, setOf(OrderStatus.PENDING_PAYMENT, OrderStatus.PAID))
+        `when`(orderService.listCustomer(7L, requested)).thenReturn(PageImpl(listOf(view), PageRequest.of(1, 1), 2))
+        `when`(orderService.listCustomer(7L, requested.copy(page = 2)))
+            .thenReturn(PageImpl(emptyList(), PageRequest.of(2, 1), 2))
+        `when`(orderService.listCustomer(7L, OrderPageQuery(0, 25))).thenReturn(PageImpl(listOf(view)))
+
+        mockMvc.perform(get("/api/orders").param("status", "PENDING_PAYMENT,PAID").param("page", "2").param("size", "1"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.pagination.count").value(2))
+            .andExpect(jsonPath("$.data.list[0].status").value("PAID"))
+            .andExpect(jsonPath("$.data.list[0].has_refund_history").value(true))
+        mockMvc.perform(get("/api/orders").param("status", "PENDING_PAYMENT,PAID").param("page", "3").param("size", "1"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.list").isEmpty)
+            .andExpect(jsonPath("$.data.pagination.count").value(2))
+        mockMvc.perform(get("/api/orders")).andExpect(status().isOk)
+        mockMvc.perform(get("/api/orders").param("status", "PAID,unknown")).andExpect(status().isBadRequest)
+    }
+
+    @Test
+    fun `customer detail exposes original fulfillment status on archive`() {
+        authenticate(7L)
+        val view = orderView().also {
+            it.order.status = OrderStatus.DELETED
+            it.order.deletedPreviousStatus = OrderStatus.DELIVERED
+        }
+        `when`(orderService.getCustomer(7L, view.order.orderNo)).thenReturn(view)
+
+        mockMvc.perform(get("/api/orders/${view.order.orderNo}"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.status").value("DELIVERED"))
+            .andExpect(jsonPath("$.data.has_refund_history").value(false))
+    }
+
+    @Test
     fun `customer can set an order shipping address as default`() {
         authenticate(7L)
         val addressId = UUID.randomUUID()
@@ -285,22 +329,28 @@ class OrderControllerTest {
     @Test
     fun `admin list forwards pagination and filters`() {
         authenticate(99L)
-        val page = PageImpl(listOf(orderView()), PageRequest.of(0, 5), 6)
-        val expectedQuery = AdminOrderQuery(0, 5, OrderStatus.PENDING_PAYMENT, 7, "ORD-API")
+        val capabilities = AdminOrderCapabilities(fulfillmentPending = true, deletionBlockReason = "订单需先完成履约")
+        val page = PageImpl(listOf(orderView().copy(adminCapabilities = capabilities)), PageRequest.of(0, 5), 6)
+        val expectedQuery = AdminOrderQuery(0, 5, OrderStatus.SHIPPED, 7, "ORD-API", fulfillmentPending = true)
         `when`(orderService.listAdmin(99L, expectedQuery)).thenReturn(page)
 
         mockMvc.perform(
             get("/admin/api/orders")
                 .param("page", "1")
                 .param("size", "5")
-                .param("status", "PENDING_PAYMENT")
+                .param("status", "SHIPPED")
                 .param("customer_username", "customer")
-                .param("order_no", "ORD-API"),
+                .param("order_no", "ORD-API")
+                .param("fulfillment_pending", "true"),
         )
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.pagination.count").value(2))
             .andExpect(jsonPath("$.data.list[0].order_no").value("ORD-API-1"))
             .andExpect(jsonPath("$.data.list[0].customer_username").value("customer"))
+            .andExpect(jsonPath("$.data.list[0].fulfillment_pending").value(true))
+            .andExpect(jsonPath("$.data.list[0].can_delete").value(false))
+            .andExpect(jsonPath("$.data.list[0].can_permanently_delete").value(false))
+            .andExpect(jsonPath("$.data.list[0].deletion_block_reason").value("订单需先完成履约"))
 
         verify(orderService).listAdmin(99L, expectedQuery)
     }
@@ -310,8 +360,10 @@ class OrderControllerTest {
         authenticate(99L)
         val view = orderView()
         view.order.stripeCheckoutSessionId = "cs_test_123"
+        view.order.status = OrderStatus.COMPLETED
+        view.order.paymentReconcileError = "PROVIDER_TIMEOUT"
         `when`(orderService.getAdmin(99L, "ORD-API-1")).thenReturn(
-            AdminOrderDetails(view.order, view.items, mapOf(30L to 1)),
+            AdminOrderDetails(view.order, view.items, mapOf(30L to 1), AdminOrderCapabilities(canDelete = true)),
         )
 
         mockMvc.perform(get("/admin/api/orders/ORD-API-1"))
@@ -320,9 +372,14 @@ class OrderControllerTest {
             .andExpect(jsonPath("$.data.customer_username").value("customer"))
             .andExpect(jsonPath("$.data.shipping_address.address1").value("1 Main St"))
             .andExpect(jsonPath("$.data.stripe_checkout_session_id").value("cs_test_123"))
+            .andExpect(jsonPath("$.data.payment_reconcile_error").value("PROVIDER_TIMEOUT"))
             .andExpect(jsonPath("$.data.items[0].allocated").value(true))
             .andExpect(jsonPath("$.data.items[0].allocated_quantity").value(1))
             .andExpect(jsonPath("$.data.items[0].remaining_quantity").value(0))
+            .andExpect(jsonPath("$.data.fulfillment_pending").value(false))
+            .andExpect(jsonPath("$.data.can_delete").value(true))
+            .andExpect(jsonPath("$.data.can_permanently_delete").value(false))
+            .andExpect(jsonPath("$.data.deletion_block_reason").hasJsonPath())
 
         verify(orderService).getAdmin(99L, "ORD-API-1")
     }

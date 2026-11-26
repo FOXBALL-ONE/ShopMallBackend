@@ -2,7 +2,7 @@
 import { RefreshCw } from '@lucide/vue'
 import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import type { DataTableColumns, FormInst, FormRules, TagProps } from 'naive-ui'
-import { NButton, NTag, useMessage } from 'naive-ui'
+import { NButton, NTag, NTooltip, useMessage } from 'naive-ui'
 import { ORDER_STATUS_OPTIONS } from '~/composables/useOrderApi'
 import type {
   AlipayUnpaidChannelResult,
@@ -37,6 +37,7 @@ const refundStatusLoading = ref(false)
 const detailOpen = ref(false)
 const refundOpen = ref(false)
 const refundLoading = ref(false)
+const refundActionError = ref('')
 const deletingOrderNo = ref<string | null>(null)
 const refundFormRef = ref<FormInst | null>(null)
 const alipayUnpaidOpen = ref(false)
@@ -64,10 +65,12 @@ const filters = reactive<{
   status: OrderStatus | null
   customerUsername: string
   orderNo: string
+  fulfillmentPending: boolean
 }>({
   status: null,
   customerUsername: '',
   orderNo: '',
+  fulfillmentPending: false,
 })
 
 const pagination = reactive({
@@ -108,9 +111,27 @@ const resultSummary = computed(() => {
 const pageStats = computed(() => ({
   total: orders.value.length,
   pendingPayment: orders.value.filter(order => order.status === 'PENDING_PAYMENT').length,
-  awaitingShipment: orders.value.filter(order => order.status === 'PAID').length,
-  fulfilling: orders.value.filter(order => order.status === 'SHIPPED' || order.status === 'DELIVERED').length,
+  awaitingShipment: orders.value.filter(order => order.fulfillment_pending === true).length,
+  splitAwaitingShipment: orders.value.filter(order => order.status === 'SHIPPED' && order.fulfillment_pending === true).length,
+  fulfilling: orders.value.filter(order => order.status === 'SHIPPED').length,
 }))
+
+const orderFlowSteps: Partial<Record<OrderStatus, number>> = {
+  PENDING_PAYMENT: 1,
+  PAID: 2,
+  SHIPPED: 3,
+  DELIVERED: 4,
+  COMPLETED: 5,
+}
+
+const orderFlowBranch = computed(() => {
+  const order = selectedOrder.value
+  if (!order) return null
+  if (order.payment_status === 'REFUND_FAILED') return { label: '退款失败', type: 'error' } as const
+  if (order.payment_status === 'REFUNDING') return { label: '退款中', type: 'warning' } as const
+  if (orderFlowSteps[order.status]) return null
+  return { label: statusLabel(order.status), type: statusTagType(order.status) }
+})
 
 const refundOrder = computed(() => canRefundOrder(selectedOrder.value)
   ? selectedOrder.value
@@ -139,6 +160,29 @@ const canQueryRefundStatus = computed(() => {
   if (detailPaymentProvider.value === 'alipay') return Boolean(detail.provider_refund_id)
   return Boolean(detail.stripe_refund_id)
     || ['REFUNDING', 'REFUND_FAILED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(detail.payment_status)
+})
+const currentRefundReviewReason = computed(() => {
+  const detail = selectedOrderDetail.value
+  if (!detail || detail.order_no !== selectedOrder.value?.order_no || detailPaymentProvider.value !== 'alipay') return ''
+  const lookup = paymentStatus.value?.order_no === detail.order_no ? paymentStatus.value : null
+  return alipayRefundReviewReason(detail.payment_reconcile_error) || alipayRefundReviewReason(lookup?.failure_code)
+    || (lookup?.provider_raw_status === 'TRADE_CLOSED' && ['PAID', 'PARTIALLY_REFUNDED', 'REFUNDING', 'REFUND_FAILED'].includes(detail.payment_status)
+      ? alipayRefundReviewReason('ALIPAY_CLOSED_PAID_REVIEW')
+      : '')
+    || (detail.payment_status === 'REFUND_FAILED' && !detail.provider_refund_id
+      ? '缺少原支付宝退款请求号。请核对支付任务和退款流水。'
+      : '')
+})
+const alipayRefundRejected = computed(() => {
+  const detail = selectedOrderDetail.value
+  if (!detail || detail.order_no !== selectedOrder.value?.order_no || detailPaymentProvider.value !== 'alipay') return false
+  return detail.payment_reconcile_error === 'ALIPAY_REFUND_NOT_ALLOWED'
+    || (paymentStatus.value?.order_no === detail.order_no && paymentStatus.value.failure_code === 'ALIPAY_REFUND_NOT_ALLOWED')
+})
+const showRefundSection = computed(() => {
+  const status = selectedOrderDetail.value?.payment_status
+  return canQueryRefundStatus.value || Boolean(refundStatus.value) || status === 'REFUND_FAILED'
+    || (Boolean(currentRefundReviewReason.value) && (status === 'PAID' || status === 'PARTIALLY_REFUNDED' || status === 'REFUNDING'))
 })
 const refundRecords = computed(() => {
   const result = refundStatus.value
@@ -225,6 +269,7 @@ function localPaymentStatusLabel(status: OrderListItem['payment_status']): strin
 
 function canRefundOrder(order: OrderListItem | null): boolean {
   if (!order || order.status === 'REFUNDING' || order.payment_status === 'REFUNDING') return false
+  if (selectedOrder.value?.order_no === order.order_no && currentRefundReviewReason.value) return false
   const remaining = refundStatus.value?.order_no === order.order_no ? refundStatus.value.remaining_refundable_amount : null
   if (remaining != null && !(Number(remaining) > 0)) return false
   if (order.status === 'REFUNDED') {
@@ -234,7 +279,42 @@ function canRefundOrder(order: OrderListItem | null): boolean {
     return ['PAID', 'PARTIALLY_REFUNDED', 'REFUND_FAILED'].includes(order.payment_status)
   }
   return ['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'].includes(order.status)
-    && ['PAID', 'PARTIALLY_REFUNDED'].includes(order.payment_status)
+    && (['PAID', 'PARTIALLY_REFUNDED'].includes(order.payment_status)
+      || (order.payment_provider === 'alipay' && order.payment_status === 'REFUND_FAILED'))
+}
+
+function alipayRefundReviewReason(code?: string | null): string {
+  switch (code) {
+    case 'ALIPAY_REFUND_REVIEW':
+      return '支付宝已有待核验的退款凭据。请按商户订单号和退款请求号核对退款流水，再核验并同步收款结果。'
+    case 'ALIPAY_REFUND_UNVERIFIED':
+      return '尚未核实支付宝退款结果。请查询退款状态，并按退款请求号核对渠道流水。'
+    case 'ALIPAY_CLOSED_PAID_REVIEW':
+      return '支付宝交易已关闭且存在收款记录。请核对退款流水及金额，再核验并同步收款结果。'
+    case 'ALIPAY_REFUND_WINDOW_CLOSED':
+      return '支付宝退款期限已过。请在支付宝商家平台核查原交易与退款流水，联系支付负责人处理。'
+    case 'ALIPAY_REFUND_NOT_ALLOWED':
+      return '支付宝拒绝对该交易发起退款。请在支付宝商家平台核对拒绝原因、原交易和退款流水，确认未退款后再处理。'
+    case 'ALIPAY_TRADE_MISMATCH':
+      return '支付宝交易号、金额或币种与订单不一致。请核对渠道交易，再重新查单。'
+    case 'ALIPAY_QUERY_UNVERIFIED':
+      return '支付宝查单结果无法核验。请检查应用和商户配置，再重新查单。'
+    case 'ALIPAY_CLOSED_REVIEW':
+    case 'ALIPAY_NOT_FOUND_REVIEW':
+    case 'TRADE_NOT_EXIST':
+      return '支付宝交易状态尚未核实。请按商户订单号核对交易及账单，再重新查单。'
+    default:
+      return code ? `支付宝核验返回 ${code}。请核对原交易及退款流水，再核验并同步收款结果。` : ''
+  }
+}
+
+function fulfillmentLabel(order: OrderListItem): string {
+  if (order.fulfillment_pending !== true) return ''
+  return order.status === 'SHIPPED' ? '拆单待发' : '待发货'
+}
+
+function openOrderShipments(order: OrderListItem) {
+  return navigateTo({ path: '/shipments', query: { order_no: order.order_no } })
 }
 
 function refundActionLabel(order: OrderListItem | null): string {
@@ -329,6 +409,7 @@ async function loadOrders(isCurrent = () => true): Promise<boolean> {
       size: pagination.pageSize,
     }
     if (filters.status) query.status = filters.status
+    if (filters.fulfillmentPending) query.fulfillment_pending = true
     if (filters.customerUsername.trim()) query.customer_username = filters.customerUsername.trim()
     if (filters.orderNo.trim()) query.order_no = filters.orderNo.trim()
 
@@ -342,7 +423,7 @@ async function loadOrders(isCurrent = () => true): Promise<boolean> {
     orders.value = data.list ?? []
     pagination.pageCount = pageCount
 
-    if (selectedOrder.value) {
+    if (selectedOrder.value && !detailOpen.value && !refundOpen.value) {
       selectedOrder.value = orders.value.find(order => order.id === selectedOrder.value?.id) ?? selectedOrder.value
     }
     return true
@@ -363,6 +444,7 @@ async function searchOrders() {
 
 async function resetFilters() {
   filters.status = null
+  filters.fulfillmentPending = false
   filters.customerUsername = ''
   filters.orderNo = ''
   pagination.page = 1
@@ -396,9 +478,7 @@ async function openDetail(order: OrderListItem) {
   try {
     const detail = await api.detail(order.order_no)
     if (requestVersion !== detailRequestVersion) return
-    selectedOrderDetail.value = detail
-    order.status = selectedOrderDetail.value.status
-    order.payment_status = selectedOrderDetail.value.payment_status
+    applyOrderDetail(detail)
   } catch (error) {
     if (requestVersion === detailRequestVersion) message.error(`加载订单详情失败：${errorMessage(error)}`)
   } finally {
@@ -409,13 +489,36 @@ async function openDetail(order: OrderListItem) {
   }
 }
 
+function applyOrderDetail(detail: OrderDetail) {
+  const row = orders.value.find(order => order.order_no === detail.order_no)
+  if (row) Object.assign(row, detail)
+  if (selectedOrder.value?.order_no === detail.order_no) {
+    selectedOrderDetail.value = detail
+    selectedOrder.value = { ...selectedOrder.value, ...detail }
+  }
+}
+
+function applyOrderStatus(orderNo: string, status: OrderStatus, paymentStatus: OrderListItem['payment_status']) {
+  const row = orders.value.find(order => order.order_no === orderNo)
+  for (const order of [row, selectedOrder.value, selectedOrderDetail.value]) {
+    if (order?.order_no !== orderNo || (order.status === status && order.payment_status === paymentStatus)) continue
+    Object.assign(order, {
+      status,
+      payment_status: paymentStatus,
+      fulfillment_pending: false,
+      can_delete: false,
+      can_permanently_delete: false,
+      deletion_block_reason: null,
+    })
+  }
+}
+
 async function refreshOrder(orderNo: string, isCurrent = () => true) {
   const requestVersion = detailRequestVersion
   const [detailResult, listResult] = await Promise.allSettled([api.detail(orderNo), loadOrders(isCurrent)])
   if (!isCurrent()) return
-  if (detailResult.status === 'fulfilled' && requestVersion === detailRequestVersion && selectedOrder.value?.order_no === orderNo) {
-    selectedOrderDetail.value = detailResult.value
-    selectedOrder.value = { ...selectedOrder.value, ...detailResult.value }
+  if (detailResult.status === 'fulfilled' && requestVersion === detailRequestVersion) {
+    applyOrderDetail(detailResult.value)
   }
   if (detailResult.status === 'rejected') throw detailResult.reason
   if (listResult.status === 'rejected' || !listResult.value) throw new Error('订单列表未刷新，请点击刷新重试')
@@ -423,7 +526,7 @@ async function refreshOrder(orderNo: string, isCurrent = () => true) {
 
 async function loadPaymentStatus(reconcile = false) {
   const detail = selectedOrderDetail.value
-  if (!detail || !canQueryPaymentStatus.value || paymentStatusLoading.value || refundStatusLoading.value) return
+  if (!detail || !canQueryPaymentStatus.value || paymentStatusLoading.value || refundStatusLoading.value || refundLoading.value) return
 
   const requestVersion = ++paymentRequestVersion
   const isCurrent = () => requestVersion === paymentRequestVersion
@@ -435,15 +538,8 @@ async function loadPaymentStatus(reconcile = false) {
     paymentStatus.value = result
     if (!reconcile) return
     refundStatus.value = null
-    for (const order of [selectedOrder.value, orders.value.find(order => order.order_no === result.order_no)]) {
-      if (order?.order_no === result.order_no) {
-        order.status = result.order_status
-        order.payment_status = result.payment_status
-      }
-    }
+    applyOrderStatus(result.order_no, result.order_status, result.payment_status)
     if (selectedOrderDetail.value?.order_no === result.order_no) {
-      selectedOrderDetail.value.status = result.order_status
-      selectedOrderDetail.value.payment_status = result.payment_status
       if (result.payment_intent_id) {
         selectedOrderDetail.value.payment_intent_id = result.payment_intent_id
       }
@@ -508,12 +604,7 @@ async function submitAlipayUnpaidConfirmation() {
     ++paymentRequestVersion
     paymentStatusLoading.value = false
     paymentStatus.value = null
-    for (const order of [selectedOrder.value, selectedOrderDetail.value, orders.value.find(order => order.order_no === orderNo)]) {
-      if (order?.order_no === orderNo) {
-        order.status = result.order_status
-        order.payment_status = result.payment_status
-      }
-    }
+    applyOrderStatus(orderNo, result.order_status, result.payment_status)
     message.success(`订单 ${orderNo} 已确认未付并取消`)
     try {
       await refreshOrder(orderNo, isCurrent)
@@ -530,7 +621,7 @@ async function submitAlipayUnpaidConfirmation() {
 
 async function queryRefundStatus() {
   const detail = selectedOrderDetail.value
-  if (!detail || !canQueryRefundStatus.value || refundStatusLoading.value || paymentStatusLoading.value) return
+  if (!detail || !canQueryRefundStatus.value || refundStatusLoading.value || paymentStatusLoading.value || refundLoading.value) return
 
   const requestVersion = ++refundRequestVersion
   const isCurrent = () => requestVersion === refundRequestVersion
@@ -540,21 +631,9 @@ async function queryRefundStatus() {
     const result = await api.queryRefundStatus(detail.order_no)
     if (!isCurrent()) return
     refundStatus.value = result
-    if (selectedOrder.value?.order_no === result.order_no) {
-      selectedOrder.value.status = result.order_status
-      selectedOrder.value.payment_status = result.payment_status
-    }
-    const listOrder = orders.value.find(order => order.order_no === result.order_no)
-    if (listOrder) {
-      listOrder.status = result.order_status
-      listOrder.payment_status = result.payment_status
-    }
-    if (selectedOrderDetail.value?.order_no === result.order_no) {
-      selectedOrderDetail.value.status = result.order_status
-      selectedOrderDetail.value.payment_status = result.payment_status
-    }
+    applyOrderStatus(result.order_no, result.order_status, result.payment_status)
     if (result.payment_status === 'REFUND_FAILED') {
-      message.error(`订单 ${result.order_no} 退款失败，请在支付任务中核查处理记录`)
+      message.warning(`订单 ${result.order_no} 退款失败，请核对逐笔记录和渠道流水`)
     } else if (result.payment_status === 'REFUNDING') {
       message.info(`订单 ${result.order_no} 仍在退款中。长时间未完成可查看支付任务。`)
     } else if (refundAmountCheck.value.type === 'error') {
@@ -588,9 +667,10 @@ function productSnapshotLabel(snapshot: string): string {
 }
 
 function openRefund(order: OrderListItem) {
-  if (!canRefundOrder(order) || (refundStatusLoading.value && selectedOrderDetail.value?.order_no === order.order_no)) return
-  detailOpen.value = false
+  if (refundLoading.value || !canRefundOrder(order) ||
+    ((refundStatusLoading.value || paymentStatusLoading.value) && selectedOrderDetail.value?.order_no === order.order_no)) return
   selectedOrder.value = order
+  refundActionError.value = ''
   refundForm.reason = ''
   refundForm.reasonDetail = ''
   refundOpen.value = true
@@ -599,6 +679,7 @@ function openRefund(order: OrderListItem) {
 function closeRefund() {
   if (refundLoading.value) return
   refundOpen.value = false
+  refundActionError.value = ''
   refundForm.reason = ''
   refundForm.reasonDetail = ''
   refundFormRef.value?.restoreValidation()
@@ -606,81 +687,138 @@ function closeRefund() {
 
 async function submitRefund() {
   if (refundLoading.value) return
+  const orderNo = selectedOrder.value?.order_no
+  const detailVersion = detailRequestVersion
+  const isCurrent = () => detailVersion === detailRequestVersion && selectedOrder.value?.order_no === orderNo
   refundLoading.value = true
+  refundActionError.value = ''
   try {
     try {
       await refundFormRef.value?.validate()
     } catch {
       return
     }
+    if (!isCurrent()) return
 
     const order = refundOrder.value
     if (!order) {
-      message.warning('当前订单状态或剩余可退金额不符合退款条件，请刷新订单后核查')
+      refundActionError.value = currentRefundReviewReason.value || '当前订单状态或剩余可退金额不符合退款条件，请刷新订单后核查。'
       return
     }
 
-    const result = await api.refund(order.order_no, refundForm.reason.trim() || undefined, refundForm.reasonDetail.trim() || undefined)
-    const matchedOrder = orders.value.find(item => item.id === result.id)
-    if (matchedOrder) {
-      matchedOrder.status = result.status
-      matchedOrder.payment_status = result.payment_status
-      matchedOrder.updated_at = result.updated_at
-    }
-    if (selectedOrder.value?.id === result.id) {
-      selectedOrder.value = {
-        ...selectedOrder.value,
-        status: result.status,
-        payment_status: result.payment_status,
-        updated_at: result.updated_at,
+    if (order.payment_provider === 'alipay') {
+      const latest = await api.detail(order.order_no)
+      if (!isCurrent()) return
+      applyOrderDetail(latest)
+      if (!canRefundOrder(latest)) {
+        refundActionError.value = currentRefundReviewReason.value || '订单状态或剩余可退金额已变化，请重新核查。'
+        return
+      }
+      if (latest.payment_provider !== 'alipay' || !latest.alipay_started_at) {
+        refundActionError.value = '缺少可核验的支付宝交易记录。请在支付宝商家平台核对原交易及退款流水。'
+        return
+      }
+      const lookup = await api.queryPaymentStatus(order.order_no)
+      if (!isCurrent()) return
+      if (lookup.order_no !== order.order_no || (lookup.payment_provider ?? lookup.provider) !== 'alipay') {
+        refundActionError.value = '查单结果与该支付宝订单不一致，请重新查单。'
+        return
+      }
+      paymentStatus.value = lookup
+      if (currentRefundReviewReason.value) {
+        refundActionError.value = currentRefundReviewReason.value
+        return
+      }
+      if (lookup.amount_matches_order !== true || lookup.provider_status !== 'SUCCEEDED') {
+        refundActionError.value = '尚未核实支付宝收款、金额和币种。请核对渠道记录后重新查单。'
+        return
+      }
+      if (lookup.order_status !== latest.status || lookup.payment_status !== latest.payment_status) {
+        applyOrderStatus(lookup.order_no, lookup.order_status, lookup.payment_status)
+        refundActionError.value = '查单期间订单状态已变化，请关闭退款窗口并重新打开订单详情。'
+        return
       }
     }
+
+    const result = await api.refund(order.order_no, refundForm.reason.trim() || undefined, refundForm.reasonDetail.trim() || undefined)
+    applyOrderStatus(result.order_no, result.status, result.payment_status)
+    for (const updated of [orders.value.find(item => item.id === result.id), selectedOrder.value, selectedOrderDetail.value]) {
+      if (updated?.id === result.id) updated.updated_at = result.updated_at
+    }
     refundOpen.value = false
-    refundStatus.value = null
+    if (refundStatus.value?.order_no === result.order_no) refundStatus.value = null
     refundForm.reason = ''
     refundForm.reasonDetail = ''
     message.success(`订单 ${result.order_no} 已提交退款`)
-    await loadOrders()
+    if (detailOpen.value && selectedOrder.value?.order_no === result.order_no) {
+      try {
+        await refreshOrder(result.order_no)
+      } catch (error) {
+        message.warning(`已提交退款，刷新订单失败：${errorMessage(error)}`)
+      }
+    } else {
+      await loadOrders()
+    }
   } catch (error) {
-    message.error(`退款失败：${errorMessage(error)}`)
+    if (isCurrent()) refundActionError.value = `退款操作失败：${errorMessage(error)}`
   } finally {
     refundLoading.value = false
   }
 }
 
+function canDeleteOrder(order: OrderListItem): boolean {
+  return order.status === 'DELETED' ? order.can_permanently_delete === true : order.can_delete === true
+}
+
+function orderDeletionReason(order: OrderListItem): string {
+  return canDeleteOrder(order) ? '' : order.deletion_block_reason?.trim() || '暂未取得删除许可，请刷新订单后核查。'
+}
+
 function confirmDelete(order: OrderListItem) {
+  if (deletingOrderNo.value) return
+  if (!canDeleteOrder(order)) {
+    message.warning(orderDeletionReason(order))
+    return
+  }
   const physicallyDelete = order.status === 'DELETED'
+  const orderNo = order.order_no
+  const action = physicallyDelete ? '永久删除' : '删除'
   confirmDeleteRequest({
     tone: physicallyDelete ? 'error' : 'warning',
-    title: physicallyDelete ? '永久删除订单' : '删除订单',
+    title: `${action}订单`,
     content: physicallyDelete
-      ? `订单 ${order.order_no} 已处于删除状态，再次删除会从数据库永久移除且无法恢复。`
-      : `确认删除订单 ${order.order_no}？本次只会将订单标记为已删除。`,
-    positiveText: physicallyDelete ? '永久删除' : '删除',
+      ? `订单 ${orderNo} 将从数据库永久移除，无法恢复。`
+      : `确认将订单 ${orderNo} 标记为已删除？`,
+    positiveText: action,
     onConfirm: async () => {
-      deletingOrderNo.value = order.order_no
+      if (deletingOrderNo.value) return
+      deletingOrderNo.value = orderNo
       try {
-        if (physicallyDelete) {
-          await api.permanentlyDeleteOrder(order.order_no)
-        } else {
-          await api.deleteOrder(order.order_no)
+        const latest = await api.detail(orderNo)
+        applyOrderDetail(latest)
+        if ((latest.status === 'DELETED') !== physicallyDelete || !canDeleteOrder(latest)) {
+          message.warning(orderDeletionReason(latest) || '订单状态已变化，请核对后重新选择删除操作。')
+          return
         }
-        detailOpen.value = false
-        selectedOrder.value = null
-        selectedOrderDetail.value = null
+        if (physicallyDelete) {
+          await api.permanentlyDeleteOrder(orderNo)
+        } else {
+          await api.deleteOrder(orderNo)
+        }
+        if (selectedOrder.value?.order_no === orderNo) {
+          detailOpen.value = false
+          selectedOrder.value = null
+          selectedOrderDetail.value = null
+        }
         message.success(physicallyDelete ? '订单已永久删除' : '订单已标记为删除')
         await loadOrders()
       } catch (error) {
-        message.error(`${physicallyDelete ? '永久删除' : '删除'}失败：${errorMessage(error)}`)
+        message.error(`${action}失败：${errorMessage(error)}`)
       } finally {
         deletingOrderNo.value = null
       }
     },
   })
-}
-
-function canDeleteOrder(order: OrderListItem): boolean {
-  return ['CANCELLED', 'DELIVERED', 'COMPLETED', 'DELETED'].includes(order.status)
 }
 
 function exportCurrentPage() {
@@ -691,11 +829,12 @@ function exportCurrentPage() {
 
   const escapeCsv = (value: unknown) => `"${String(value ?? '').replaceAll('"', '""')}"`
   const rows = [
-    ['订单号', '客户用户名', '状态', '付款状态', '订单金额', '币种', '创建时间', '更新时间'],
+    ['订单号', '客户用户名', '订单状态', '待发标记', '付款状态', '订单金额', '币种', '创建时间', '更新时间'],
     ...orders.value.map(order => [
       order.order_no,
       order.customer_username,
       statusLabel(order.status),
+      fulfillmentLabel(order),
       localPaymentStatusLabel(order.payment_status),
       order.total_amount,
       order.currency,
@@ -732,14 +871,15 @@ const columns: DataTableColumns<OrderListItem> = [
     width: 140,
   },
   {
-    title: '状态',
+    title: '订单状态',
     key: 'status',
     width: 135,
-    render: row => h(
-      NTag,
-      { size: 'small', type: statusTagType(row.status), bordered: false },
-      { default: () => statusLabel(row.status) },
-    ),
+    render: row => h('div', { class: 'order-status-tags' }, [
+      h(NTag, { size: 'small', type: statusTagType(row.status), bordered: false }, { default: () => statusLabel(row.status) }),
+      fulfillmentLabel(row)
+        ? h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => fulfillmentLabel(row) })
+        : null,
+    ]),
   },
   {
     title: '付款状态',
@@ -778,47 +918,57 @@ const columns: DataTableColumns<OrderListItem> = [
     key: 'actions',
     width: 310,
     fixed: 'right',
-    render: row => h('div', { class: 'table-actions' }, [
-      h(
-        NButton,
-        { size: 'small', tertiary: true, onClick: () => openDetail(row) },
-        { default: () => '查看' },
-      ),
-      h(
-        NButton,
-        {
-          size: 'small',
-          tertiary: true,
-          type: row.payment_status === 'REFUNDING' || row.status === 'REFUNDING' ? 'warning' : 'error',
-          disabled: row.payment_status !== 'REFUNDING' && row.status !== 'REFUNDING' && !canRefundOrder(row),
-          onClick: () => row.payment_status === 'REFUNDING' || row.status === 'REFUNDING' ? openPaymentTasks(row) : openRefund(row),
-        },
-        { default: () => row.payment_status === 'REFUNDING' || row.status === 'REFUNDING' ? '查看退款任务' : refundActionLabel(row) },
-      ),
-      h(
-        NButton,
-        {
-          size: 'small',
-          tertiary: true,
-          type: 'primary',
-          disabled: row.status === 'DELETED',
-          onClick: () => navigateTo({ path: '/shipments', query: { order_no: row.order_no } }),
-        },
-        { default: () => '物流' },
-      ),
-      h(
+    render: row => {
+      const refundInProgress = row.payment_status === 'REFUNDING' || row.status === 'REFUNDING'
+      const refundFailed = row.payment_status === 'REFUND_FAILED'
+      const deletionReason = orderDeletionReason(row)
+      const deleteButton = h(
         NButton,
         {
           size: 'small',
           tertiary: true,
           type: 'error',
-          disabled: !canDeleteOrder(row),
+          disabled: Boolean(deletingOrderNo.value || deletionReason),
           loading: deletingOrderNo.value === row.order_no,
           onClick: () => confirmDelete(row),
         },
         { default: () => row.status === 'DELETED' ? '永久删除' : '删除' },
-      ),
-    ]),
+      )
+      return h('div', { class: 'table-actions' }, [
+        h(
+          NButton,
+          { size: 'small', tertiary: true, onClick: () => openDetail(row) },
+          { default: () => '查看' },
+        ),
+        h(
+          NButton,
+          {
+            size: 'small',
+            tertiary: true,
+            type: refundInProgress || refundFailed ? 'warning' : 'error',
+            disabled: !refundInProgress && !refundFailed && !canRefundOrder(row),
+            onClick: () => refundInProgress ? openPaymentTasks(row)
+              : refundFailed || row.payment_provider === 'alipay' ? openDetail(row) : openRefund(row),
+          },
+          { default: () => refundInProgress ? '查看退款任务' : refundFailed ? '核查退款' : refundActionLabel(row) },
+        ),
+        h(
+          NButton,
+          {
+            size: 'small',
+            tertiary: true,
+            type: 'primary',
+            disabled: row.status === 'DELETED',
+            onClick: () => openOrderShipments(row),
+          },
+          { default: () => row.fulfillment_pending ? '发货' : '物流' },
+        ),
+        deletionReason ? h(NTooltip, null, {
+          trigger: () => h('span', { tabindex: 0, 'aria-label': deletionReason }, [deleteButton]),
+          default: () => deletionReason,
+        }) : deleteButton,
+      ])
+    },
   },
 ]
 
@@ -850,7 +1000,7 @@ onMounted(async () => {
         </NSpace>
       </div>
 
-      <NGrid cols="1 s:2 m:4" :x-gap="12" :y-gap="12" responsive="screen">
+      <NGrid cols="1 s:2 m:3 l:5" :x-gap="12" :y-gap="12" responsive="screen">
         <NGridItem>
           <NCard size="small" :bordered="false">
             <NStatistic label="本页订单" :value="pageStats.total" />
@@ -858,17 +1008,22 @@ onMounted(async () => {
         </NGridItem>
         <NGridItem>
           <NCard size="small" :bordered="false">
-            <NStatistic label="待付款" :value="pageStats.pendingPayment" />
+            <NStatistic label="本页待付款" :value="pageStats.pendingPayment" />
           </NCard>
         </NGridItem>
         <NGridItem>
           <NCard size="small" :bordered="false">
-            <NStatistic label="待发货" :value="pageStats.awaitingShipment" />
+            <NStatistic label="本页待发货（含拆单）" :value="pageStats.awaitingShipment" />
           </NCard>
         </NGridItem>
         <NGridItem>
           <NCard size="small" :bordered="false">
-            <NStatistic label="配送中" :value="pageStats.fulfilling" />
+            <NStatistic label="本页拆单待发" :value="pageStats.splitAwaitingShipment" />
+          </NCard>
+        </NGridItem>
+        <NGridItem>
+          <NCard size="small" :bordered="false">
+            <NStatistic label="本页已发货" :value="pageStats.fulfilling" />
           </NCard>
         </NGridItem>
       </NGrid>
@@ -902,12 +1057,17 @@ onMounted(async () => {
             />
           </NFormItemGi>
         </NGrid>
-        <NSpace justify="end">
-          <NButton :disabled="loading" @click="resetFilters">重置</NButton>
-          <NButton type="primary" :loading="loading" @click="searchOrders">
-            查询
-          </NButton>
-        </NSpace>
+        <div class="filter-actions">
+          <NCheckbox v-model:checked="filters.fulfillmentPending" @update:checked="searchOrders">
+            仅看待发货订单（含拆单待发）
+          </NCheckbox>
+          <NSpace>
+            <NButton :disabled="loading" @click="resetFilters">重置</NButton>
+            <NButton type="primary" :loading="loading" @click="searchOrders">
+              查询
+            </NButton>
+          </NSpace>
+        </div>
       </NCard>
 
       <NCard size="small" :bordered="false">
@@ -953,9 +1113,38 @@ onMounted(async () => {
                 <NText depth="3">订单号</NText>
                 <div class="order-number">{{ selectedOrder.order_no }}</div>
               </div>
-              <NTag :type="statusTagType(selectedOrder.status)" :bordered="false">
-                {{ statusLabel(selectedOrder.status) }}
-              </NTag>
+              <NSpace align="center" :size="8">
+                <NTag :type="statusTagType(selectedOrder.status)" :bordered="false">
+                  {{ statusLabel(selectedOrder.status) }}
+                </NTag>
+                <NTag v-if="fulfillmentLabel(selectedOrder)" type="warning" :bordered="false">
+                  {{ fulfillmentLabel(selectedOrder) }}
+                </NTag>
+                <NButton v-if="selectedOrder.fulfillment_pending" size="small" secondary type="primary" @click="openOrderShipments(selectedOrder)">
+                  {{ selectedOrder.status === 'SHIPPED' ? '继续发货' : '去发货' }}
+                </NButton>
+              </NSpace>
+            </div>
+
+            <div>
+              <NText strong>订单流程</NText>
+              <div class="status-flow">
+                <NTag v-if="orderFlowBranch" :type="orderFlowBranch.type" :bordered="false">
+                  {{ orderFlowBranch.label }}
+                </NTag>
+                <NSteps
+                  v-else-if="orderFlowSteps[selectedOrder.status]"
+                  :current="orderFlowSteps[selectedOrder.status]"
+                  :status="selectedOrder.status === 'PENDING_PAYMENT' ? 'process' : 'finish'"
+                  size="small"
+                >
+                  <NStep title="待付款" />
+                  <NStep title="已付款" />
+                  <NStep title="已发货" />
+                  <NStep title="已送达" />
+                  <NStep title="已结单" />
+                </NSteps>
+              </div>
             </div>
 
             <NAlert
@@ -975,8 +1164,14 @@ onMounted(async () => {
               type="error"
               :bordered="false"
             >
-              <template v-if="selectedOrder.status === 'REFUNDED'">渠道退款失败或退回，订单仍因退款作废。核查逐笔记录后可重试剩余退款。</template>
-              <template v-else>退款未完成，订单仍为{{ statusLabel(selectedOrder.status) }}。请核查当前订单的支付任务。</template>
+              <template v-if="selectedOrder.status === 'REFUNDED'">渠道退款失败或退回，订单仍因退款作废。</template>
+              <template v-else>渠道退款未完成，订单仍处于「{{ statusLabel(selectedOrder.status) }}」。</template>
+              <template v-if="alipayRefundRejected">
+                支付宝拒绝了上次退款。请通过支付任务核对原退款请求号及渠道拒绝记录。
+              </template>
+              <template v-else-if="!currentRefundReviewReason">
+                请核对逐笔记录和渠道流水。确认原款项尚未退回后，可在「重试退款」可用时重新提交。
+              </template>
               <div class="detail-block">
                 <NButton size="small" secondary @click="openPaymentTasks(selectedOrder)">查看支付任务</NButton>
               </div>
@@ -1005,15 +1200,6 @@ onMounted(async () => {
             >
               已取消订单不能进入后续履约流程；补偿退款失败时可重试退款。
             </NAlert>
-            <NAlert
-              v-else-if="selectedOrder.status === 'DELETED'"
-              title="订单已逻辑删除"
-              type="warning"
-              :bordered="false"
-            >
-              再次删除会永久移除订单；存在关联运单或售后工单时，后端会拒绝永久删除。
-            </NAlert>
-
             <NDescriptions label-placement="top" bordered :column="2">
               <NDescriptionsItem label="客户用户名">
                 {{ selectedOrder.customer_username }}
@@ -1206,7 +1392,7 @@ onMounted(async () => {
                 />
               </div>
 
-              <div v-if="canQueryRefundStatus || refundStatus">
+              <div v-if="showRefundSection">
                 <div class="detail-section-heading">
                   <NText strong>{{ paymentProviderLabel(refundPaymentProvider) }}退款状态</NText>
                   <NButton size="small" secondary type="warning" :loading="refundStatusLoading" :disabled="!canQueryRefundStatus || paymentStatusLoading" @click="queryRefundStatus">
@@ -1217,6 +1403,9 @@ onMounted(async () => {
                 <NText v-if="detailPaymentProvider === 'alipay' && selectedOrderDetail.provider_refund_id" depth="3">
                   支付宝退款请求号：<span class="payment-reference">{{ selectedOrderDetail.provider_refund_id }}</span>
                 </NText>
+                <NAlert v-if="currentRefundReviewReason" class="detail-block" type="warning" title="退款需人工核查" :bordered="false">
+                  {{ currentRefundReviewReason }}
+                </NAlert>
                 <NDescriptions v-if="refundStatus" class="detail-block" label-placement="top" bordered :column="2" size="small">
                   <NDescriptionsItem label="本地订单状态">{{ statusLabel(refundStatus.order_status) }}</NDescriptionsItem>
                   <NDescriptionsItem label="本地付款状态">{{ localPaymentStatusLabel(refundStatus.payment_status) }}</NDescriptionsItem>
@@ -1232,7 +1421,14 @@ onMounted(async () => {
                     </NTag>
                   </NDescriptionsItem>
                 </NDescriptions>
-                <NEmpty v-else class="payment-empty" size="small" :description="refundStatusLoading ? '正在获取退款状态' : '尚未查询退款状态'" />
+                <NEmpty
+                  v-else
+                  class="payment-empty"
+                  size="small"
+                  :description="refundStatusLoading ? '正在获取退款状态'
+                    : canQueryRefundStatus ? '尚未查询退款状态'
+                      : '缺少可查询的退款请求号，请核对支付任务与渠道流水'"
+                />
                 <div v-if="refundStatus" class="detail-block">
                   <NText strong>逐笔退款</NText>
                   <NList v-if="refundRecords.length" size="small">
@@ -1283,8 +1479,11 @@ onMounted(async () => {
                       </div>
                       <div class="order-item-values">
                         <div>{{ formatAmount(item.unit_price, selectedOrderDetail.currency) }} × {{ item.quantity }} 件</div>
-                        <NTag size="small" :type="item.allocated ? 'success' : 'default'" :bordered="false">
-                          {{ item.allocated ? '已分配' : '待发货' }}
+                        <NTag v-if="item.allocated" size="small" type="info" :bordered="false">
+                          已分配 {{ item.allocated_quantity }} 件
+                        </NTag>
+                        <NTag v-if="selectedOrderDetail.fulfillment_pending && item.remaining_quantity > 0" size="small" type="warning" :bordered="false">
+                          待分配 {{ item.remaining_quantity }} 件
                         </NTag>
                         <strong>{{ formatAmount(item.line_total, selectedOrderDetail.currency) }}</strong>
                       </div>
@@ -1294,47 +1493,33 @@ onMounted(async () => {
               </div>
             </template>
 
-            <div>
-              <NText strong>订单流程</NText>
-              <div class="status-flow">
-                <NSteps
-                  :current="selectedOrder.status === 'PENDING_PAYMENT' ? 1
-                    : selectedOrder.status === 'PAID' ? 2
-                      : selectedOrder.status === 'SHIPPED' ? 3
-                        : selectedOrder.status === 'DELIVERED' || selectedOrder.status === 'COMPLETED' ? 4
-                          : 1"
-                  :status="selectedOrder.status === 'CANCELLED' || selectedOrder.status === 'DELETED' ? 'error' : 'process'"
-                  size="small"
-                >
-                  <NStep title="下单" />
-                  <NStep title="支付" />
-                  <NStep title="发货" />
-                  <NStep title="完成" />
-                </NSteps>
-              </div>
-            </div>
           </NSpace>
           </NSpin>
         </template>
 
         <template #footer>
-          <NSpace justify="end">
-            <NButton @click="detailOpen = false">关闭</NButton>
-            <NButton
-              type="error"
-              :disabled="refundStatusLoading || !canRefundOrder(selectedOrder)"
-              @click="selectedOrder && openRefund(selectedOrder)"
-            >
-              {{ refundActionLabel(selectedOrder) }}
-            </NButton>
-            <NButton
-              type="error"
-              :disabled="!selectedOrder || !canDeleteOrder(selectedOrder)"
-              :loading="deletingOrderNo === selectedOrder?.order_no"
-              @click="selectedOrder && confirmDelete(selectedOrder)"
-            >
-              {{ selectedOrder?.status === 'DELETED' ? '永久删除' : '删除' }}
-            </NButton>
+          <NSpace vertical align="end">
+            <NText v-if="selectedOrder && orderDeletionReason(selectedOrder)" depth="3">
+              {{ orderDeletionReason(selectedOrder) }}
+            </NText>
+            <NSpace justify="end">
+              <NButton @click="detailOpen = false">关闭</NButton>
+              <NButton
+                type="error"
+                :disabled="detailLoading || refundStatusLoading || paymentStatusLoading || !canRefundOrder(selectedOrder)"
+                @click="selectedOrder && openRefund(selectedOrder)"
+              >
+                {{ refundActionLabel(selectedOrder) }}
+              </NButton>
+              <NButton
+                type="error"
+                :disabled="detailLoading || Boolean(deletingOrderNo) || !selectedOrder || !canDeleteOrder(selectedOrder)"
+                :loading="deletingOrderNo === selectedOrder?.order_no"
+                @click="selectedOrder && confirmDelete(selectedOrder)"
+              >
+                {{ selectedOrder?.status === 'DELETED' ? '永久删除' : '删除' }}
+              </NButton>
+            </NSpace>
           </NSpace>
         </template>
       </NDrawerContent>
@@ -1400,6 +1585,9 @@ onMounted(async () => {
       :closable="!refundLoading"
       :close-on-esc="!refundLoading"
     >
+      <NAlert v-if="refundActionError" class="refund-action-error" type="warning" :bordered="false">
+        {{ refundActionError }}
+      </NAlert>
       <NSpace v-if="refundOrder" vertical :size="16">
         <NAlert type="warning" :bordered="false">
           确认对订单 <strong>{{ refundOrder.order_no }}</strong> {{ refundActionLabel(refundOrder) }}？本次申请退还剩余可退金额，实际金额由支付渠道确认。
@@ -1443,7 +1631,7 @@ onMounted(async () => {
       <template #footer>
         <NSpace justify="end">
           <NButton :disabled="refundLoading" @click="closeRefund">取消</NButton>
-          <NButton type="error" :loading="refundLoading" @click="submitRefund">
+          <NButton type="error" :loading="refundLoading" :disabled="!refundOrder" @click="submitRefund">
             确认退款
           </NButton>
         </NSpace>
@@ -1460,7 +1648,8 @@ onMounted(async () => {
 
 .page-heading,
 .table-header,
-.detail-heading {
+.detail-heading,
+.filter-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1491,7 +1680,14 @@ onMounted(async () => {
 }
 
 .status-flow {
-  margin-top: 16px;
+  margin-top: 10px;
+}
+
+:deep(.order-status-tags) {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .detail-block {
@@ -1532,6 +1728,10 @@ onMounted(async () => {
   font-size: 12px;
 }
 
+.refund-action-error {
+  margin-bottom: 12px;
+}
+
 .order-item-row {
   display: flex;
   align-items: center;
@@ -1560,7 +1760,8 @@ onMounted(async () => {
 @media (max-width: 640px) {
   .page-heading,
   .table-header,
-  .detail-heading {
+  .detail-heading,
+  .filter-actions {
     align-items: flex-start;
     flex-direction: column;
   }

@@ -9,6 +9,8 @@ import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
+import org.mockito.Mockito.times
 import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -34,15 +36,21 @@ import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.ShipmentTrack
+import top.foxball.shopmall.entity.jdbc.StripeWebhookEvent
 import top.foxball.shopmall.entity.jdbc.TrackSource
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
+import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.handler.ShipmentAllocationConflictException
 import top.foxball.shopmall.handler.ShipmentNotFoundException
 import top.foxball.shopmall.handler.ShipmentStatusException
+import top.foxball.shopmall.logistics.CancelLabelRequest
+import top.foxball.shopmall.logistics.CancelLabelResult
 import top.foxball.shopmall.logistics.Carrier
 import top.foxball.shopmall.logistics.CarrierCapabilities
 import top.foxball.shopmall.logistics.CarrierRegistry
+import top.foxball.shopmall.logistics.LabelRequest
+import top.foxball.shopmall.logistics.LabelResponse
 import top.foxball.shopmall.logistics.TrackingEvent
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderItemRepository
@@ -55,9 +63,12 @@ import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.PaymentInventoryService
+import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.math.BigDecimal
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -81,6 +92,7 @@ import kotlin.test.assertTrue
 )
 class ShipmentServiceIntegrationTest @Autowired constructor(
     private val shipmentService: ShipmentService,
+    private val shipmentOutboxProcessor: ShipmentOutboxProcessor,
     private val userRepository: UserRepository,
     private val orderRepository: OrderRepository,
     private val orderItemRepository: OrderItemRepository,
@@ -242,6 +254,196 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             ShipmentStatus.LABEL_CREATED,
             shipmentRepository.findById(requireNotNull(created.shipment.id)).orElseThrow().status,
         )
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["refund-notice", "pending-notice", "refund-failed", "partial-refund"])
+    fun `alipay funding hold blocks an unshipped parcel and preserves tracking on a dispatched parcel`(hold: String) {
+        val fixture = createFixture("alipay-hold-$hold")
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        val unshippedItemId = requireNotNull(saveOrderItem(order, variantId = 11).id)
+        val unallocatedItemId = requireNotNull(saveOrderItem(order, variantId = 12).id)
+        val created = listOf(fixture.orderItemId, unshippedItemId).mapIndexed { index, itemId ->
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "TRACK-ALIPAY-$hold-$index", listOf(itemId),
+                listOf(1), null, fixture.adminId, "create-alipay-$index",
+            ).shipment
+        }
+        val shipped = shipmentService.dispatchShipment(
+            created[0].shipmentNo, null, fixture.adminId, "dispatch-alipay-first",
+        ).shipment
+        val unshipped = created[1]
+        val shipmentId = requireNotNull(shipped.id)
+        val unshippedId = requireNotNull(unshipped.id)
+        val eventTime = requireNotNull(shipped.shippedAt).truncatedTo(ChronoUnit.SECONDS).plusSeconds(1)
+        val tracking = TrackingEvent(
+            trackingNo = requireNotNull(shipped.trackingNo),
+            carrierEventId = "alipay-out-for-delivery",
+            statusCode = "OUT_FOR_DELIVERY",
+            normalizedStatus = NormalizedTrackingStatus.OUT_FOR_DELIVERY,
+            occurredAt = eventTime,
+            location = null,
+            description = null,
+            raw = null,
+        )
+        orderRepository.findById(fixture.orderId).orElseThrow().apply {
+            paymentProvider = "alipay"
+            paymentStatus = OrderPaymentStatus.PAID
+            when (hold) {
+                "refund-notice" -> alipayRefundObservedAt = LocalDateTime.ofInstant(eventTime, ZoneOffset.UTC)
+                "pending-notice" -> alipayNoticePendingAt = LocalDateTime.ofInstant(eventTime, ZoneOffset.UTC)
+                "refund-failed" -> paymentStatus = OrderPaymentStatus.REFUND_FAILED
+                "partial-refund" -> paymentStatus = OrderPaymentStatus.PARTIALLY_REFUNDED
+            }
+            orderRepository.saveAndFlush(this)
+        }
+        for (trackedShipmentId in listOf(shipmentId, unshippedId)) {
+            doAnswer { invocation ->
+                val event = invocation.getArgument<TrackingEvent>(1)
+                shipmentTrackRepository.saveAndFlush(
+                    ShipmentTrack(
+                        shipment = shipmentRepository.getReferenceById(trackedShipmentId),
+                        carrierEventId = event.carrierEventId,
+                        statusCode = event.statusCode,
+                        normalizedStatus = event.normalizedStatus,
+                        source = invocation.getArgument<TrackSource>(2),
+                        occurredAt = event.occurredAt,
+                    ),
+                )
+                true
+            }.`when`(shipmentTrackRepository).insertOnConflictDoNothing(
+                eq(trackedShipmentId), any(TrackingEvent::class.java) ?: tracking, any(TrackSource::class.java) ?: TrackSource.WEBHOOK,
+            )
+        }
+
+        shipmentService.handleTrackingEvent(CarrierCode.MANUAL, tracking, TrackSource.WEBHOOK)
+        assertEquals(ShipmentStatus.OUT_FOR_DELIVERY, shipmentRepository.findById(shipmentId).orElseThrow().status)
+        shipmentService.markManualDelivered(
+            shipped.shipmentNo, eventTime.plusSeconds(1), "parcel received", fixture.adminId, "sign-alipay-shipped",
+        )
+        assertEquals(ShipmentStatus.DELIVERED, shipmentRepository.findById(shipmentId).orElseThrow().status)
+
+        assertFailsWith<OrderStatusException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "TRACK-ALIPAY-NEW-$hold", listOf(unallocatedItemId), listOf(1),
+                null, fixture.adminId, "create-alipay-blocked",
+            )
+        }
+        assertFailsWith<ShipmentStatusException> {
+            shipmentService.dispatchShipment(unshipped.shipmentNo, null, fixture.adminId, "dispatch-alipay-blocked")
+        }
+        assertFailsWith<ShipmentStatusException> {
+            shipmentService.handleTrackingEvent(
+                CarrierCode.MANUAL,
+                tracking.copy(trackingNo = requireNotNull(unshipped.trackingNo), carrierEventId = "alipay-auto-dispatch"),
+                TrackSource.WEBHOOK,
+            )
+        }
+        assertEquals(ShipmentStatus.LABEL_CREATED, shipmentRepository.findById(unshippedId).orElseThrow().status)
+    }
+
+    @ParameterizedTest
+    @CsvSource("alipay, true", "alipay, false", "stripe, true", "stripe, false")
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    fun `remote label stops before carrier call or is cancelled when funding changes during creation`(
+        provider: String,
+        beforeCall: Boolean,
+    ) {
+        val suffix = "$provider-label-$beforeCall"
+        val disputeEventId = "evt_$suffix"
+        val carrier = mock(Carrier::class.java)
+        `when`(carrier.capabilities).thenReturn(CarrierCapabilities(remoteLabel = true, webhook = false, polling = false))
+        doReturn(carrier).`when`(carrierRegistry).find(CarrierCode.FOUR_PX)
+        doReturn(carrier).`when`(carrierRegistry).require(CarrierCode.FOUR_PX)
+        val (fixture, shipment) = requireNotNull(transactions.execute {
+            val fixture = createFixture(suffix)
+            orderRepository.findById(fixture.orderId).orElseThrow().apply {
+                paymentProvider = provider
+                paymentStatus = OrderPaymentStatus.PAID
+                if (provider == "stripe") paymentIntentId = "pi_$suffix"
+            }
+            fixture to shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.FOUR_PX, null, listOf(fixture.orderItemId), listOf(1),
+                null, fixture.adminId, "remote-label",
+            ).shipment
+        })
+        val shipmentId = requireNotNull(shipment.id)
+        val holdFunds = {
+            transactions.executeWithoutResult {
+                val order = requireNotNull(orderRepository.lockById(fixture.orderId))
+                if (provider == "alipay") {
+                    order.alipayRefundObservedAt = LocalDateTime.of(2026, 11, 22, 12, 0)
+                } else {
+                    stripeWebhookEventRepository.saveAndFlush(
+                        StripeWebhookEvent(
+                            eventId = disputeEventId, eventType = "charge.dispute.created",
+                            paymentIntentId = order.paymentIntentId,
+                        ),
+                    )
+                }
+            }
+        }
+        val request = LabelRequest(
+            shipment.shipmentNo, requestedTrackingNo = null, shippingAddress = shipment.shippingAddress, items = emptyList(),
+        )
+        val trackingNo = "TRACK-$suffix"
+        doAnswer {
+            holdFunds()
+            LabelResponse("https://carrier.test/label", trackingNo)
+        }.`when`(carrier).createLabel(any(LabelRequest::class.java) ?: request)
+        `when`(carrier.normalizeTrackingNo(trackingNo)).thenReturn(trackingNo.uppercase())
+        val cancelRequest = CancelLabelRequest(shipment.shipmentNo, trackingNo, "cancel:${shipment.shipmentNo}:$trackingNo")
+
+        try {
+            if (beforeCall) {
+                holdFunds()
+                val rejection = assertFailsWith<ShipmentStatusException> {
+                    shipmentOutboxProcessor.handle(shipmentId, "SHIPMENT_LABEL_REQUESTED")
+                }
+                assertTrue(rejection.message.orEmpty().contains("创建远程面单"))
+            } else {
+                shipmentOutboxProcessor.handle(shipmentId, "SHIPMENT_LABEL_REQUESTED")
+            }
+            verify(carrier, times(if (beforeCall) 0 else 1)).createLabel(any(LabelRequest::class.java) ?: request)
+            val current = shipmentRepository.findById(shipmentId).orElseThrow()
+            assertEquals(if (beforeCall) ShipmentStatus.LABEL_PENDING else ShipmentStatus.CANCEL_PENDING, current.status)
+            assertEquals(if (beforeCall) null else trackingNo, current.trackingNo)
+            assertNull(current.carrierLabelUrl)
+            assertNull(current.trackingUrl)
+            assertTrue(outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+                "SHIPMENT", shipmentId, "SHIPMENT_LABEL_CREATED",
+            ).isEmpty())
+            if (!beforeCall) {
+                assertEquals(1, outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+                    "SHIPMENT", shipmentId, "SHIPMENT_CANCEL_REQUESTED",
+                ).size)
+                `when`(carrier.cancelLabel(cancelRequest)).thenReturn(
+                    CancelLabelResult.RETRYABLE_FAILURE, CancelLabelResult.CANCELLED_OR_NOT_FOUND,
+                )
+                assertFailsWith<top.foxball.shopmall.handler.CarrierException> {
+                    shipmentOutboxProcessor.handle(shipmentId, "SHIPMENT_CANCEL_REQUESTED")
+                }
+                assertEquals(ShipmentStatus.CANCEL_PENDING, shipmentRepository.findById(shipmentId).orElseThrow().status)
+                repeat(2) { shipmentOutboxProcessor.handle(shipmentId, "SHIPMENT_CANCEL_REQUESTED") }
+                verify(carrier, times(2)).cancelLabel(cancelRequest)
+                assertEquals(ShipmentStatus.CANCELLED, shipmentRepository.findById(shipmentId).orElseThrow().status)
+                assertEquals(
+                    AllocationStatus.RELEASED,
+                    shipmentItemRepository.findAllByShipment_IdOrderById(shipmentId).single().allocationStatus,
+                )
+            }
+        } finally {
+            transactions.executeWithoutResult {
+                if (provider == "stripe") stripeWebhookEventRepository.deleteById(disputeEventId)
+                logisticsIdempotencyRepository.deleteAllByShipmentId(shipmentId)
+                shipmentItemRepository.deleteAllByShipmentId(shipmentId)
+                shipmentRepository.deleteById(shipmentId)
+                outboxEventRepository.deleteAllByAggregateTypeAndAggregateIdIn("SHIPMENT", listOf(shipmentId))
+                orderItemRepository.deleteAllByOrderId(fixture.orderId)
+                orderRepository.deleteById(fixture.orderId)
+                userRepository.deleteById(fixture.adminId)
+            }
+        }
     }
 
     @Test

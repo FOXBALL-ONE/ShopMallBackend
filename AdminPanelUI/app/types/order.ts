@@ -38,9 +38,17 @@ export interface OrderListQuery {
     status?: OrderStatus;
     customer_username?: string;
     order_no?: string;
+    fulfillment_pending?: true;
 }
 
-export interface OrderListItem {
+interface OrderOperationState {
+    fulfillment_pending: boolean;
+    can_delete: boolean;
+    can_permanently_delete: boolean;
+    deletion_block_reason: string | null;
+}
+
+export interface OrderListItem extends OrderOperationState {
     id: number;
     order_no: string;
     customer_id: number;
@@ -112,7 +120,7 @@ export interface OrderShippingAddress {
     delivery_instructions: string | null;
 }
 
-export interface OrderDetail {
+export interface OrderDetail extends OrderOperationState {
     id: number;
     order_no: string;
     customer_id: number;
@@ -125,6 +133,7 @@ export interface OrderDetail {
     alipay_seller_id?: string | null;
     alipay_started_at?: string | null;
     payment_reconciled_at?: string | null;
+    payment_reconcile_error?: string | null;
     items_subtotal: number | string;
     shipping_fee: number | string;
     tax_amount: number | string;

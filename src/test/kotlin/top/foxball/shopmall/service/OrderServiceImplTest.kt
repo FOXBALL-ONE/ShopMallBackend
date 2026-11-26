@@ -11,8 +11,6 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.verifyNoMoreInteractions
 import org.mockito.Mockito.`when`
-import org.mockito.ArgumentMatchers.any
-import org.mockito.ArgumentMatchers.anyLong
 import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
 import org.springframework.transaction.support.TransactionSynchronizationManager
@@ -335,6 +333,32 @@ class OrderServiceImplTest {
             OrderStatus.COMPLETED,
         )
         verify(eventPublisher, never()).publishInTx("ORDER", 107, "COMPLETED", "{\"orderId\":107}")
+    }
+
+    @Test
+    fun `legacy archived delivery records completion once without removing the archive flag`() {
+        val order = OrderEntity(
+            id = 107,
+            orderNo = "ORDER-ARCHIVED-107",
+            customerId = 5,
+            status = OrderStatus.DELETED,
+            deletedPreviousStatus = OrderStatus.DELIVERED,
+            paymentStatus = OrderPaymentStatus.PAID,
+        )
+        `when`(orderRepository.lockByOrderNo(order.orderNo)).thenReturn(order)
+
+        service.complete(5, order.orderNo)
+        val completed = service.complete(5, order.orderNo)
+
+        assertEquals(OrderStatus.DELETED, completed.status)
+        assertEquals(OrderStatus.COMPLETED, completed.deletedPreviousStatus)
+        assertEquals(OrderPaymentStatus.PAID, completed.paymentStatus)
+        verify(orderRepository, never()).transitionStatus(107, OrderStatus.DELIVERED, OrderStatus.COMPLETED)
+        verify(eventPublisher).publishInTx("ORDER", 107, "COMPLETED", "{\"orderId\":107}")
+
+        assertFailsWith<OrderNotFoundException> { service.cancel(5, order.orderNo, null) }
+        assertFailsWith<OrderNotFoundException> { service.refundCustomer(5, order.orderNo, null) }
+        verifyNoInteractions(paymentService, variantRepository)
     }
 
     @Test

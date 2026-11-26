@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { CustomerOrder, CustomerProfile, CustomerShipment } from '~/types/customer-account'
 import { customerRequestDetails, customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
 import {
@@ -7,6 +7,7 @@ import {
   orderItemCount,
   parseProductSnapshot
 } from '~/utils/customer-display'
+import { customerCanConfirmShipment, customerOrderMayHaveShipments, logisticsOrderStatuses } from '~/utils/customer-order'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -39,9 +40,14 @@ const deliveryError = ref('')
 const deliveryConfirmOpen = ref(false)
 let logisticsVersion = 0
 let shipmentVersion = 0
+const deliveryKeys = new Map<string, string>()
 
 const requestedOrderNo = computed(() => {
   const value = route.query.order_no
+  return Array.isArray(value) ? value[0] || '' : typeof value === 'string' ? value : ''
+})
+const requestedShipmentNo = computed(() => {
+  const value = route.query.shipment_no
   return Array.isArray(value) ? value[0] || '' : typeof value === 'string' ? value : ''
 })
 const selectedOrder = computed(() => {
@@ -67,7 +73,8 @@ const shipmentProgress = computed(() => {
 const sortedTracks = computed(() => [...(selectedShipment.value?.tracks || [])].sort((a, b) => {
   return new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime()
 }))
-const availableOrders = computed(() => orders.value.filter(order => !['CANCELLED', 'DELETED'].includes(order.status)))
+const availableOrders = computed(() => orders.value.filter(order => order.order_no === requestedOrderNo.value
+  || customerOrderMayHaveShipments(order)))
 
 function orderLabel(order: CustomerOrder) {
   return `${order.order_no} · ${t('accountLogistics.pieces', orderItemCount(order.items))}`
@@ -131,12 +138,11 @@ async function selectShipment(shipment: CustomerShipment, fetchDetail = true) {
   }
 }
 
-async function loadShipmentsForOrders(orderList: CustomerOrder[], requested: string, version: number) {
+async function loadShipmentsForOrders(orderList: CustomerOrder[], requested: string, preferredShipment: string, version: number) {
   isLoadingShipments.value = true
   shipments.value = []
   selectedShipment.value = null
-  const candidates = orderList.filter(order => (!requested || order.order_no === requested)
-    && !['PENDING_PAYMENT', 'CANCELLED', 'DELETED'].includes(order.status)).slice(0, 12)
+  const candidates = orderList.filter(order => requested ? order.order_no === requested : customerOrderMayHaveShipments(order)).slice(0, 12)
   const results = await Promise.allSettled(candidates.map(order => api.getShipments(order.order_no)))
   if (version !== logisticsVersion) return
   for (const result of results) {
@@ -144,7 +150,7 @@ async function loadShipmentsForOrders(orderList: CustomerOrder[], requested: str
       shipments.value.push(...(result.value.list || []).filter(shipment => shipment.status !== 'DELETED'))
     }
   }
-  const first = shipments.value[0]
+  const first = shipments.value.find(shipment => shipment.shipment_no === preferredShipment) || shipments.value[0]
   if (first) await selectShipment(first)
   if (version !== logisticsVersion) return
   isLoadingShipments.value = false
@@ -157,10 +163,12 @@ async function loadShipmentsForOrders(orderList: CustomerOrder[], requested: str
 async function loadLogistics() {
   const version = ++logisticsVersion
   const requested = requestedOrderNo.value
+  const preferredShipment = requestedShipmentNo.value || (selectedShipment.value?.order_no === requested ? selectedShipment.value.shipment_no : '')
   shipmentVersion += 1
   isLoading.value = true
   isLoadingShipments.value = false
   isLoadingDetail.value = false
+  shipments.value = []
   selectedShipment.value = null
   deliveryConfirmOpen.value = false
   requestError.value = ''
@@ -168,17 +176,18 @@ async function loadLogistics() {
     const userId = await session.requireSignIn()
     if (version !== logisticsVersion || !userId) return
     const [profileResult, orderResult] = await Promise.all([
-      profile.value ? Promise.resolve(profile.value) : api.getProfile(userId),
-      api.getOrders(1, 25)
+      profile.value?.id === userId ? Promise.resolve(profile.value) : api.getProfile(userId),
+      api.getOrders(1, 25, logisticsOrderStatuses)
     ])
-    if (version !== logisticsVersion) return
+    if (version !== logisticsVersion || session.userId.value !== userId) return
     profile.value = profileResult
     orders.value = orderResult.list || []
 
     if (requested && !orders.value.some(order => order.order_no === requested)) {
       try {
         const order = await api.getOrder(requested)
-        if (version !== logisticsVersion) return
+        if (version !== logisticsVersion || session.userId.value !== userId) return
+        if (order.order_no !== requested) throw new Error(t('accountLogistics.errors.requestedOrder'))
         orders.value.unshift(order)
       } catch (error: unknown) {
         if (version !== logisticsVersion) return
@@ -186,7 +195,7 @@ async function loadLogistics() {
       }
     }
 
-    await loadShipmentsForOrders(orders.value, requested, version)
+    await loadShipmentsForOrders(orders.value, requested, preferredShipment, version)
   } catch (error: unknown) {
     if (version !== logisticsVersion) return
     requestError.value = customerRequestMessage(error, t('accountLogistics.errors.load'))
@@ -196,6 +205,7 @@ async function loadLogistics() {
 }
 
 async function lookupTracking() {
+  if (lookupLoading.value) return
   const carrier = lookupForm.carrier.trim()
   const trackingNo = lookupForm.trackingNo.trim()
   lookupError.value = ''
@@ -204,9 +214,11 @@ async function lookupTracking() {
     return
   }
 
+  const version = logisticsVersion
   lookupLoading.value = true
   try {
     const result = await api.trackShipment(carrier, trackingNo)
+    if (version !== logisticsVersion) return
     if (result.status === 'DELETED') {
       shipments.value = shipments.value.filter(item => item.shipment_no !== result.shipment_no)
       if (selectedShipment.value?.shipment_no === result.shipment_no) selectedShipment.value = null
@@ -218,14 +230,16 @@ async function lookupTracking() {
     else shipments.value.unshift(result)
     if (!orders.value.some(order => order.order_no === result.order_no)) {
       try {
-        orders.value.unshift(await api.getOrder(result.order_no))
+        const order = await api.getOrder(result.order_no)
+        if (version !== logisticsVersion) return
+        orders.value.unshift(order)
       } catch {
         // Tracking details remain useful even if the order summary is delayed.
       }
     }
-    await selectShipment(result, false)
+    if (version === logisticsVersion) await selectShipment(result, false)
   } catch (error: unknown) {
-    lookupError.value = customerRequestMessage(error, t('accountLogistics.errors.lookup'))
+    if (version === logisticsVersion) lookupError.value = customerRequestMessage(error, t('accountLogistics.errors.lookup'))
   } finally {
     lookupLoading.value = false
   }
@@ -233,7 +247,7 @@ async function lookupTracking() {
 
 function openShipmentDeliveryConfirm() {
   const shipment = selectedShipment.value
-  if (!shipment || !['IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(shipment.status) || deliveryLoading.value) return
+  if (!customerCanConfirmShipment(shipment) || deliveryLoading.value) return
   deliveryError.value = ''
   deliveryConfirmOpen.value = true
 }
@@ -244,17 +258,24 @@ function closeShipmentDeliveryConfirm() {
 
 async function confirmShipmentDelivery() {
   const shipment = selectedShipment.value
-  if (!shipment || !['IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(shipment.status) || deliveryLoading.value) return
-  const isCurrentShipment = () => selectedShipment.value?.shipment_no === shipment.shipment_no
+  if (!shipment || !customerCanConfirmShipment(shipment) || deliveryLoading.value) return
+  const version = logisticsVersion
+  const userId = session.userId.value
+  const current = () => version === logisticsVersion && session.userId.value === userId
+  const isCurrentShipment = () => current() && selectedShipment.value?.shipment_no === shipment.shipment_no
     && selectedShipment.value.order_no === shipment.order_no
   deliveryConfirmOpen.value = false
   deliveryError.value = ''
   deliveryLoading.value = true
   try {
-    const key = import.meta.client && crypto.randomUUID
+    const identity = `${shipment.order_no}/${shipment.shipment_no}`
+    const key = deliveryKeys.get(identity) ?? (import.meta.client && crypto.randomUUID
       ? crypto.randomUUID()
-      : `customer-delivery-${Date.now()}-${Math.random().toString(36).slice(2)}`
+      : `customer-delivery-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+    deliveryKeys.set(identity, key)
     const detail = await api.markShipmentDelivered(shipment.order_no, shipment.shipment_no, key)
+    deliveryKeys.delete(identity)
+    if (!current()) return
     if (isCurrentShipment()) {
       shipmentVersion += 1
       isLoadingDetail.value = false
@@ -262,6 +283,10 @@ async function confirmShipmentDelivery() {
     }
     const index = shipments.value.findIndex(item => item.shipment_no === detail.shipment_no && item.order_no === detail.order_no)
     if (index >= 0) shipments.value[index] = detail
+    const order = await api.getOrder(shipment.order_no).catch(() => null)
+    if (current() && order?.order_no === shipment.order_no) {
+      orders.value = orders.value.map(previous => previous.order_no === order.order_no ? order : previous)
+    }
   } catch (error: unknown) {
     if (isCurrentShipment()) deliveryError.value = customerRequestMessage(error, t('accountLogistics.errors.delivery'))
   } finally {
@@ -269,12 +294,17 @@ async function confirmShipmentDelivery() {
   }
 }
 
-watch(requestedOrderNo, () => {
+watch([requestedOrderNo, requestedShipmentNo], () => {
   if (import.meta.client) void loadLogistics()
 })
 
 onMounted(() => {
   void loadLogistics()
+})
+
+onBeforeUnmount(() => {
+  logisticsVersion += 1
+  shipmentVersion += 1
 })
 </script>
 <template>
@@ -357,7 +387,7 @@ onMounted(() => {
             </div>
             <span class="status-pill" :class="`tone-${customerStatusTone(selectedShipment.status)}`">{{ orderStatusLabel(selectedShipment.status) }}</span>
           </div>
-          <div v-if="['IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(selectedShipment.status)" class="shipment-delivery-action">
+          <div v-if="customerCanConfirmShipment(selectedShipment)" class="shipment-delivery-action">
             <button type="button" class="store-button" :disabled="deliveryLoading" :aria-busy="deliveryLoading" @click="openShipmentDeliveryConfirm">
               <UIcon :name="deliveryLoading ? 'i-lucide-loader-circle' : 'i-lucide-package-check'" :class="{ 'is-spinning': deliveryLoading }" />
               {{ deliveryLoading ? t('accountLogistics.delivering') : t('accountLogistics.confirmDelivery') }}

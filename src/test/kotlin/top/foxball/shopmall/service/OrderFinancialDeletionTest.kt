@@ -1,20 +1,24 @@
 package top.foxball.shopmall.service
 
-import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.Arguments
 import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.MethodSource
+import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.verifyNoMoreInteractions
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.PageImpl
+import org.springframework.data.domain.PageRequest
 import top.foxball.shopmall.config.OrderProperties
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.customerFacingStatus
+import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
@@ -32,10 +36,12 @@ import tools.jackson.databind.ObjectMapper
 import java.time.Clock
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class OrderFinancialDeletionTest {
     private val orderRepository = mock(OrderRepository::class.java)
     private val orderItemRepository = mock(OrderItemRepository::class.java)
+    private val paymentService = mock(OrderPaymentService::class.java)
     private val checkoutGuard = mock(CheckoutCancellationGuard::class.java)
     private val service = OrderServiceImpl(
         orderRepository,
@@ -46,7 +52,7 @@ class OrderFinancialDeletionTest {
         mock(UserService::class.java),
         mock(AdminAccessService::class.java),
         mock(DomainEventPublisher::class.java),
-        mock(OrderPaymentService::class.java),
+        paymentService,
         mock(OrderIdempotencyService::class.java),
         mock(OrderIdempotencyKeyService::class.java),
         mock(OrderNoGenerator::class.java),
@@ -148,34 +154,84 @@ class OrderFinancialDeletionTest {
 
     @ParameterizedTest
     @EnumSource(value = OrderPaymentStatus::class, names = ["PAID", "PARTIALLY_REFUNDED"])
-    fun `settled completed order retains its previous status and can be permanently deleted`(
+    fun `settled completed order stays visible to its owner after archiving and cannot be purged`(
         paymentStatus: OrderPaymentStatus,
     ) {
         val order = lockedOrder(OrderStatus.COMPLETED, paymentStatus)
+        `when`(orderRepository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
 
         service.delete(99, order.orderNo)
         service.delete(99, order.orderNo)
 
         assertEquals(OrderStatus.DELETED, order.status)
         assertEquals(OrderStatus.COMPLETED, order.deletedPreviousStatus)
-        service.permanentlyDelete(99, order.orderNo)
-        verify(orderItemRepository).deleteAllByOrderId(requireNotNull(order.id))
-        verify(orderRepository).delete(order)
-        verify(orderRepository).flush()
+        assertEquals(OrderStatus.COMPLETED, service.getCustomer(order.customerId, order.orderNo).order.customerFacingStatus)
+        val blocked = assertFailsWith<OrderStatusException> { service.permanentlyDelete(99, order.orderNo) }
+        assertEquals("订单已有履约历史，不能永久删除", blocked.message)
+        assertEquals(paymentStatus, order.paymentStatus)
+        assertFalse(order.paymentCancellationPending)
+        verify(orderRepository, never()).delete(order)
+        verify(orderItemRepository, never()).deleteAllByOrderId(requireNotNull(order.id))
+        verifyNoInteractions(paymentService)
     }
 
     @ParameterizedTest
     @EnumSource(value = OrderStatus::class, names = ["SHIPPED", "DELIVERED", "COMPLETED"])
-    fun `deleted paid orders with fulfillment history do not require cancellation compensation`(
+    fun `legacy fulfilled paid archives retain their rows and payments without cancellation compensation`(
         previousStatus: OrderStatus,
     ) {
         val order = lockedOrder(OrderStatus.DELETED, OrderPaymentStatus.PAID)
         order.deletedPreviousStatus = previousStatus
         order.paymentIntentId = "pi_fulfilled"
+        `when`(orderRepository.findByOrderNo(order.orderNo)).thenReturn(order)
 
-        service.permanentlyDelete(99, order.orderNo)
+        val blocked = assertFailsWith<OrderStatusException> { service.permanentlyDelete(99, order.orderNo) }
+        assertEquals("订单已有履约历史，不能永久删除", blocked.message)
+        assertEquals(OrderStatus.DELETED, order.status)
+        assertEquals(previousStatus, order.deletedPreviousStatus)
+        assertEquals("pi_fulfilled", order.paymentIntentId)
+        assertEquals(OrderPaymentStatus.PAID, order.paymentStatus)
+        assertFalse(order.paymentCancellationPending)
+        verify(orderRepository).lockByOrderNo(order.orderNo)
+        verifyNoMoreInteractions(orderRepository)
 
-        verify(orderRepository).delete(order)
+        if (previousStatus == OrderStatus.SHIPPED) {
+            assertFailsWith<OrderNotFoundException> { service.getCustomer(order.customerId, order.orderNo) }
+        } else {
+            `when`(orderRepository.findByOrderNoAndCustomerId(order.orderNo, order.customerId)).thenReturn(order)
+            assertEquals(previousStatus, service.getCustomer(order.customerId, order.orderNo).order.customerFacingStatus)
+        }
+        verify(orderItemRepository, never()).deleteAllByOrderId(requireNotNull(order.id))
+        verifyNoInteractions(paymentService)
+    }
+
+    @Test
+    fun `admin capabilities batch relationship checks only for eligible archives`() {
+        val fulfilled = lockedOrder(OrderStatus.DELETED, OrderPaymentStatus.PAID).also {
+            it.deletedPreviousStatus = OrderStatus.COMPLETED
+        }
+        val settled = OrderEntity(
+            id = 9002,
+            orderNo = "ORDER-SETTLED-DELETE",
+            customerId = fulfilled.customerId,
+            status = OrderStatus.DELETED,
+            deletedPreviousStatus = OrderStatus.CANCELLED,
+            paymentStatus = OrderPaymentStatus.CANCELLED,
+        )
+        val page = PageRequest.of(0, 20)
+        val settledIds = listOf(requireNotNull(settled.id))
+        `when`(orderRepository.findAllForAdmin(null, null, null, page, false))
+            .thenReturn(PageImpl(listOf(fulfilled, settled), page, 2))
+        `when`(orderRepository.findIdsWithSupportTickets(settledIds)).thenReturn(settledIds)
+
+        val capabilities = service.listAdmin(99, AdminOrderQuery()).content.associate { it.order.orderNo to it.adminCapabilities }
+
+        assertFalse(capabilities.getValue(fulfilled.orderNo).canPermanentlyDelete)
+        assertEquals("订单已有履约历史，不能永久删除", capabilities.getValue(fulfilled.orderNo).deletionBlockReason)
+        assertFalse(capabilities.getValue(settled.orderNo).canPermanentlyDelete)
+        assertEquals("订单仍有关联售后工单，不能永久删除", capabilities.getValue(settled.orderNo).deletionBlockReason)
+        verify(orderRepository).findIdsWithShipments(settledIds)
+        verify(orderRepository).findIdsWithSupportTickets(settledIds)
     }
 
     @ParameterizedTest

@@ -206,6 +206,7 @@ export interface CustomerOrder {
   currency: string
   payment_provider?: CustomerPaymentProvider | null
   payment_cancellation_pending?: boolean
+  has_refund_history?: boolean
   payment_intent_id: string | null
   shipping_address: CustomerShippingAddress
   client_message: string | null
@@ -329,10 +330,23 @@ export interface CustomerOrderRefundStatus {
   order_status: CustomerOrderStatus
   payment_status: CustomerPaymentStatus
   stripe_refund_id: string | null
+  provider_refund_id?: string | null
+  payment_provider?: CustomerPaymentProvider | null
   provider_refund_status: string | null
   refund_amount: NullableNumber
   currency: string | null
   amount_matches_order: boolean | null
+  refunded_amount?: NullableNumber
+  remaining_refundable_amount?: NullableNumber
+  refunds?: CustomerOrderRefundRecord[]
+}
+
+export interface CustomerOrderRefundRecord {
+  stripe_refund_id?: string | null
+  provider_refund_id?: string | null
+  provider_refund_status: string | null
+  refund_amount: NullableNumber
+  currency: string | null
 }
 
 export interface CustomerShipmentItem {

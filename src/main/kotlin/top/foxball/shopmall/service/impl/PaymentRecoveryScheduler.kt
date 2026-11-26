@@ -8,6 +8,8 @@ import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
+import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.service.OrderPaymentService
 import java.time.Clock
@@ -56,6 +58,10 @@ class PaymentRecoveryScheduler(
                 logger.warn("Payment reconciliation failed for order {}: {}", id, ex.javaClass.simpleName)
                 transactions.executeWithoutResult {
                     val order = orders.lockById(id) ?: return@executeWithoutResult
+                    if (order.effectivePaymentProvider == "alipay" &&
+                        (order.paymentStatus == OrderPaymentStatus.REFUND_FAILED ||
+                            order.paymentReconcileError?.startsWith("ALIPAY_REFUND_") == true)
+                    ) return@executeWithoutResult
                     order.paymentReconcileError = ex.javaClass.simpleName.take(128)
                     order.paymentReconciledAt = LocalDateTime.now(clock)
                 }

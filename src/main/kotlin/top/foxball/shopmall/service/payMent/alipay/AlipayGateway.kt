@@ -44,7 +44,16 @@ data class AlipayTrade(
         get() = paidAt != null || fundsReported
 }
 
-class AlipayGatewayException(message: String) : RuntimeException(message)
+open class AlipayGatewayException(message: String) : RuntimeException(message)
+
+class AlipayRefundRejectedException(val rejectionCode: String) :
+    AlipayGatewayException("Alipay rejected the refund: $rejectionCode")
+
+sealed interface AlipayRefundQuery {
+    data class Confirmed(val amount: BigDecimal) : AlipayRefundQuery
+    data object Processing : AlipayRefundQuery
+    data object Unconfirmed : AlipayRefundQuery
+}
 
 class AlipayGateway internal constructor(
     private val client: AlipayClient,
@@ -193,6 +202,13 @@ class AlipayGateway internal constructor(
                 refundAmount = requestedAmount
             })
         })
+        if (result.isBusinessError("ACQ.TRADE_HAS_FINISHED", "ACQ.TRADE_NOT_ALLOW_REFUND")) {
+            result.requireMatchingOrder(orderNo, required = false)
+            if (result.has("trade_no")) result.requireMatchingTrade(expectedTradeNo)
+            result.requireMatchingRefund(refundNo, required = false)
+            result.requireDomesticCurrencies("currency", "refund_currency", "trans_currency")
+            throw AlipayRefundRejectedException(result.requiredText("sub_code"))
+        }
         result.requireSuccess()
         result.requireMatchingOrder(orderNo)
         result.requireMatchingTrade(expectedTradeNo)
@@ -200,7 +216,7 @@ class AlipayGateway internal constructor(
         result.requireDomesticCurrencies("currency", "refund_currency")
     }
 
-    fun queryRefund(orderNo: String, refundNo: String, expectedTradeNo: String? = null): BigDecimal? {
+    fun queryRefund(orderNo: String, refundNo: String, expectedTradeNo: String? = null): AlipayRefundQuery? {
         require(ORDER_NO.matches(orderNo)) { "Invalid Alipay merchant order number" }
         require(REFUND_NO.matches(refundNo)) { "Invalid Alipay merchant refund number" }
         val result = execute(AlipayTradeFastpayRefundQueryRequest().apply {
@@ -214,6 +230,7 @@ class AlipayGateway internal constructor(
             result.requireMatchingOrder(orderNo, required = false)
             result.requireMatchingRefund(refundNo, required = false)
             if (result.has("trade_no")) result.requireMatchingTrade(expectedTradeNo)
+            result.requireDomesticCurrencies("currency", "refund_currency", "trans_currency")
             return null
         }
         result.requireSuccess()
@@ -222,8 +239,9 @@ class AlipayGateway internal constructor(
         result.requireMatchingTrade(expectedTradeNo)
         result.requireDomesticCurrencies("currency", "refund_currency", "trans_currency")
         return when (result.optionalText("refund_status")) {
-            "REFUND_SUCCESS" -> result.positiveAmount("refund_amount")
-            null, "", "REFUND_PROCESSING" -> null
+            "REFUND_SUCCESS" -> AlipayRefundQuery.Confirmed(result.positiveAmount("refund_amount"))
+            "REFUND_PROCESSING" -> AlipayRefundQuery.Processing
+            null, "" -> AlipayRefundQuery.Unconfirmed
             else -> throw AlipayGatewayException("Unrecognized Alipay refund status")
         }
     }
