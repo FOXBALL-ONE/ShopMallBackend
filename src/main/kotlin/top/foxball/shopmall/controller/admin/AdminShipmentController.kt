@@ -37,6 +37,36 @@ class AdminShipmentController(
     private val builder: ResponseBuilder,
 ) {
 
+    @GetMapping("/orders/{order_no}/shipment-options")
+    fun getShipmentOptions(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("order_no") orderNo: String,
+    ): ResponseEntity<Response> {
+        data class CarrierData(
+            @param:JsonProperty("carrier_code")
+            val carrierCode: String,
+            @param:JsonProperty("requires_tracking_no")
+            val requiresTrackingNo: Boolean,
+        )
+
+        data class Response(
+            @param:JsonProperty("can_create")
+            val canCreate: Boolean,
+            @param:JsonProperty("can_dispatch")
+            val canDispatch: Boolean,
+            @param:JsonProperty("block_reason")
+            val blockReason: String?,
+            val carriers: List<CarrierData>,
+        )
+
+        val options = shipmentService.shipmentOptions(orderNo, adminId)
+        val carriers = options.carriers.map {
+            CarrierData(it.carrierCode.pathValue, it.requiresTrackingNo)
+        }
+        val rs = Response(options.canCreate, options.canDispatch, options.blockReason, carriers)
+        return builder.ok().data(rs).build()
+    }
+
     /**
      * @api 创建运单
      * @param orderNo 订单编号

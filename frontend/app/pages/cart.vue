@@ -3,12 +3,14 @@ import { computed, onMounted, ref } from 'vue'
 import type { CustomerCartItem, CustomerProfile } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
 import { customerCartQuantityTarget, customerCartItemVariant, customerCartItemPurchasable } from '~/utils/customer-display'
+import { shippingFeeForSubtotal } from '~/composables/useShippingPolicy'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
 const api = useCustomerAccountApi()
 const session = useCustomerSession()
 const customerCart = useCustomerCart()
+const { shippingCountryPolicy, shippingDestinationState } = useStorefrontRegion()
 const toast = useToast()
 const { formatMoney, t } = useStorefrontI18n()
 
@@ -33,7 +35,17 @@ const cartLabel = computed(() => {
   return t('cartPage.pieces', count)
 })
 const subtotalLabel = computed(() => formatMoney(customerCart.selectedSubtotal.value, currency))
-
+const shippingEstimate = computed(() => shippingFeeForSubtotal(shippingCountryPolicy.value, customerCart.selectedSubtotal.value))
+const shippingEstimateLabel = computed(() => shippingEstimate.value === null
+  ? t('shippingPolicy.unavailable')
+  : formatMoney(shippingEstimate.value, currency))
+const shippingOfferLabel = computed(() => {
+  const policy = shippingCountryPolicy.value
+  if (!policy) return t(`shippingPolicy.region.${shippingDestinationState.value}`)
+  return customerCart.selectedSubtotal.value >= policy.free_shipping_threshold
+    ? t('shippingPolicy.freeShipping', { threshold: formatMoney(policy.free_shipping_threshold, policy.currency) })
+    : t('shippingPolicy.shippingFee', { fee: formatMoney(policy.fee, policy.currency) })
+})
 function isPurchasable(item: CustomerCartItem) {
   return customerCartItemPurchasable(item)
 }
@@ -234,9 +246,9 @@ onMounted(() => {
             <div class="summary-lines">
               <div><span>{{ t('cartPage.selectedItems') }}</span><strong>{{ customerCart.selectedItems.value.length }} / {{ cartItems.length }}</strong></div>
               <div><span>{{ t('cartPage.subtotal') }}</span><strong>{{ subtotalLabel }}</strong></div>
-              <div><span>{{ t('cartPage.shipping') }}</span><strong>{{ t('cartPage.shippingNext') }}</strong></div>
+              <div><span>{{ t('cartPage.shipping') }}</span><strong>{{ shippingEstimateLabel }}</strong></div>
             </div>
-            <div class="summary-total"><span>{{ t('cartPage.estimatedTotal') }}</span><strong>{{ subtotalLabel }}</strong></div>
+            <div class="summary-total"><span>{{ t('shippingPolicy.cartBasis', { currency }) }}</span><strong>{{ subtotalLabel }}</strong></div>
             <p v-if="customerCart.selectedItems.value.length > 10" class="cart-warning" role="status">{{ t('checkoutPage.lineLimit') }}</p>
             <NuxtLink
               class="store-button summary-button"
@@ -246,7 +258,8 @@ onMounted(() => {
             >
               <UIcon name="i-lucide-lock-keyhole" /> {{ t('cartPage.secureCheckout') }}
             </NuxtLink>
-            <p class="summary-note"><UIcon name="i-lucide-sparkles" /> {{ t('cartPage.shippingOffer') }}</p>
+            <p class="summary-note"><UIcon name="i-lucide-sparkles" /> {{ shippingOfferLabel }}</p>
+            <p class="summary-note"><UIcon name="i-lucide-info" /> {{ t('shippingPolicy.checkoutQuote') }}</p>
           </div>
         </aside>
       </div>

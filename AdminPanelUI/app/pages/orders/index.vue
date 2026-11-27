@@ -400,6 +400,41 @@ function errorMessage(error: unknown): string {
   return '未知错误'
 }
 
+async function copyShippingAddress(address: OrderDetail['shipping_address']) {
+  const text = [
+    address.name,
+    address.company,
+    address.phone,
+    [
+      address.country,
+      address.state_or_province,
+      address.city,
+      address.district,
+      address.address1,
+      address.address2,
+      address.postal_code,
+    ].filter(Boolean).join(' '),
+    address.delivery_instructions,
+  ].filter(Boolean).join('\n')
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      if (!document.execCommand('copy')) throw new Error('浏览器未允许复制')
+      textarea.remove()
+    }
+    message.success('完整收货信息已复制')
+  } catch (error) {
+    message.error(`复制收货信息失败：${errorMessage(error)}`)
+  }
+}
+
 async function loadOrders(isCurrent = () => true): Promise<boolean> {
   const version = ++orderListRequestVersion
   loading.value = true
@@ -1448,10 +1483,15 @@ onMounted(async () => {
               </div>
 
               <div>
-                <NText strong>收货信息</NText>
+                <div class="detail-section-heading">
+                  <NText strong>收货信息</NText>
+                  <NButton size="small" @click="copyShippingAddress(selectedOrderDetail.shipping_address)">复制完整信息</NButton>
+                </div>
                 <NDescriptions class="detail-block" label-placement="top" bordered :column="2" size="small">
                   <NDescriptionsItem label="收件人">{{ selectedOrderDetail.shipping_address.name }}</NDescriptionsItem>
                   <NDescriptionsItem label="联系电话">{{ selectedOrderDetail.shipping_address.phone }}</NDescriptionsItem>
+                  <NDescriptionsItem label="公司">{{ selectedOrderDetail.shipping_address.company || '-' }}</NDescriptionsItem>
+                  <NDescriptionsItem label="邮政编码">{{ selectedOrderDetail.shipping_address.postal_code || '-' }}</NDescriptionsItem>
                   <NDescriptionsItem label="地址" :span="2">
                     {{ [
                       selectedOrderDetail.shipping_address.country,
@@ -1460,7 +1500,11 @@ onMounted(async () => {
                       selectedOrderDetail.shipping_address.district,
                       selectedOrderDetail.shipping_address.address1,
                       selectedOrderDetail.shipping_address.address2,
+                      selectedOrderDetail.shipping_address.postal_code,
                     ].filter(Boolean).join(' ') }}
+                  </NDescriptionsItem>
+                  <NDescriptionsItem label="配送说明" :span="2">
+                    {{ selectedOrderDetail.shipping_address.delivery_instructions || '-' }}
                   </NDescriptionsItem>
                   <NDescriptionsItem label="客户留言" :span="2">
                     {{ selectedOrderDetail.client_message || '-' }}

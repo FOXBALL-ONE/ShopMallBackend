@@ -13,6 +13,7 @@ import top.foxball.shopmall.service.impl.CheckoutAmountOutOfRangeException
 import top.foxball.shopmall.service.impl.CheckoutPricing
 import top.foxball.shopmall.service.impl.CheckoutQuoteConflictException
 import top.foxball.shopmall.service.impl.CheckoutQuoteService
+import top.foxball.shopmall.config.ShippingPolicy
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
 import java.math.BigDecimal
 import java.time.Clock
@@ -85,6 +86,100 @@ class CheckoutQuoteServiceTest {
     }
 
     @Test
+    fun `shipping uses the canonical USD subtotal and converts the fee for CNY`() {
+        val usd = CheckoutPricing.calculate(
+            CheckoutCurrency.USD,
+            null,
+            lines,
+            prices,
+        ) { BigDecimal("6.00") }
+        val cny = CheckoutPricing.calculate(
+            CheckoutCurrency.CNY,
+            BigDecimal("7.00"),
+            lines,
+            prices,
+        ) { BigDecimal("6.00") }
+
+        assertEquals(BigDecimal("8.00"), usd.amounts.itemsSubtotal)
+        assertEquals(BigDecimal("6.00"), usd.amounts.shippingFee)
+        assertEquals(BigDecimal("14.00"), usd.amounts.totalAmount)
+        assertEquals(BigDecimal("42.00"), cny.amounts.shippingFee)
+        assertEquals(BigDecimal("98.00"), cny.amounts.totalAmount)
+    }
+
+    @Test
+    fun `policy changes invalidate a quote even when the address and catalog still match`() {
+        val pricing = CheckoutPricing.calculate(
+            CheckoutCurrency.USD,
+            null,
+            lines,
+            prices,
+        ) { BigDecimal("6.00") }
+        val quote = service.issue(
+            7,
+            addressId,
+            address,
+            false,
+            pricing,
+            CheckoutCurrency.entries,
+            variantOptions,
+            ShippingPolicy().fingerprint("US"),
+        )
+
+        assertFailsWith<CheckoutQuoteConflictException> {
+            service.validate(
+                7,
+                quote.quoteId,
+                addressId,
+                address,
+                CheckoutCurrency.USD,
+                lines,
+                prices,
+                variantOptions,
+                ShippingPolicy(
+                    policies = mapOf("US" to ShippingPolicy.CountryPolicy(fee = BigDecimal("7.00"))),
+                ).fingerprint("US"),
+            )
+        }
+    }
+
+    @Test
+    fun `tampered issued shipping amount invalidates the quote fingerprint`() {
+        val pricing = CheckoutPricing.calculate(
+            CheckoutCurrency.USD,
+            null,
+            lines,
+            prices,
+        ) { BigDecimal("6.00") }
+        val quote = service.issue(
+            7,
+            addressId,
+            address,
+            false,
+            pricing,
+            CheckoutCurrency.entries,
+            variantOptions,
+            "policy",
+        )
+        val key = entries.keys.single()
+        entries[key] = entries.getValue(key).replace("|6.00|", "|7.00|")
+
+        assertFailsWith<CheckoutQuoteConflictException> {
+            service.validate(
+                7,
+                quote.quoteId,
+                addressId,
+                address,
+                CheckoutCurrency.USD,
+                lines,
+                prices,
+                variantOptions,
+                "policy",
+            )
+        }
+    }
+
+    @Test
     fun `quote validates customer address items currency and expiry before pricing can be used`() {
         val quote = issue(CheckoutPricing.calculate(CheckoutCurrency.CNY, service.alipayRate(false), lines, prices))
         assertFailsWith<CheckoutQuoteConflictException> {
@@ -95,6 +190,9 @@ class CheckoutQuoteServiceTest {
         }
         assertFailsWith<CheckoutQuoteConflictException> {
             validate(quote, address = address.copy(city = "Portland"))
+        }
+        assertFailsWith<CheckoutQuoteConflictException> {
+            validate(quote, address = address.copy(country = "CA"))
         }
         assertFailsWith<CheckoutQuoteConflictException> {
             validate(quote, lines = lines.dropLast(1))
@@ -189,7 +287,16 @@ class CheckoutQuoteServiceTest {
                 validate(cny)
             }
             val pricing = CheckoutPricing.calculate(CheckoutCurrency.USD, null, lines, prices)
-            val usd = service.issue(7, addressId, address, false, pricing, listOf(CheckoutCurrency.USD), variantOptions)
+            val usd = service.issue(
+                7,
+                addressId,
+                address,
+                false,
+                pricing,
+                listOf(CheckoutCurrency.USD),
+                variantOptions,
+                shippingPolicyFingerprint,
+            )
             assertEquals(listOf(CheckoutCurrency.USD), usd.availableOptions)
             assertEquals(pricing, validate(usd))
         }
@@ -260,8 +367,10 @@ class CheckoutQuoteServiceTest {
         }
     }
 
+    private val shippingPolicyFingerprint = ShippingPolicy().fingerprint("US")
+
     private fun issue(pricing: CheckoutPricing, mobile: Boolean = false): CheckoutQuote =
-        service.issue(7, addressId, address, mobile, pricing, CheckoutCurrency.entries, variantOptions)
+        service.issue(7, addressId, address, mobile, pricing, CheckoutCurrency.entries, variantOptions, shippingPolicyFingerprint)
 
     private fun validate(
         quote: CheckoutQuote,
@@ -273,5 +382,5 @@ class CheckoutQuoteServiceTest {
         prices: Map<Long, BigDecimal> = this.prices,
         variantOptions: Map<Long, CheckoutVariantOptions> = this.variantOptions,
     ): CheckoutPricing =
-        service.validate(customerId, quote.quoteId, addressId, address, currency, lines, prices, variantOptions)
+        service.validate(customerId, quote.quoteId, addressId, address, currency, lines, prices, variantOptions, shippingPolicyFingerprint)
 }

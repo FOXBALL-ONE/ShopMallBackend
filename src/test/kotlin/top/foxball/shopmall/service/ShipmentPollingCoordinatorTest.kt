@@ -11,6 +11,7 @@ import top.foxball.shopmall.service.impl.ShipmentPollingCoordinator
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import kotlin.test.assertNotNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -58,6 +59,44 @@ class ShipmentPollingCoordinatorTest {
         assertEquals(clock.instant().plusSeconds(1_800), shipment.nextTrackPollAt)
         assertNull(shipment.pollLeaseOwner)
         assertNull(shipment.pollLeaseUntil)
+    }
+
+    @Test
+    fun `load rejects expired lease and shipments no longer being tracked`() {
+        val shipment = shipment().apply { pollLeaseUntil = clock.instant() }
+        `when`(shipmentRepository.findById(10)).thenReturn(java.util.Optional.of(shipment))
+        assertNull(coordinator.load(10, "worker-1"))
+
+        shipment.pollLeaseUntil = clock.instant().plusSeconds(120)
+        shipment.status = ShipmentStatus.CANCELLED
+        assertNull(coordinator.load(10, "worker-1"))
+    }
+
+    @Test
+    fun `load returns active shipment with a live owned lease`() {
+        val shipment = shipment()
+        `when`(shipmentRepository.findById(10)).thenReturn(java.util.Optional.of(shipment))
+
+        val loaded = coordinator.load(10, "worker-1")
+
+        assertNotNull(loaded)
+        assertEquals("TRACK-10", loaded.trackingNo)
+    }
+
+    @Test
+    fun `failure after terminal transition only releases lease without rescheduling`() {
+        val shipment = shipment().apply {
+            status = ShipmentStatus.CANCELLED
+            nextTrackPollAt = clock.instant()
+            consecutiveTrackFailures = 2
+        }
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+
+        coordinator.completeFailure(10, "worker-1", IllegalStateException("transient"))
+
+        assertEquals(2, shipment.consecutiveTrackFailures)
+        assertEquals(null, shipment.nextTrackPollAt)
+        assertNull(shipment.pollLeaseOwner)
     }
 
     private fun shipment() = Shipment(

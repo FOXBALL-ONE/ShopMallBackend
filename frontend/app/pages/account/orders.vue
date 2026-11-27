@@ -8,7 +8,7 @@ import {
   orderItemCount,
   parseProductSnapshot
 } from '~/utils/customer-display'
-import { customerOrderFilters, customerOrderFulfillmentStatus, customerOrderMayHaveShipments } from '~/utils/customer-order'
+import { customerOrderFilters, customerOrderFulfillmentStatus, customerOrderMayHaveShipments, customerOrderShippingAddressLine } from '~/utils/customer-order'
 
 type OrderFilter = keyof typeof customerOrderFilters
 
@@ -346,7 +346,7 @@ onBeforeUnmount(() => {
                 <p class="panel-kicker">{{ t('accountOrders.deliveringTo') }}</p>
                 <strong>{{ order.shipping_address.name }}</strong>
                 <span>{{ order.shipping_address.phone }}</span>
-                <p>{{ [order.shipping_address.address1, order.shipping_address.address2, order.shipping_address.city, order.shipping_address.state_or_province, order.shipping_address.postal_code, order.shipping_address.country].filter(Boolean).join(', ') }}</p>
+                <p>{{ customerOrderShippingAddressLine(order.shipping_address) }}</p>
                 <span v-if="order.client_message" class="order-message"><UIcon name="i-lucide-message-circle" /> {{ order.client_message }}</span>
                 <span v-if="orderUsesDefaultAddress(order)" class="default-address-status"><UIcon name="i-lucide-star" /> {{ t('accountOrders.defaultAddress') }}</span>
                 <button

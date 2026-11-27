@@ -99,6 +99,22 @@ class OutboxRelaySchedulerTest {
     }
 
     @Test
+    fun `shipment relay persists the Redis record id as its delivery token`() {
+        val event = relayEvent().apply { aggregateType = "SHIPMENT" }
+        @Suppress("UNCHECKED_CAST")
+        val operations = mock(StreamOperations::class.java) { invocation ->
+            if (invocation.method.name == "add") RecordId.of("1732176550000-4") else null
+        } as StreamOperations<String, String, String>
+        `when`(redis.opsForStream<String, String>()).thenReturn(operations)
+
+        scheduler.relay()
+
+        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals("OUTBOX_SENT:1732176550000-4", event.lastErrorCode)
+        assertEquals(clock.instant(), event.nextAttemptAt)
+    }
+
+    @Test
     fun `missing redis record id is a failed delivery instead of SENT`() {
         val event = relayEvent()
         @Suppress("UNCHECKED_CAST")

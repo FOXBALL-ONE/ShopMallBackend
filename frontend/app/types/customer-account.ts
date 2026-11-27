@@ -285,12 +285,23 @@ export interface CustomerOrderQuote extends CustomerPaymentOption {
   quote_id: string
   items_subtotal: NullableNumber
   shipping_fee: NullableNumber
+  shipping_method?: string
+  shipping_policy?: CustomerShippingPolicy
   tax_amount: NullableNumber
   discount_amount: NullableNumber
   total_amount: NullableNumber
   expires_at: string
   available_options: CustomerPaymentOption[]
   items: CustomerOrderQuoteItem[]
+}
+
+export interface CustomerShippingPolicy {
+  currency: string
+  method: string
+  fee: NullableNumber
+  free_shipping_threshold: NullableNumber
+  min_business_days: number
+  max_business_days: number
 }
 
 export interface CustomerPlaceOrderInput extends CustomerOrderSelection {

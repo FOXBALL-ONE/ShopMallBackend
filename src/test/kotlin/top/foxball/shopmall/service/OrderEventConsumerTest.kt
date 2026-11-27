@@ -23,7 +23,10 @@ import org.springframework.data.redis.core.StreamOperations
 import org.springframework.data.redis.core.StringRedisTemplate
 import top.foxball.shopmall.config.OrderProperties
 import top.foxball.shopmall.service.impl.OrderEventConsumer
+import top.foxball.shopmall.service.impl.OutboxClaimFailure
 import top.foxball.shopmall.service.impl.OutboxMessageHandler
+import top.foxball.shopmall.service.impl.ShipmentDeliveryFailure
+import top.foxball.shopmall.service.impl.ShipmentOutboxLease
 import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -74,7 +77,7 @@ class OrderEventConsumerTest {
         consumer.poll()
 
         verify(operations).delete("order:events", bootstrapId)
-        verify(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK")
+        verify(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK", "3-0")
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -96,7 +99,7 @@ class OrderEventConsumerTest {
 
         consumer.poll()
 
-        verify(handler).handle(44, "", 0, "")
+        verify(handler).handle(44, "", 0, "", "3-0")
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -110,7 +113,7 @@ class OrderEventConsumerTest {
         consumer.poll()
 
         verify(operations, times(2)).createGroup("order:events", ReadOffset.from("0-0"), "order-consumer-group")
-        verify(handler).handle(44, "", 0, "")
+        verify(handler).handle(44, "", 0, "", "3-0")
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -126,7 +129,7 @@ class OrderEventConsumerTest {
         consumer.poll()
 
         verify(operations, times(2)).createGroup("order:events", ReadOffset.from("0-0"), "order-consumer-group")
-        verify(handler).handle(44, "", 0, "")
+        verify(handler).handle(44, "", 0, "", "3-0")
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -136,7 +139,7 @@ class OrderEventConsumerTest {
 
         consumer.poll()
 
-        verify(handler).handle(44, "", 0, "")
+        verify(handler).handle(44, "", 0, "", "3-0")
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -148,7 +151,7 @@ class OrderEventConsumerTest {
 
         consumer.poll()
 
-        verify(handler).handle(44, "ORDER", 0, "PAID")
+        verify(handler).handle(44, "ORDER", 0, "PAID", "3-0")
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -156,12 +159,12 @@ class OrderEventConsumerTest {
     fun `consumer stores only exception class and acknowledges a failure scheduled for retry`() {
         val record = streamRecord(mapOf("outboxId" to "44"))
         doThrow(IllegalStateException("secret provider payload and customer email"))
-            .`when`(handler).handle(44, "", 0, "")
-        `when`(handler.recordFailure(44, "IllegalStateException")).thenReturn(false)
+            .`when`(handler).handle(44, "", 0, "", "3-0")
+        `when`(handler.recordFailure(44, "IllegalStateException", null)).thenReturn(false)
 
         consumer.poll()
 
-        verify(handler).recordFailure(44, "IllegalStateException")
+        verify(handler).recordFailure(44, "IllegalStateException", null)
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
         verify(operations, never()).add(
             ArgumentMatchers.eq("order:events:dead"),
@@ -175,12 +178,12 @@ class OrderEventConsumerTest {
         val values = mapOf("outboxId" to "44", "aggregateId" to "0", "aggregateType" to "PAYMENT", "eventType" to "STRIPE_WEBHOOK")
         val record = streamRecord(values)
         doThrow(IllegalArgumentException("sensitive failure details"))
-            .`when`(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK")
-        `when`(handler.recordFailure(44, "IllegalArgumentException")).thenReturn(true)
+            .`when`(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK", "3-0")
+        `when`(handler.recordFailure(44, "IllegalArgumentException", null)).thenReturn(true)
 
         consumer.poll()
 
-        verify(handler).recordFailure(44, "IllegalArgumentException")
+        verify(handler).recordFailure(44, "IllegalArgumentException", null)
         verify(operations).add(
             ArgumentMatchers.eq("order:events:dead"),
             ArgumentMatchers.eq(values),
@@ -192,11 +195,63 @@ class OrderEventConsumerTest {
     @Test
     fun `failure recording outage leaves stream entry pending for reclaim`() {
         val record = streamRecord(mapOf("outboxId" to "44"))
-        doThrow(IllegalStateException("SMTP unavailable")).`when`(handler).handle(44, "", 0, "")
-        `when`(handler.recordFailure(44, "IllegalStateException")).thenThrow(IllegalStateException("database unavailable"))
+        doThrow(IllegalStateException("SMTP unavailable"))
+            .`when`(handler).handle(44, "", 0, "", "3-0")
+        `when`(handler.recordFailure(44, "IllegalStateException", null))
+            .thenThrow(IllegalStateException("database unavailable"))
 
         consumer.poll()
 
+        verify(operations, never()).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `early shipment delivery is left pending until the relay transaction commits`() {
+        val values = mapOf(
+            "outboxId" to "44",
+            "aggregateType" to "SHIPMENT",
+            "aggregateId" to "30",
+            "eventType" to "SHIPMENT_LABEL_REQUESTED",
+        )
+        val record = streamRecord(values)
+        `when`(handler.handle(44, "SHIPMENT", 30, "SHIPMENT_LABEL_REQUESTED", "3-0")).thenReturn(false)
+
+        consumer.poll()
+
+        verify(handler).handle(44, "SHIPMENT", 30, "SHIPMENT_LABEL_REQUESTED", "3-0")
+        verify(operations, never()).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `shipment processing failure records only its exact lease and acknowledges the failed delivery`() {
+        val values = mapOf(
+            "outboxId" to "44",
+            "aggregateType" to "SHIPMENT",
+            "aggregateId" to "30",
+            "eventType" to "SHIPMENT_DISPATCHED",
+        )
+        val record = streamRecord(values)
+        val lease = ShipmentOutboxLease("3-0")
+        doThrow(ShipmentDeliveryFailure(lease, IllegalStateException("SMTP unavailable")))
+            .`when`(handler).handle(44, "SHIPMENT", 30, "SHIPMENT_DISPATCHED", "3-0")
+        `when`(handler.recordFailure(44, "IllegalStateException", lease)).thenReturn(false)
+
+        consumer.poll()
+
+        verify(handler).recordFailure(44, "IllegalStateException", lease)
+        verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
+    }
+
+    @Test
+    fun `shipment claim failure without a lease leaves the stream record pending`() {
+        val values = mapOf("outboxId" to "44", "aggregateType" to "SHIPMENT")
+        val record = streamRecord(values)
+        doThrow(OutboxClaimFailure(IllegalStateException("database unavailable")))
+            .`when`(handler).handle(44, "SHIPMENT", 0, "", "3-0")
+
+        consumer.poll()
+
+        verify(handler, never()).recordFailure(44, "IllegalStateException", null)
         verify(operations, never()).acknowledge("order:events", "order-consumer-group", record.id)
     }
 
@@ -204,6 +259,15 @@ class OrderEventConsumerTest {
         val record = MapRecord.create("order:events", values).withId(RecordId.of("3-0"))
         `when`(redis.opsForStream<String, String>()).thenReturn(operations)
         `when`(readEntries()).thenReturn(listOf(record))
+        `when`(
+            handler.handle(
+                values["outboxId"]?.toLongOrNull() ?: 0,
+                values["aggregateType"].orEmpty(),
+                values["aggregateId"]?.toLongOrNull() ?: 0,
+                values["eventType"].orEmpty(),
+                record.id.value,
+            ),
+        ).thenReturn(true)
         return record
     }
 

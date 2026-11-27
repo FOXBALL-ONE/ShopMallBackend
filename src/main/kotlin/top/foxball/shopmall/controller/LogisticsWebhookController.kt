@@ -12,6 +12,7 @@ import top.foxball.shopmall.handler.ShipmentNotFoundException
 import top.foxball.shopmall.handler.WebhookPayloadTooLargeException
 import top.foxball.shopmall.logistics.CarrierRegistry
 import top.foxball.shopmall.service.ShipmentService
+import top.foxball.shopmall.service.TrackingAssociationPendingException
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.io.ByteArrayOutputStream
@@ -45,9 +46,17 @@ class LogisticsWebhookController(
         val headers = request.headerNames.asSequence().associateWith { name ->
             request.getHeaders(name).asSequence().toList()
         }
+        var retryRequired = false
         adapter.parseWebhook(payload, headers)
             .sortedWith(compareBy({ it.occurredAt }, { it.carrierEventId }))
-            .forEach { shipmentService.handleTrackingEvent(carrierCode, it, TrackSource.WEBHOOK) }
+            .forEach { event ->
+                try {
+                    shipmentService.handleTrackingEvent(carrierCode, event, TrackSource.WEBHOOK)
+                } catch (_: TrackingAssociationPendingException) {
+                    retryRequired = true
+                }
+            }
+        if (retryRequired) return builder.serviceUnavailable().build()
         return builder.ok().build()
     }
 

@@ -16,7 +16,6 @@ import {
   customerCanPayOrder,
   customerCanRefundOrder,
   customerStatusTone,
-  formatAddressLine,
   orderItemCount,
   parseProductSnapshot
 } from '~/utils/customer-display'
@@ -25,6 +24,8 @@ import {
   customerOrderFulfillmentStatus,
   customerOrderHasRefundHistory,
   customerOrderMayHaveShipments,
+  customerOrderShippingAddressLine,
+  customerShipmentHasTrackingException,
   customerOrderRefundRecords
 } from '~/utils/customer-order'
 import { useStorefrontI18n } from '~/composables/useStorefrontI18n'
@@ -601,15 +602,7 @@ onBeforeUnmount(() => {
               <div>
                 <span class="detail-label">{{ t('orderDetail.deliveringTo') }}</span>
                 <strong>{{ order.shipping_address.name }}</strong>
-                <p>{{ formatAddressLine({
-                  address_line1: order.shipping_address.address1,
-                  address_line2: order.shipping_address.address2,
-                  district: order.shipping_address.district,
-                  city: order.shipping_address.city,
-                  state_or_province: order.shipping_address.state_or_province,
-                  postal_code: order.shipping_address.postal_code,
-                  country: order.shipping_address.country
-                }) }}</p>
+                <p>{{ customerOrderShippingAddressLine(order.shipping_address) }}</p>
               </div>
               <div>
                 <span class="detail-label">{{ t('orderDetail.contact') }}</span>
@@ -624,7 +617,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <section v-if="shipments.length || shipmentError || ['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED'].includes(fulfillmentStatus || '')" class="order-section shipment-section">
+          <section v-if="shipments.length || shipmentError || customerOrderMayHaveShipments(order)" class="order-section shipment-section">
             <header class="section-heading">
               <div><p>{{ t('orderDetail.trackingSection') }}</p><h2>{{ t('orderDetail.deliveryProgress') }}</h2></div>
               <UIcon name="i-lucide-truck" />
@@ -634,7 +627,7 @@ onBeforeUnmount(() => {
             <div v-if="shipments.length" class="shipment-list">
               <article v-for="shipment in shipments" :key="shipment.shipment_no" class="shipment">
                 <header>
-                  <div><span>{{ shipment.carrier.toUpperCase() }} · {{ shipment.shipment_no }}</span><strong>{{ orderStatusLabel(shipment.status) }}</strong></div>
+                  <div><span>{{ shipment.carrier.toUpperCase() }} · {{ shipment.shipment_no }}</span><strong :class="{ 'shipment-exception': customerShipmentHasTrackingException(shipment) }">{{ customerShipmentHasTrackingException(shipment) ? t('accountLogistics.exception') : orderStatusLabel(shipment.status) }}</strong></div>
                   <div class="shipment-actions">
                     <a v-if="safeTrackingUrl(shipment.tracking_url)" :href="safeTrackingUrl(shipment.tracking_url)!" target="_blank" rel="noopener noreferrer">{{ t('orderDetail.trackParcel') }} <UIcon name="i-lucide-external-link" /></a>
                     <NuxtLink :to="{ path: '/account/logistics', query: { order_no: order.order_no, shipment_no: shipment.shipment_no } }">
@@ -643,6 +636,7 @@ onBeforeUnmount(() => {
                     </NuxtLink>
                   </div>
                 </header>
+                <p v-if="customerShipmentHasTrackingException(shipment)" class="shipment-exception-summary">{{ t('accountLogistics.exceptionSummary') }}</p>
                 <dl>
                   <div><dt>{{ t('orderDetail.trackingNumber') }}</dt><dd>{{ shipment.tracking_no || t('orderDetail.pending') }}</dd></div>
                   <div><dt>{{ t('orderDetail.lastLocation') }}</dt><dd>{{ shipment.last_track_location || t('orderDetail.updating') }}</dd></div>
@@ -691,14 +685,19 @@ onBeforeUnmount(() => {
             <button v-if="canCancel" class="danger-link" type="button" :disabled="actionsBusy" @click="cancelFormOpen = !cancelFormOpen"><UIcon name="i-lucide-circle-x" /> {{ cancelFormOpen ? t('orderDetail.closeCancellation') : t('orderDetail.cancel') }}</button>
             <button v-if="canRequestRefund" class="danger-link" type="button" :disabled="actionsBusy" @click="openRefundForm"><UIcon :name="isRefundRequesting ? 'i-lucide-loader-circle' : 'i-lucide-rotate-ccw'" :class="{ spinning: isRefundRequesting }" /> {{ isRefundRequesting ? t('orderDetail.requestingRefund') : order.payment_status === 'PARTIALLY_REFUNDED' ? t('orderDetail.requestRemainingRefund') : t('orderDetail.requestRefund') }}</button>
             <button v-if="canQueryRefundStatus" class="outline-button" type="button" :disabled="actionsBusy" @click="queryRefundStatus"><UIcon :name="isRefundStatusLoading ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ spinning: isRefundStatusLoading }" /> {{ isRefundStatusLoading ? t('orderDetail.checkingRefund') : t('orderDetail.checkRefund') }}</button>
-            <NuxtLink
-              class="support-ticket-link"
-              :to="{ path: '/account/support-tickets', query: { create: '1', order_no: order.order_no } }"
-            >
-              <UIcon name="i-lucide-message-square-plus" /> {{ t('orderDetail.createSupportTicket') }}
-            </NuxtLink>
             <NuxtLink to="/account/orders"><UIcon name="i-lucide-arrow-left" /> {{ t('orderDetail.backToOrders') }}</NuxtLink>
           </div>
+
+          <section class="order-after-sales" aria-labelledby="order-after-sales-title">
+            <h3 id="order-after-sales-title">{{ t('orderDetail.afterSales.title') }}</h3>
+            <p>{{ t('orderDetail.afterSales.request') }}</p>
+            <p>{{ t('orderDetail.afterSales.conditions') }}</p>
+            <p>{{ t('orderDetail.afterSales.issues') }}</p>
+            <CustomerOrderSupportLink :order-no="order.order_no">
+              <UIcon name="i-lucide-message-square-plus" /> {{ t('orderDetail.afterSales.contact') }}
+            </CustomerOrderSupportLink>
+            <NuxtLink class="after-sales-policy-link" to="/shipping-returns">{{ t('orderDetail.afterSales.policyLink') }}</NuxtLink>
+          </section>
 
           <div v-if="isRefunding" class="refund-notice">
             <UIcon name="i-lucide-circle-dollar-sign" />
@@ -872,6 +871,8 @@ onBeforeUnmount(() => {
 .shipment > header div { display: flex; flex-direction: column; gap: 5px; }
 .shipment > header span { color: var(--store-muted); font-family: 'DM Mono', monospace; font-size: 7px; }
 .shipment > header strong { font-size: 11px; }
+.shipment > header .shipment-exception { color: var(--store-wine); }
+.shipment-exception-summary { margin: 0; padding: 10px 20px 0; color: var(--store-wine); font-size: 10px; line-height: 1.5; }
 .shipment > header a { display: inline-flex; align-items: center; gap: 6px; color: var(--store-wine); font-family: 'DM Mono', monospace; font-size: 8px; text-decoration: none; text-transform: uppercase; }
 .shipment > header a .iconify { width: 12px; height: 12px; }
 .shipment dl { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); margin: 0; padding: 15px 20px; }
@@ -908,9 +909,11 @@ onBeforeUnmount(() => {
 .summary-actions { display: flex; align-items: stretch; flex-direction: column; gap: 12px; padding-top: 19px; }
 .summary-actions > a, .summary-actions > button { min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box; font-family: 'DM Mono', monospace; font-size: 10px; text-decoration: none; text-transform: uppercase; }
 .summary-actions > a { color: var(--store-ink); }
-.summary-actions .support-ticket-link { border: 1px solid var(--store-wine); color: var(--store-wine); background: rgba(154,64,85,.06); }
-.summary-actions .support-ticket-link:hover { color: #fff; background: var(--store-wine); }
 .summary-actions .danger-link { border: 0; color: #963f4f; background: none; cursor: pointer; }
+.order-after-sales { display: grid; gap: 8px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--store-line); font-size: 13px; line-height: 1.5; }
+.order-after-sales h3 { margin: 0; font-size: 15px; }
+.order-after-sales p { margin: 0; color: var(--store-muted); }
+.after-sales-policy-link { justify-self: start; color: var(--store-wine); text-decoration: underline; text-underline-offset: 3px; }
 .shipment-actions { align-items: flex-end; gap: 8px; }
 .refund-history { margin-top: 20px; font-size: 12px; }
 .refund-history h3 { margin: 0; font-size: 14px; }

@@ -347,6 +347,11 @@ useHead(() => ({
             </fieldset>
           </div>
 
+          <div class="product-return-policy">
+            <p>{{ t('productDetail.returnConditions') }}</p>
+            <p>{{ t('productDetail.returnIssues') }}</p>
+            <NuxtLink to="/shipping-returns">{{ t('productDetail.returnPolicyLink') }}</NuxtLink>
+          </div>
           <div class="product-cart-row">
             <div class="product-quantity">
               <button type="button" :aria-label="t('productDetail.decrease')" :disabled="quantity <= 1" @click="changeQuantity(-1)"><UIcon name="i-lucide-minus" /></button>
@@ -832,6 +837,28 @@ useHead(() => ({
   border: 1px solid currentColor;
   border-radius: 50%;
   background: #ddd;
+}
+
+.product-return-policy {
+  display: grid;
+  gap: 5px;
+  margin: 16px 0 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--store-line);
+  color: var(--store-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.product-return-policy p {
+  margin: 0;
+}
+
+.product-return-policy a {
+  justify-self: start;
+  color: var(--store-wine);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .product-cart-row {

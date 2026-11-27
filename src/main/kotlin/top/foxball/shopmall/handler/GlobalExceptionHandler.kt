@@ -29,6 +29,8 @@ import top.foxball.shopmall.ratelimit.RateLimitUnavailableException
 import top.foxball.shopmall.logging.LiveLogPollLimitException
 import top.foxball.shopmall.logging.LoggingUnavailableException
 import top.foxball.shopmall.service.impl.CheckoutQuoteConflictException
+import top.foxball.shopmall.service.impl.CheckoutShippingDestinationUnsupportedException
+import top.foxball.shopmall.service.impl.CheckoutShippingPolicyMissingException
 import top.foxball.shopmall.service.payMent.PaymentProviderError
 import top.foxball.shopmall.service.payMent.PaymentProviderException
 
@@ -92,6 +94,8 @@ class GlobalExceptionHandler {
     fun onBusinessException(ex: BusinessException): ResponseEntity<Response> {
         val error = when {
             ex is CheckoutQuoteConflictException -> "CHECKOUT_QUOTE_INVALID"
+            ex is CheckoutShippingPolicyMissingException -> "CHECKOUT_SHIPPING_POLICY_MISSING"
+            ex is CheckoutShippingDestinationUnsupportedException -> "CHECKOUT_SHIPPING_DESTINATION_UNSUPPORTED"
             ex is OrderSubmissionRejectedException -> "ORDER_SUBMISSION_REJECTED"
             ex is IdempotencyKeyInvalidException -> "ORDER_IDEMPOTENCY_KEY_INVALID"
             ex is IdempotencyConflictException &&

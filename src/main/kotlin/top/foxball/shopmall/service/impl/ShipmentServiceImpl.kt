@@ -18,6 +18,7 @@ import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.TrackSource
+import top.foxball.shopmall.config.LogisticsProperties
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
@@ -25,6 +26,7 @@ import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.ShipmentAllocationConflictException
 import top.foxball.shopmall.handler.ShipmentNotFoundException
 import top.foxball.shopmall.handler.ShipmentStatusException
+import top.foxball.shopmall.handler.TrackingNumberConflictException
 import top.foxball.shopmall.logistics.Carrier
 import top.foxball.shopmall.logistics.CarrierRegistry
 import top.foxball.shopmall.logistics.TrackingEvent
@@ -42,7 +44,10 @@ import top.foxball.shopmall.service.AdminShipmentQuery
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.ShipmentDetails
+import top.foxball.shopmall.service.ShipmentCarrierOption
+import top.foxball.shopmall.service.ShipmentOptions
 import top.foxball.shopmall.service.ShipmentService
+import top.foxball.shopmall.service.TrackingAssociationPendingException
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import top.foxball.shopmall.shared.LogisticsIdempotencyService
 import top.foxball.shopmall.shared.ShipmentNoGenerator
@@ -70,7 +75,31 @@ class ShipmentServiceImpl(
     private val clock: Clock,
     private val outboxEventRepository: OutboxEventRepository,
     private val stripeWebhookEventRepository: StripeWebhookEventRepository,
+    private val logisticsProperties: LogisticsProperties,
 ) : ShipmentService {
+
+    override fun shipmentOptions(orderNo: String, adminId: Long): ShipmentOptions {
+        adminAccessService.requireAdmin(adminId)
+        val order = orderRepository.findByOrderNo(orderNo) ?: throw OrderNotFoundException()
+        val carriers = CarrierCode.entries.mapNotNull { code ->
+            carrierRegistry.find(code)?.let { carrier ->
+                ShipmentCarrierOption(code, !carrier.capabilities.remoteLabel)
+            }
+        }
+        val dispatchBlockReason = dispatchBlockReason(order)
+        val createBlockReason = dispatchBlockReason ?: shipmentCreationBlockReason(order)
+            ?: "没有可分配的订单商品行".takeIf {
+                val itemIds = orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(requireNotNull(order.id))
+                    .map { requireNotNull(it.id) }
+                itemIds.isEmpty() || shipmentItemRepository.findActiveAllocations(itemIds).size == itemIds.size
+            }
+        return ShipmentOptions(
+            canCreate = createBlockReason == null,
+            canDispatch = dispatchBlockReason == null,
+            blockReason = createBlockReason ?: dispatchBlockReason,
+            carriers = carriers,
+        )
+    }
 
     @Transactional
     override fun createShipment(
@@ -109,11 +138,6 @@ class ShipmentServiceImpl(
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
         replay(adminId, CREATE_SHIPMENT, idempotencyKey, requestHash)?.let {
             val shipment = shipmentRepository.findById(it).orElse(null) ?: throw ShipmentNotFoundException()
-            if (shipment.status == ShipmentStatus.LABEL_PENDING && !order.hasShipmentRefundHold() &&
-                !hasUnresolvedShipmentDispute(order, stripeWebhookEventRepository, outboxEventRepository)
-            ) {
-                requeueFailedShipmentTask(it, "SHIPMENT_LABEL_REQUESTED")
-            }
             return ShipmentDetails(
                 shipment = shipment,
                 orderNo = order.orderNo,
@@ -121,18 +145,8 @@ class ShipmentServiceImpl(
                 tracks = shipmentTrackRepository.findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(it),
             )
         }
-        if (order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED) ||
-            order.paymentStatus in setOf(OrderPaymentStatus.REFUNDING, OrderPaymentStatus.REFUNDED)
-        ) {
-            throw OrderStatusException("当前订单不可创建运单")
-        }
-        if (order.hasAlipayShipmentFundingHold()) {
-            throw OrderStatusException("订单支付宝退款尚待处理或核查，不可创建运单")
-        }
-        if (order.hasShipmentRefundHold()) {
-            throw OrderStatusException("订单退款尚待处理或核查，不可创建运单")
-        }
-        requireDisputeCleared(order)
+        dispatchBlockReason(order)?.let { throw OrderStatusException(it) }
+        shipmentCreationBlockReason(order)?.let { throw OrderStatusException(it) }
         val orderId = requireNotNull(order.id)
         val requestIds = orderItemIds
         if (requestIds.distinct().size != requestIds.size) {
@@ -162,13 +176,23 @@ class ShipmentServiceImpl(
         if (carrier.capabilities.remoteLabel && normalizedTrackingNo != null) {
             throw ParamErrorException("远程面单承运商的 trackingNo 由系统在面单生成后回填，不可预填")
         }
+        val normalizedTrackingKey = normalizedTrackingNo?.let(carrier::normalizeTrackingNo)
+        if (normalizedTrackingKey != null) {
+            if (normalizedTrackingKey.isBlank() || normalizedTrackingKey.length > 64) {
+                throw ParamErrorException("标准化物流追踪号必须为 1 到 64 个字符且不能全为空白")
+            }
+            shipmentRepository.lockTrackingNumber(carrierCode, normalizedTrackingKey)
+            if (shipmentRepository.findTrackingIdentities(carrierCode, normalizedTrackingKey).isNotEmpty()) {
+                throw TrackingNumberConflictException()
+            }
+        }
         val shipment = shipmentRepository.saveAndFlush(
             Shipment(
                 shipmentNo = shipmentNoGenerator.next(),
                 orderId = orderId,
                 carrierCode = carrierCode,
                 trackingNo = normalizedTrackingNo,
-                trackingNoNormalized = normalizedTrackingNo?.let(carrier::normalizeTrackingNo),
+                trackingNoNormalized = normalizedTrackingKey,
                 status = if (carrier.capabilities.remoteLabel) {
                     ShipmentStatus.LABEL_PENDING
                 } else {
@@ -372,11 +396,15 @@ class ShipmentServiceImpl(
         userId: Long,
     ): ShipmentDetails {
         val carrier = carrierRegistry.find(carrierCode) ?: throw ShipmentNotFoundException()
-        val shipment = shipmentRepository.findByCarrierCodeAndTrackingNoNormalizedAndStatusNot(
+        val matches = shipmentRepository.findTrackingIdentities(
             carrierCode,
             carrier.normalizeTrackingNo(trackingNo),
-            ShipmentStatus.DELETED,
-        ) ?: throw ShipmentNotFoundException()
+        )
+        val shipment = matches.singleOrNull()
+            ?.let { shipmentRepository.findById(it.shipmentId).orElse(null) }
+        if (shipment == null || shipment.status == ShipmentStatus.DELETED) {
+            throw ShipmentNotFoundException()
+        }
         val order = orderRepository.findById(shipment.orderId).orElse(null) ?: throw ShipmentNotFoundException()
         // 非本人（且非管理员）与"运单不存在"返回同一个 404，避免通过 403/404 差异
         // 把运单号查询端点当作存在性预言机来探测他人运单是否存在。
@@ -450,10 +478,6 @@ class ShipmentServiceImpl(
         requireMutableShipment(shipment)
         if (replay(adminId, CANCEL_SHIPMENT, idempotencyKey, requestHash) != null) {
             val shipmentId = requireNotNull(shipment.id)
-            if (shipment.status == ShipmentStatus.CANCEL_PENDING && shipment.cancelReason == reason) {
-                val eventType = if (shipment.trackingNo == null) "SHIPMENT_LABEL_REQUESTED" else "SHIPMENT_CANCEL_REQUESTED"
-                requeueFailedShipmentTask(shipmentId, eventType)
-            }
             return ShipmentDetails(
                 shipment = shipment,
                 orderNo = order.orderNo,
@@ -534,7 +558,9 @@ class ShipmentServiceImpl(
         if (shipment.carrierCode != CarrierCode.MANUAL) {
             throw ShipmentStatusException("该入口仅支持 MANUAL 运单签收")
         }
-        if (shipment.status == ShipmentStatus.LABEL_CREATED) requireDisputeCleared(order)
+        if (shipment.status == ShipmentStatus.LABEL_CREATED && shipment.shippedAt == null && occurredAt != null) {
+            throw ParamErrorException("尚未记录发货时间的运单只能按当前时间签收，请省略 occurred_at")
+        }
         // 终态校验：MANUAL 运单已签收/取消/取消中时拒绝重入，避免不同 Idempotency-Key 再次调
         // delivered 时因 carrierEventId 不同而插入重复 MANUAL_DELIVERED 轨迹并触发整单重放。
         when (shipment.status) {
@@ -543,11 +569,7 @@ class ShipmentServiceImpl(
             ShipmentStatus.CANCELLED -> throw ShipmentStatusException("运单已取消，不可签收")
             else -> Unit
         }
-        // 下界校验：签收时间不得早于运单发出时间，防止伪造历史时间注入。
-        // 正常流程 applyTrackingEventLocked 会先 ensureDispatchedLocked 写 shippedAt；
-        // 若因异常路径 shippedAt 缺失，则不接受管理员回传的历史 occurredAt，统一取当前时间，
-        // 避免注入早于真实发货时间的签收时间。
-        val deliveredAt = if (shipment.shippedAt != null) (occurredAt ?: clock.instant()) else clock.instant()
+        val deliveredAt = occurredAt ?: clock.instant()
         if (deliveredAt.isAfter(clock.instant().plusSeconds(300))) {
             throw ParamErrorException("签收时间不能晚于当前时间")
         }
@@ -640,11 +662,28 @@ class ShipmentServiceImpl(
             return
         }
         val normalizedTrackingNo = carrier.normalizeTrackingNo(event.trackingNo)
-        val shipmentIdentity = shipmentRepository.findIdentityByTrackingNo(
-            carrierCode,
-            normalizedTrackingNo,
-            ShipmentStatus.DELETED,
-        ) ?: run {
+        var matchingShipments = shipmentRepository.findTrackingIdentities(carrierCode, normalizedTrackingNo)
+        if (matchingShipments.isEmpty() && source == TrackSource.WEBHOOK && carrier.capabilities.remoteLabel) {
+            val hasPendingAssociation = shipmentRepository.countPendingRemoteTrackingAssociations(
+                carrierCode,
+                ShipmentStatus.LABEL_PENDING,
+                activeLabelTaskStatuses,
+            ) > 0
+            // The label write may commit between the first tracking lookup and the outbox query.
+            matchingShipments = shipmentRepository.findTrackingIdentities(carrierCode, normalizedTrackingNo)
+            if (matchingShipments.isEmpty() && hasPendingAssociation) throw TrackingAssociationPendingException()
+        }
+        if (matchingShipments.size > 1) {
+            logger.error(
+                "Ignoring tracking event {} for ambiguous tracking key {}:{}",
+                event.carrierEventId,
+                carrierCode,
+                sha256(normalizedTrackingNo).take(16),
+            )
+            return
+        }
+        val shipmentIdentity = matchingShipments.singleOrNull()
+        if (shipmentIdentity == null) {
             logger.warn(
                 "Ignoring tracking event {} for unknown shipment {}:{}",
                 event.carrierEventId,
@@ -658,6 +697,7 @@ class ShipmentServiceImpl(
             return
         }
         val shipment = lockShipment(shipmentIdentity.shipmentId) ?: return
+        if (shipment.trackingNoNormalized != normalizedTrackingNo) return
         if (shipment.status == ShipmentStatus.DELETED) {
             logger.warn(
                 "Ignoring tracking event {} for logically deleted shipment {}",
@@ -678,19 +718,6 @@ class ShipmentServiceImpl(
     private fun lockShipment(shipmentId: Long): Shipment? =
         shipmentRepository.findByIdWithoutLock(shipmentId)
             ?.also { entityManager.refresh(it, LockModeType.PESSIMISTIC_WRITE) }
-
-    private fun requeueFailedShipmentTask(shipmentId: Long, eventType: String) {
-        val task = outboxEventRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
-            "SHIPMENT", shipmentId, eventType,
-        ) ?: return
-        if (task.status !in retryableShipmentTaskStatuses) return
-        entityManager.refresh(task, LockModeType.PESSIMISTIC_WRITE)
-        if (task.status !in retryableShipmentTaskStatuses) return
-        task.status = OutboxEvent.Status.PENDING
-        task.attempts = 0
-        task.nextAttemptAt = clock.instant()
-        task.lastErrorCode = null
-    }
 
     private fun applyTrackingEventLocked(
         order: OrderEntity,
@@ -757,47 +784,52 @@ class ShipmentServiceImpl(
         }
     }
 
-    private fun requireDisputeCleared(order: OrderEntity) {
-        if (hasUnresolvedShipmentDispute(order, stripeWebhookEventRepository, outboxEventRepository)) {
-            throw OrderStatusException("订单存在 Stripe 支付争议，请先在支付任务中核查")
+    private fun shipmentCreationBlockReason(order: OrderEntity): String? =
+        "订单已有历史发货记录，不能重复创建运单".takeIf {
+            orderRepository.countHistoricalFulfillmentWithoutDetail(requireNotNull(order.id)) > 0
         }
+
+    private fun dispatchBlockReason(order: OrderEntity): String? {
+        dispatchFundingHoldReason(order)?.let { return it }
+        if (order.status !in dispatchableOrderStatuses) return "订单状态不允许发货"
+        return if (hasUnresolvedShipmentDispute(order, stripeWebhookEventRepository, outboxEventRepository)) {
+            "订单存在 Stripe 支付争议，请先在支付任务中核查"
+        } else {
+            null
+        }
+    }
+
+    private fun dispatchFundingHoldReason(order: OrderEntity): String? = when {
+        order.hasFullShipmentChargeback() -> "订单已全额拒付，不可发货"
+        order.hasAlipayShipmentFundingHold() -> "订单支付宝退款尚待处理或核查，不可发货"
+        order.hasShipmentRefundHold() -> "订单退款尚待处理或核查，不可发货"
+        else -> null
     }
 
     private fun ensureDispatchedLocked(order: OrderEntity, shipment: Shipment, occurredAt: Instant): Shipment {
         requireMutableShipment(shipment)
-        val chargebackLost = order.hasFullShipmentChargeback()
-        val alipayFundingHold = order.hasAlipayShipmentFundingHold()
-        if (chargebackLost || order.hasShipmentRefundHold()) {
-            if (shipment.status in setOf(
-                    ShipmentStatus.IN_TRANSIT,
-                    ShipmentStatus.OUT_FOR_DELIVERY,
-                    ShipmentStatus.DELIVERED,
-                )
-            ) {
-                return shipment
-            }
-            throw ShipmentStatusException(
-                when {
-                    chargebackLost -> "订单已全额拒付，不可发货"
-                    alipayFundingHold -> "订单支付宝退款尚待处理或核查，不可发货"
-                    else -> "订单退款尚待处理或核查，不可发货"
-                },
-            )
+        dispatchFundingHoldReason(order)?.let {
+            if (shipment.status in dispatchedShipmentStatuses) return shipment
+            throw ShipmentStatusException(it)
         }
         val shipmentId = requireNotNull(shipment.id)
+        val shippedAt = shipment.shippedAt ?: occurredAt
         if (shipment.status == ShipmentStatus.LABEL_CREATED) {
-            requireDisputeCleared(order)
+            dispatchBlockReason(order)?.let { throw OrderStatusException(it) }
             // 条件 UPDATE 只接受 LABEL_CREATED → IN_TRANSIT，重复在途事件返回 0 行。
             val changed = shipmentRepository.markInTransit(
                 shipmentId,
                 ShipmentStatus.LABEL_CREATED,
                 ShipmentStatus.IN_TRANSIT,
-                occurredAt,
+                shippedAt,
             )
             if (changed != 1) throw ShipmentStatusException("当前运单不可发出")
             val carrier = carrierRegistry.require(shipment.carrierCode)
             if (carrier.capabilities.polling) {
-                shipmentRepository.scheduleNextPoll(shipmentId, clock.instant().plusSeconds(900))
+                shipmentRepository.scheduleNextPoll(
+                    shipmentId,
+                    clock.instant().plusSeconds(logisticsProperties.pollInitialDelaySeconds),
+                )
             }
             eventPublisher.publishInTx(
                 "SHIPMENT",
@@ -806,30 +838,8 @@ class ShipmentServiceImpl(
                 "{\"shipmentId\":$shipmentId}",
             )
         } else if (shipment.status == ShipmentStatus.LABEL_PENDING) {
-            requireDisputeCleared(order)
-            // 设计文档 §3.4 要求承运商在远程面单 outbox 尚未处理(LABEL_PENDING)时直接回传
-            // IN_TRANSIT/OUT_FOR_DELIVERY/DELIVERED 轨迹应先补做 LABEL_CREATED → IN_TRANSIT。
-            // 但实际面单创建(承运商下单、回填 final trackingNo/carrierLabelUrl、发布
-            // SHIPMENT_LABEL_CREATED)的权威幂等点是 ShipmentOutboxProcessor.createRemoteLabel，
-            // 此处无法干净地复制其全部副作用(labelUrl 缺失、承运商下单 API 未调用、outbox 仍会
-            // 触发但 wasLabelPending 已为 false → 永远拿不到真实面单)。
-            //
-            // 命中分析：webhook 反查依赖 findByCarrierCodeAndTrackingNoNormalized，要求运单
-            // trackingNoNormalized 非空；remoteLabel 运单创建时 trackingNo 可由客户端提供
-            // (createShipment 未禁止 remoteLabel + 客户端 trackingNo)，故 trackingNoNormalized
-            // 可非空 → webhook 路径理论上可命中 LABEL_PENDING。POLL 路径仅轮询已 IN_TRANSIT
-            // 运单(scheduleNextPoll 只在 LABEL_CREATED → IN_TRANSIT 后登记)，不会命中
-            // LABEL_PENDING。即本分支主要出现在「remoteLabel 运单携带客户端 trackingNo + 承运商
-            // 在 outbox 处理前先回传轨迹」的竞态。对此场景静默推进会丢面单语义，故给出明确错误，
-            // 让 webhook 事务回滚、轨迹依赖 (carrierEventId 唯一) 由后续 outbox 推进到 LABEL_CREATED
-            // 后的事件重放兜底，而非在此伪造状态。
-            throw ShipmentStatusException("运单尚在 LABEL_PENDING 状态，等待面单生成后再接收在途/签收轨迹")
-        } else if (shipment.status !in setOf(
-                ShipmentStatus.IN_TRANSIT,
-                ShipmentStatus.OUT_FOR_DELIVERY,
-                ShipmentStatus.DELIVERED,
-            )
-        ) {
+            throw ShipmentStatusException("请等待承运商生成面单后再发货或登记在途轨迹")
+        } else if (shipment.status !in dispatchedShipmentStatuses) {
             throw ShipmentStatusException("当前运单不可发出")
         }
 
@@ -844,7 +854,7 @@ class ShipmentServiceImpl(
                         requireNotNull(order.id),
                         OrderStatus.PAID,
                         OrderStatus.SHIPPED,
-                        occurredAt,
+                        shippedAt,
                     ) == 1
                 ) {
                     eventPublisher.publishInTx(
@@ -919,7 +929,11 @@ class ShipmentServiceImpl(
     private companion object {
         val logger = LoggerFactory.getLogger(ShipmentServiceImpl::class.java)
         val cancellableStatuses = listOf(ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED)
-        val retryableShipmentTaskStatuses = setOf(OutboxEvent.Status.DEAD, OutboxEvent.Status.NEEDS_REPLAY)
+        val activeLabelTaskStatuses = listOf(OutboxEvent.Status.PENDING, OutboxEvent.Status.SENT)
+        val dispatchableOrderStatuses = setOf(OrderStatus.PAID, OrderStatus.SHIPPED)
+        val dispatchedShipmentStatuses = setOf(
+            ShipmentStatus.IN_TRANSIT, ShipmentStatus.OUT_FOR_DELIVERY, ShipmentStatus.DELIVERED,
+        )
         const val CREATE_SHIPMENT = "CREATE_SHIPMENT"
         const val DISPATCH_SHIPMENT = "DISPATCH_SHIPMENT"
         const val CANCEL_SHIPMENT = "CANCEL_SHIPMENT"

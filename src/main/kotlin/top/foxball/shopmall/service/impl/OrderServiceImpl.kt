@@ -13,6 +13,7 @@ import org.springframework.transaction.support.TransactionSynchronization
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
 import top.foxball.shopmall.config.OrderProperties
+import top.foxball.shopmall.config.ShippingPolicy
 import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
@@ -52,6 +53,7 @@ import top.foxball.shopmall.service.AdminOrderDetails
 import top.foxball.shopmall.service.AdminOrderQuery
 import top.foxball.shopmall.service.CheckoutCurrency
 import top.foxball.shopmall.service.CheckoutQuote
+import top.foxball.shopmall.service.CheckoutShippingPolicy
 import top.foxball.shopmall.service.CheckoutVariantOptions
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.OrderLineCommand
@@ -70,6 +72,7 @@ import top.foxball.shopmall.shared.OrderIdempotencyKeyService
 import top.foxball.shopmall.shared.OrderIdempotencyService
 import top.foxball.shopmall.shared.OrderNoGenerator
 import tools.jackson.databind.ObjectMapper
+import java.math.BigDecimal
 import java.time.Clock
 import java.time.LocalDateTime
 import java.util.UUID
@@ -96,6 +99,14 @@ class OrderServiceImpl(
     private val productRepository: ProductRepository,
     private val checkoutCancellationGuard: CheckoutCancellationGuard,
     transactionManager: PlatformTransactionManager,
+    private val shippingPolicy: ShippingPolicy = ShippingPolicy(
+        policies = mapOf(
+            "US" to ShippingPolicy.CountryPolicy(
+                fee = BigDecimal.ZERO,
+                freeShippingThreshold = BigDecimal.ZERO,
+            ),
+        ),
+    ),
     private val checkoutQuoteService: CheckoutQuoteService? = null,
 ) : OrderService {
     private val cancellationTransactions = TransactionTemplate(transactionManager)
@@ -105,6 +116,7 @@ class OrderServiceImpl(
         val lines = normalizeCheckoutLines(command.items)
         checkoutCustomer(customerId)
         val address = checkoutAddress(customerId, command.addressId, quoted = false)
+        val destinationPolicy = requireNotNull(shippingPolicy.resolveDestination(address.country).policy)
         val quoteService = checkNotNull(checkoutQuoteService)
         val variants = productVariantRepository.findAllById(lines.map(OrderLineCommand::variantId))
             .associateBy { requireNotNull(it.id) }
@@ -124,7 +136,9 @@ class OrderServiceImpl(
                 null
             }
             try {
-                option to CheckoutPricing.calculate(option, rate, lines, sourcePrices)
+                option to CheckoutPricing.calculate(option, rate, lines, sourcePrices) { subtotal ->
+                    shippingPolicy.feeForSubtotal(address.country, subtotal)
+                }
             } catch (ex: CheckoutAmountOutOfRangeException) {
                 if (currency == option) throw ex
                 null
@@ -139,6 +153,17 @@ class OrderServiceImpl(
             pricing,
             pricingByCurrency.keys.toList(),
             variants.mapValues { (_, variant) -> variant.checkoutOptions() },
+            shippingPolicy.fingerprint(address.country),
+        ).copy(
+            shippingMethod = destinationPolicy.method,
+            shippingPolicy = CheckoutShippingPolicy(
+                currency = destinationPolicy.currency,
+                method = destinationPolicy.method,
+                fee = destinationPolicy.fee,
+                freeShippingThreshold = destinationPolicy.freeShippingThreshold,
+                minBusinessDays = destinationPolicy.minBusinessDays,
+                maxBusinessDays = destinationPolicy.maxBusinessDays,
+            ),
         )
     }
 
@@ -233,9 +258,12 @@ class OrderServiceImpl(
                                 normalizedLines,
                                 sourcePrices,
                                 variantsById.mapValues { (_, variant) -> variant.checkoutOptions() },
+                                shippingPolicy.fingerprint(address.country),
                             )
                         } else {
-                            CheckoutPricing.calculate(currency, null, normalizedLines, sourcePrices)
+                            CheckoutPricing.calculate(currency, null, normalizedLines, sourcePrices) { subtotal ->
+                                shippingPolicy.feeForSubtotal(address.country, subtotal)
+                            }
                         }
 
                         // 使用服务端商品价格和展示数据构造订单快照；后续商品改价或修改展示信息不会影响历史订单。
@@ -410,10 +438,19 @@ class OrderServiceImpl(
             throw ex
         }
             ?: if (quoted) throw CheckoutQuoteConflictException() else throw ResourceNotFoundException("配送地址不存在")
+        val destination = shippingPolicy.resolveDestination(address.country).let { resolution ->
+            when (resolution.status) {
+                ShippingPolicy.DestinationStatus.SUPPORTED -> resolution.code
+                ShippingPolicy.DestinationStatus.MISSING_POLICY ->
+                    if (quoted) throw CheckoutQuoteConflictException() else throw CheckoutShippingPolicyMissingException()
+                ShippingPolicy.DestinationStatus.OUTSIDE_MARKET ->
+                    if (quoted) throw CheckoutQuoteConflictException() else throw CheckoutShippingDestinationUnsupportedException()
+            }
+        }
         return OrderShippingAddress(
             name = address.name,
             phone = address.phone,
-            country = address.country,
+            country = destination,
             stateOrProvince = address.stateOrProvince,
             city = address.city,
             district = address.district,

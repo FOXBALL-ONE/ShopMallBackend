@@ -14,13 +14,22 @@ import top.foxball.shopmall.entity.jdbc.OrderStatus
 import java.time.Instant
 import java.time.LocalDateTime
 
+private const val PHYSICAL_SHIPMENT =
+    "(s.shippedAt is not null or s.deliveredAt is not null " +
+        "or s.status in ('IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED'))"
+
+private const val HISTORICAL_FULFILLMENT_WITHOUT_DETAIL =
+    "(o.status = 'SHIPPED' or o.shippedAt is not null or o.deliveredAt is not null) " +
+        "and not exists (select si.id from ShipmentItem si join si.shipment s " +
+        "where s.orderId = o.id and $PHYSICAL_SHIPMENT " +
+        "and si.orderItemId in (select oi.id from OrderItem oi where oi.order.id = o.id))"
+
 private const val PENDING_FULFILLMENT =
-    "o.status in ('PAID', 'SHIPPED') and exists (" +
+    "o.status in ('PAID', 'SHIPPED') and not ($HISTORICAL_FULFILLMENT_WITHOUT_DETAIL) and exists (" +
         "select oi.id from OrderItem oi where oi.order.id = o.id and oi.quantity > coalesce((" +
         "select sum(si.quantity) from ShipmentItem si join si.shipment s " +
         "where si.orderItemId = oi.id and s.orderId = o.id and s.status <> 'CANCELLED' " +
-        "and (s.shippedAt is not null or s.deliveredAt is not null " +
-        "or s.status in ('IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED'))" +
+        "and $PHYSICAL_SHIPMENT" +
         "), 0))"
 
 private const val CUSTOMER_HISTORY_FILTER =
@@ -123,6 +132,9 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
 
     @Query("select o.id from OrderEntity o where o.id in :orderIds and $PENDING_FULFILLMENT")
     fun findFulfillmentPendingIds(@Param("orderIds") orderIds: Collection<Long>): List<Long>
+
+    @Query("select count(o) from OrderEntity o where o.id = :orderId and $HISTORICAL_FULFILLMENT_WITHOUT_DETAIL")
+    fun countHistoricalFulfillmentWithoutDetail(@Param("orderId") orderId: Long): Long
 
     @Query("select distinct s.orderId from Shipment s where s.orderId in :orderIds")
     fun findIdsWithShipments(@Param("orderIds") orderIds: Collection<Long>): List<Long>

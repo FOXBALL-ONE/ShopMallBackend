@@ -91,6 +91,7 @@ class ShipmentOutboxProcessor(
         val response = carrier.createLabel(
             LabelRequest(
                 shipmentNo = task.shipmentNo,
+                idempotencyReference = task.shipmentNo,
                 requestedTrackingNo = task.requestedTrackingNo,
                 shippingAddress = task.shippingAddress,
                 items = task.items,
@@ -98,22 +99,32 @@ class ShipmentOutboxProcessor(
         )
         val trackingNo = response.trackingNo.trim().takeIf(String::isNotEmpty)
             ?: throw CarrierException("承运商返回了空 trackingNo")
+        val normalizedTrackingNo = carrier.normalizeTrackingNo(trackingNo)
+        if (trackingNo.length > 64 || normalizedTrackingNo.isBlank() || normalizedTrackingNo.length > 64) {
+            throw CarrierException("承运商返回的追踪号必须在 1 到 64 个字符之间")
+        }
 
         transactions.executeWithoutResult {
             val orderId = shipmentRepository.findOrderIdById(shipmentId) ?: return@executeWithoutResult
             val order = orderRepository.lockById(orderId) ?: throw ShipmentNotFoundException()
             val shipment = shipmentRepository.findByIdForUpdate(shipmentId) ?: throw ShipmentNotFoundException()
+            val sameTracking = shipment.trackingNoNormalized == normalizedTrackingNo || shipment.trackingNo == trackingNo
             if (shipment.status in settledLabelStatuses ||
-                (shipment.status in setOf(ShipmentStatus.CANCEL_PENDING, ShipmentStatus.CANCELLED) &&
-                    shipment.trackingNo == trackingNo)
+                (shipment.status in setOf(ShipmentStatus.CANCEL_PENDING, ShipmentStatus.CANCELLED) && sameTracking)
             ) {
                 return@executeWithoutResult
             }
+            shipmentRepository.lockTrackingNumber(task.carrierCode, normalizedTrackingNo)
+            if (shipmentRepository.findTrackingIdentities(task.carrierCode, normalizedTrackingNo)
+                    .any { it.shipmentId != shipmentId }
+            ) {
+                throw ShipmentStatusException("承运商返回的运单号已绑定到其他运单")
+            }
             if (shipment.status == ShipmentStatus.CANCELLED) {
                 // 取消可能早于已经发出的制单请求完成。保存真实单号并再次作废承运商面单。
-                val pendingError = paymentCancellationError(shipment.cancelReason) ?: return@executeWithoutResult
+                val cancelReason = shipment.cancelReason ?: return@executeWithoutResult
                 shipment.status = ShipmentStatus.CANCEL_PENDING
-                shipment.lastTrackError = pendingError
+                shipment.lastTrackError = paymentCancellationError(cancelReason) ?: LATE_LABEL_CANCEL_ERROR
             }
             if (shipment.status !in setOf(ShipmentStatus.LABEL_PENDING, ShipmentStatus.CANCEL_PENDING)) {
                 throw ShipmentStatusException("远程面单结果与当前运单状态冲突")
@@ -133,7 +144,7 @@ class ShipmentOutboxProcessor(
                     ShipmentStatus.LABEL_PENDING,
                     ShipmentStatus.LABEL_CREATED,
                     trackingNo = trackingNo,
-                    normalized = carrier.normalizeTrackingNo(trackingNo),
+                    normalized = normalizedTrackingNo,
                     labelUrl = response.labelUrl,
                     trackingUrl = carrier.trackingUrl(trackingNo),
                 )
@@ -147,7 +158,7 @@ class ShipmentOutboxProcessor(
             } else {
                 // CANCEL_PENDING：面单已成功创建但运单已进入取消流程，仍记录承运商返回的单号，然后立即走取消面单流程，不恢复 LABEL_CREATED。
                 shipment.trackingNo = trackingNo
-                shipment.trackingNoNormalized = carrier.normalizeTrackingNo(trackingNo)
+                shipment.trackingNoNormalized = normalizedTrackingNo
                 if (shipment.cancelReason != LABEL_FUNDING_HOLD_CANCEL_REASON) {
                     shipment.carrierLabelUrl = response.labelUrl
                     shipment.trackingUrl = carrier.trackingUrl(trackingNo)
@@ -183,7 +194,8 @@ class ShipmentOutboxProcessor(
             }
             val paymentCancellation = paymentCancellationError(shipment.cancelReason) != null
             if (!paymentCancellation && shipment.trackingNo == null) return@execute null
-            val attemptReference = if (paymentCancellation && shipment.trackingNo != null) {
+            val lateLabelCancellation = shipment.lastTrackError == LATE_LABEL_CANCEL_ERROR
+            val attemptReference = if ((paymentCancellation || lateLabelCancellation) && shipment.trackingNo != null) {
                 "cancel:${shipment.shipmentNo}:${shipment.trackingNo}"
             } else {
                 "cancel:${shipment.shipmentNo}"
@@ -221,6 +233,8 @@ class ShipmentOutboxProcessor(
             if (pendingError != null && shipment.lastTrackError == pendingError) {
                 shipment.lastTrackError = null
             }
+            val lateLabelCancellation = shipment.lastTrackError == LATE_LABEL_CANCEL_ERROR
+            if (lateLabelCancellation) shipment.lastTrackError = null
             // 条件 UPDATE：CANCEL_PENDING → CANCELLED；随后在同一事务内释放 ALLOCATED 行项。
             val changed = shipmentRepository.markCancelledFromPending(
                 shipmentId,
@@ -233,7 +247,7 @@ class ShipmentOutboxProcessor(
                 clock.instant(),
                 shipment.cancelReason ?: "REMOTE_LABEL_CANCELLED",
             )
-            if (released == 0 && pendingError == null) {
+            if (released == 0 && pendingError == null && !lateLabelCancellation) {
                 throw ShipmentStatusException("远程取消未释放任何运单商品")
             }
             eventPublisher.publishInTx(
@@ -255,6 +269,7 @@ class ShipmentOutboxProcessor(
     private companion object {
         const val LABEL_FUNDING_HOLD_CANCEL_REASON = "REMOTE_LABEL_FUNDING_HOLD"
         const val LABEL_FUNDING_HOLD_CANCEL_ERROR = "订单暂停发货，待确认承运商面单已作废"
+        const val LATE_LABEL_CANCEL_ERROR = "取消完成前创建的远程面单待作废"
         val settledLabelStatuses = setOf(
             ShipmentStatus.LABEL_CREATED,
             ShipmentStatus.IN_TRANSIT,

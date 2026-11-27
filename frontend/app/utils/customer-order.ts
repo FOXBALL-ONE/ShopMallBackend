@@ -1,6 +1,6 @@
 import type { CustomerRequestDetails } from '~/composables/useCustomerAccountApi'
-import type { CustomerOrder, CustomerOrderItem, CustomerOrderRefundStatus, CustomerOrderStatus, CustomerShipment } from '~/types/customer-account'
-import { customerCanPayOrder } from './customer-display.ts'
+import type { CustomerOrder, CustomerOrderItem, CustomerOrderRefundStatus, CustomerOrderStatus, CustomerShipment, CustomerShipmentTrack, CustomerShippingAddress } from '~/types/customer-account'
+import { customerCanPayOrder, formatAddressLine } from './customer-display.ts'
 import { customerPaymentDeadline } from './customer-payment.ts'
 
 export const customerOrderFilters = {
@@ -22,10 +22,33 @@ export function customerOrderFulfillmentStatus(order: CustomerOrder, shipments: 
 }
 
 export function customerOrderMayHaveShipments(order: CustomerOrder) {
-  return Boolean(order.shipped_at || order.delivered_at || logisticsOrderStatuses.includes(order.status))
+  return Boolean(order.shipped_at || order.delivered_at || (order.status !== 'CANCELLED' && logisticsOrderStatuses.includes(order.status)))
 }
 
-export const logisticsOrderStatuses: readonly CustomerOrderStatus[] = ['PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED', 'REFUNDING', 'REFUNDED']
+export const logisticsOrderStatuses: readonly CustomerOrderStatus[] = [
+  'PAID', 'SHIPPED', 'DELIVERED', 'COMPLETED', 'REFUNDING', 'REFUNDED', 'CANCELLED'
+]
+
+export function customerOrderShippingAddressLine(address: CustomerShippingAddress) {
+  return formatAddressLine({ ...address, address_line1: address.address1, address_line2: address.address2 })
+}
+
+export function customerShipmentTracks(tracks: readonly CustomerShipmentTrack[] = []) {
+  return [...tracks].sort((left, right) => {
+    const timeDifference = Date.parse(right.occurred_at) - Date.parse(left.occurred_at)
+    if (timeDifference) return timeDifference
+    if (left.carrier_event_id === right.carrier_event_id) return 0
+    return right.carrier_event_id > left.carrier_event_id ? 1 : -1
+  })
+}
+
+export function customerShipmentHasTrackingException(shipment: CustomerShipment) {
+  return customerShipmentTracks(shipment.tracks)[0]?.normalized_status === 'EXCEPTION'
+}
+
+export function customerShipmentUnavailable({ status, transportFailure }: CustomerRequestDetails) {
+  return !transportFailure && (status === 403 || status === 404)
+}
 
 function customerShipmentWasDispatched(shipment: CustomerShipment) {
   return shipment.status !== 'DELETED' && (Boolean(shipment.shipped_at || shipment.delivered_at)

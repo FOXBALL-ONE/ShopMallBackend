@@ -109,7 +109,11 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         value = """
             select * from domain_outbox
             where (status = 'PENDING' and (next_attempt_at is null or next_attempt_at <= :now))
-               or (status = 'SENT' and next_attempt_at <= :sentBefore)
+               or (status = 'SENT' and (
+                    (substring(last_error_code, 1, 13) = 'OUTBOX_LEASE:' and next_attempt_at <= :now)
+                    or (coalesce(substring(last_error_code, 1, 13), '') <> 'OUTBOX_LEASE:'
+                        and next_attempt_at <= :sentBefore)
+               ))
             order by created_at, id
             limit 100
             for update skip locked

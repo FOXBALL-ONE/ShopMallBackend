@@ -4,19 +4,21 @@ import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.config.LogisticsProperties
+import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.repository.ShipmentPollingRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import java.time.Clock
 import java.time.Duration
+import java.time.Instant
 
 data class PollingShipment(
     val id: Long,
     val shipmentNo: String,
-    val carrierCode: top.foxball.shopmall.entity.jdbc.CarrierCode,
+    val carrierCode: CarrierCode,
     val trackingNo: String,
-    val shippedAt: java.time.Instant?,
+    val shippedAt: Instant?,
 )
 
 @Service
@@ -41,12 +43,16 @@ class ShipmentPollingCoordinator(
     @Transactional(readOnly = true)
     fun load(id: Long, owner: String): PollingShipment? {
         val shipment = shipmentRepository.findById(id).orElse(null) ?: return null
-        if (shipment.pollLeaseOwner != owner || shipment.trackingNo == null) return null
+        if (shipment.pollLeaseOwner != owner ||
+            shipment.status !in ACTIVE_STATUSES ||
+            shipment.pollLeaseUntil?.isAfter(clock.instant()) != true
+        ) return null
+        val trackingNo = shipment.trackingNo ?: return null
         return PollingShipment(
             id = id,
             shipmentNo = shipment.shipmentNo,
             carrierCode = shipment.carrierCode,
-            trackingNo = requireNotNull(shipment.trackingNo),
+            trackingNo = trackingNo,
             shippedAt = shipment.shippedAt,
         )
     }
@@ -69,6 +75,11 @@ class ShipmentPollingCoordinator(
     fun completeFailure(id: Long, owner: String, error: Throwable) {
         val shipment = shipmentRepository.findByIdForUpdate(id) ?: return
         if (shipment.pollLeaseOwner != owner) return
+        if (shipment.status !in ACTIVE_STATUSES) {
+            shipment.nextTrackPollAt = null
+            releaseLease(shipment)
+            return
+        }
         shipment.consecutiveTrackFailures += 1
         shipment.lastTrackError = error.javaClass.simpleName.take(500)
         shipment.nextTrackPollAt = clock.instant().plus(failureDelay(shipment.consecutiveTrackFailures))
@@ -91,7 +102,7 @@ class ShipmentPollingCoordinator(
         val shipment = shipmentRepository.findByIdForUpdate(id) ?: return
         if (shipment.pollLeaseOwner != owner) return
         shipment.nextTrackPollAt = null
-        shipment.lastTrackError = reason.take(500)
+        if (shipment.status in ACTIVE_STATUSES) shipment.lastTrackError = reason.take(500)
         releaseLease(shipment)
     }
 

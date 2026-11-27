@@ -50,6 +50,20 @@ const customerOrder = execute('utils/customer-order.ts', {}, {
   './customer-payment.ts': customerPayment,
 })
 const accountApi = execute('composables/useCustomerAccountApi.ts')
+const shippingPolicy = {
+  country_code: 'US', currency: 'USD', method: 'standard', fee: 6,
+  free_shipping_threshold: 79, min_business_days: 3, max_business_days: 5,
+}
+const shippingPolicyImports = {
+  useShippingPolicy: () => ({
+    status: vue.ref('configured'),
+    isDestinationEligible: () => true,
+    policyForDestination: () => shippingPolicy,
+  }),
+  shippingFeeForSubtotal: (policy, subtotal) => policy
+    ? (Number(subtotal) >= policy.free_shipping_threshold ? 0 : policy.fee)
+    : null,
+}
 
 function orderError(status, message, { error, retryAfter, transportFailure } = {}) {
   return Object.assign(new Error(message), {
@@ -90,13 +104,21 @@ function harness(api, mobile = false) {
     userId: vue.ref(1), isAuthenticated: vue.ref(true), accessToken: vue.ref('session-a'),
     requireSignIn: async () => session.userId.value,
   }
-  const i18n = { t: key => key, formatMoney: String }
+  const i18n = {
+    t: (key, params) => key === 'shippingPolicy.businessDays' ? `${key}:${params.days}` : key,
+    formatMoney: String,
+  }
   const globals = {
     Date,
     useCustomerAccountApi: () => api,
     useCustomerSession: () => sessionForCart,
     useNuxtApp: () => nuxt,
     useStorefrontI18n: () => i18n,
+    useStorefrontRegion: () => ({
+      countryCode: vue.ref('US'),
+      shippingCountryPolicy: vue.ref(shippingPolicy),
+      shippingDestinationState: vue.ref('eligible'),
+    }),
     useState: (key, init) => {
       if (!states.has(key)) states.set(key, vue.ref(init()))
       return states.get(key)
@@ -151,6 +173,7 @@ function harness(api, mobile = false) {
           customerRequestMessage: (error, fallback) => error.message || fallback,
         },
         '~/utils/customer-display': display,
+        '~/composables/useShippingPolicy': shippingPolicyImports,
       }, '\nexport { updateQuantity };').updateQuantity
     },
     checkout(orderNo, file = 'pages/checkout/index.vue') {
@@ -837,9 +860,15 @@ test('actual cart, popover, checkout and saved-order summaries retain custom SKU
     const page = execute(file, {
       useCustomerCart: () => h.cart, useCustomerSession: () => h.session,
       useToast: () => ({ add() {} }), useStorefrontI18n: () => ({ t: key => key, formatMoney: String }),
+      useStorefrontRegion: () => ({
+        countryCode: vue.ref('US'),
+        shippingCountryPolicy: vue.ref(shippingPolicy),
+        shippingDestinationState: vue.ref('eligible'),
+      }),
       definePageMeta() {}, useHead() {}, defineEmits: () => () => {},
     }, { '~/utils/customer-display': display,
       '~/composables/useCustomerAccountApi': { useCustomerAccountApi: () => ({}), customerRequestMessage: String },
+      '~/composables/useShippingPolicy': shippingPolicyImports,
     }, '\nexport { itemVariant };')
     assert.match(page.itemVariant(server.items[0]), /cup: D/)
     assert.equal(page.itemVariant(server.items[0]).match(/BLACK/g).length, 1)
@@ -891,6 +920,81 @@ test('a same-price quote uses current SKU options and requires explicit review b
   assert.equal(checkout.canPay.value, true)
   await checkout.openPaymentCheckout()
   assert.equal(submissions[0].quote_id, 'quote-USD')
+})
+
+test('checkout uses the chosen address and shows the server delivery estimate in USD and CNY', async () => {
+  const calls = []
+  const h = harness({
+    getCart: async () => cartData(1, [11]),
+    getAddresses: async () => ({ list: [
+      { id: 'ca', country: 'CA', is_default: true },
+      { id: 'outside', country: 'BR' },
+      { id: 'us', country: 'US' },
+    ] }),
+    quoteOrder: async input => {
+      calls.push([input.address_id, input.currency])
+      if (input.address_id === 'ca') {
+        throw orderError(400, 'Policy missing', { error: 'CHECKOUT_SHIPPING_POLICY_MISSING' })
+      }
+      if (input.address_id === 'outside') {
+        throw orderError(400, 'Unsupported', { error: 'CHECKOUT_SHIPPING_DESTINATION_UNSUPPORTED' })
+      }
+      const quote = quoteFor(input)
+      quote.shipping_fee = input.currency === 'CNY' ? 42 : 6
+      quote.total_amount += quote.shipping_fee
+      quote.shipping_policy = { ...shippingPolicy, min_business_days: 4, max_business_days: 7 }
+      return quote
+    },
+  })
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.equal(checkout.quoteError.value, 'shippingPolicy.checkoutPolicyMissing')
+  assert.equal(checkout.quotedDelivery.value, null)
+  assert.equal(checkout.canPay.value, false)
+
+  checkout.selectedAddressId.value = 'outside'
+  await tick()
+  assert.equal(checkout.quoteError.value, 'shippingPolicy.checkoutDestinationUnsupported')
+  assert.equal(checkout.canPay.value, false)
+
+  checkout.selectedAddressId.value = 'us'
+  await tick()
+  assert.equal(checkout.quoteError.value, '')
+  assert.equal(checkout.quotedDelivery.value.service, 'shippingPolicy.standardService')
+  assert.equal(checkout.quotedDelivery.value.estimate, 'shippingPolicy.businessDays:4–7')
+  assert.equal(checkout.pricedOrder.value.shipping_fee, 6)
+  assert.equal(checkout.canPay.value, true)
+
+  checkout.selectedCurrency.value = 'CNY'
+  await tick()
+  assert.equal(checkout.pricedOrder.value.shipping_fee, 42)
+  assert.equal(checkout.pricedOrder.value.total_amount, 112)
+  assert.equal(checkout.currency.value, 'CNY')
+  assert.equal(checkout.quotedDelivery.value.estimate, 'shippingPolicy.businessDays:4–7')
+  assert.deepEqual(calls, [['ca', 'USD'], ['outside', 'USD'], ['us', 'USD'], ['us', 'CNY']])
+})
+
+test('an unconfigured storefront preference leaves cart checkout available for another delivery address', async () => {
+  const h = harness({ getCart: async () => cartData(1, [11]) })
+  await h.cart.refresh(true)
+  const page = execute('pages/cart.vue', {
+    useCustomerCart: () => h.cart, useCustomerSession: () => h.session,
+    useToast: () => ({ add() {} }), useStorefrontI18n: () => ({ t: key => key, formatMoney: String }),
+    useStorefrontRegion: () => ({
+      shippingCountryPolicy: vue.ref(null), shippingDestinationState: vue.ref('missing'),
+    }),
+    definePageMeta() {}, useHead() {},
+  }, {
+    '~/utils/customer-display': display,
+    '~/composables/useCustomerAccountApi': { useCustomerAccountApi: () => ({}), customerRequestMessage: String },
+    '~/composables/useShippingPolicy': shippingPolicyImports,
+  }, '\nexport { shippingEstimateLabel, shippingOfferLabel };')
+  assert.equal(page.shippingEstimateLabel.value, 'shippingPolicy.unavailable')
+  assert.equal(page.shippingOfferLabel.value, 'shippingPolicy.region.missing')
+  assert.equal(h.cart.canCheckout.value, true)
+  const source = fs.readFileSync(path.join(app, 'pages/cart.vue'), 'utf8')
+  assert.ok(source.includes(`:to="customerCart.canCheckout.value ? '/checkout' : '/cart'"`))
 })
 
 test('confirmed orders remove only submitted unchanged cart lines even when payment launch fails', async () => {
@@ -1417,20 +1521,37 @@ test('logistics ignores stale shipment detail and delivery responses when switch
   const delivery = deferred()
   const first = { order_no: 'order-a', shipment_no: 'shipment-a', status: 'IN_TRANSIT' }
   const second = { order_no: 'order-a', shipment_no: 'shipment-b', status: 'IN_TRANSIT' }
+  const detailRequests = []
+  const deliveryRequests = []
   const h = harness({
-    getShipment: async () => detail.promise,
-    markShipmentDelivered: async () => delivery.promise,
+    getShipment: async (orderNo, shipmentNo) => {
+      detailRequests.push([orderNo, shipmentNo])
+      if (shipmentNo === second.shipment_no) return second
+      return detailRequests.length === 1 ? first : detail.promise
+    },
+    markShipmentDelivered: async (orderNo, shipmentNo) => {
+      deliveryRequests.push([orderNo, shipmentNo])
+      return delivery.promise
+    },
     getOrder: async orderNo => ({ order_no: orderNo, status: 'SHIPPED' }),
   })
   const page = h.logistics('order-a')
   t.after(page.stop)
   page.shipments.value = [first, second]
-  const loading = page.selectShipment(first)
+  await page.selectShipment(first.order_no, first.shipment_no, first)
   const confirming = page.confirmShipmentDelivery()
-  await page.selectShipment(second, false)
-  detail.resolve(first)
+  assert.deepEqual(deliveryRequests, [[first.order_no, first.shipment_no]])
+  const loading = page.selectShipment(first.order_no, first.shipment_no, first)
+  await page.selectShipment(second.order_no, second.shipment_no, second)
+  assert.deepEqual(detailRequests, [
+    [first.order_no, first.shipment_no],
+    [first.order_no, first.shipment_no],
+    [second.order_no, second.shipment_no],
+  ])
+  detail.resolve({ ...first, status: 'OUT_FOR_DELIVERY' })
   await loading
   assert.equal(page.selectedShipment.value.shipment_no, 'shipment-b')
+  assert.equal(page.shipments.value[0].status, 'IN_TRANSIT')
   delivery.resolve({ ...first, status: 'DELIVERED' })
   await confirming
   assert.equal(page.selectedShipment.value.shipment_no, 'shipment-b')

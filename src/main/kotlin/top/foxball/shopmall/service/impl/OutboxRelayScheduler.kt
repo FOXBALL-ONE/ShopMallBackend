@@ -47,7 +47,11 @@ class OutboxRelayScheduler(
                 checkNotNull(recordId) { "OUTBOX_RELAY_NO_RECORD" }
                 event.status = OutboxEvent.Status.SENT
                 event.nextAttemptAt = now
-                event.lastErrorCode = null
+                event.lastErrorCode = if (event.aggregateType == "SHIPMENT") {
+                    "${ShipmentOutboxMarkers.SENT_PREFIX}${recordId.value}"
+                } else {
+                    null
+                }
             } catch (ex: Exception) {
                 event.attempts += 1
                 event.status = if (event.attempts >= properties.outboxMaxAttempts) {

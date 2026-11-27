@@ -101,6 +101,17 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
     ? customerPaymentDeadline(currentQuote.value.expires_at)
     : null)
   const pricedOrder = computed(() => pendingOrder.value ?? currentQuote.value)
+  const quotedDelivery = computed(() => {
+    const policy = currentQuote.value?.shipping_policy
+    if (pendingOrder.value || policy?.method !== 'standard') return null
+    const min = policy.min_business_days
+    const max = policy.max_business_days
+    if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1 || max < min) return null
+    return {
+      service: t('shippingPolicy.standardService'),
+      estimate: t('shippingPolicy.businessDays', { days: min === max ? String(min) : `${min}–${max}` }),
+    }
+  })
   const currency = computed(() => pricedOrder.value?.currency ?? selectedCurrency.value)
   const provider = computed(() => pendingOrder.value
     ? customerOrderPaymentProvider(pendingOrder.value)
@@ -266,7 +277,11 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
       }
       if (input.currency === 'CNY' && failure.status === 409) {
         availableOptions.value = availableOptions.value.filter(option => option.currency !== 'CNY')
-        quoteError.value = failure.message
+      }
+      if (failure.error === 'CHECKOUT_SHIPPING_POLICY_MISSING') {
+        quoteError.value = t('shippingPolicy.checkoutPolicyMissing')
+      } else if (failure.error === 'CHECKOUT_SHIPPING_DESTINATION_UNSUPPORTED') {
+        quoteError.value = t('shippingPolicy.checkoutDestinationUnsupported')
       } else {
         quoteError.value = failure.message
       }
@@ -672,7 +687,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
     addresses, selectedAddressId, clientMessage, pendingOrder, pendingSubmission, submissionState, hasOrderConflict,
     selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview,
     isLoading, preparationFailed, isSubmitting, requestError, hasOpenedPayment, cartItems, unavailableItems, changedQuantities,
-    exceedsOrderLineLimit, changedQuotedItems, pricedOrder, currency, isOrderLocked, isExpired, retrySeconds, lines,
+    exceedsOrderLineLimit, changedQuotedItems, pricedOrder, quotedDelivery, currency, isOrderLocked, isExpired, retrySeconds, lines,
     canPay, payButtonLabel, deadlineLabel, addressLabel, optionAvailable, confirmQuoteSpecifications, refreshCartForQuote,
     loadCheckout, openPaymentCheckout,
     providerName, isPaymentProcessing, isCancellationPending, retryLabel

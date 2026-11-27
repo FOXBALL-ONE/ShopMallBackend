@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ImageOff } from '@lucide/vue'
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, onScopeDispose, reactive, ref, watch } from 'vue'
 import type { DataTableColumns, TagProps } from 'naive-ui'
 import { NButton, NTag, useMessage } from 'naive-ui'
 import { CARRIER_OPTIONS } from '~/composables/useShipmentApi'
@@ -9,14 +9,18 @@ import type {
   AdminShipment,
   CarrierCode,
   ShipmentItem,
+  ShipmentListQuery,
   ShipmentMutationResponse,
+  ShipmentOrderOptions,
+  ShipmentRecovery,
   ShipmentStatus,
   ShipmentTrack,
 } from '~/types/shipment'
 
 definePageMeta({ layout: 'default' })
 
-type ShipmentAction = 'dispatch' | 'cancel' | 'delivered'
+type ShipmentAction = 'dispatch' | 'cancel' | 'delivered' | 'recovery'
+type ShipmentCriteria = Omit<ShipmentListQuery, 'page' | 'size'>
 
 interface AllocationInput {
   orderItemId: number | null
@@ -45,13 +49,18 @@ const detailLoading = ref(false)
 const orderLoading = ref(false)
 const creating = ref(false)
 const actionLoading = ref(false)
+const dispatchOptionsLoading = ref(false)
 const deletingShipmentNo = ref<string | null>(null)
-const orderNo = ref(typeof route.query.order_no === 'string' ? route.query.order_no : '')
+const routeOrderNo = computed(() => typeof route.query.order_no === 'string' ? route.query.order_no.trim() : '')
+const orderNo = ref(routeOrderNo.value)
 const trackingNoFilter = ref('')
 const statusFilter = ref<ShipmentStatus | null>(null)
 const carrierFilter = ref<CarrierCode | null>(null)
 const hasErrorFilter = ref<'error' | 'ok' | null>(null)
+const submittedCriteria = ref<ShipmentCriteria>({ order_no: routeOrderNo.value || undefined })
 const orderDetail = ref<OrderDetail | null>(null)
+const createOptions = ref<ShipmentOrderOptions | null>(null)
+const createRestriction = ref('')
 const shipments = ref<AdminShipment[]>([])
 const selectedShipment = ref<AdminShipment | null>(null)
 const detailOpen = ref(false)
@@ -59,7 +68,15 @@ const createOpen = ref(false)
 const actionOpen = ref(false)
 const actionType = ref<ShipmentAction>('dispatch')
 const actionShipment = ref<AdminShipment | null>(null)
+const dispatchRestriction = ref('')
+const recovery = ref<ShipmentRecovery | null>(null)
+const recoveryLoading = ref(false)
+const recoveryError = ref('')
+let listVersion = 0
 let detailVersion = 0
+let createVersion = 0
+let actionVersion = 0
+let recoveryVersion = 0
 
 const pagination = reactive({
   page: 1,
@@ -85,12 +102,12 @@ const errorOptions = [
 ]
 
 const createForm = reactive<{
-  carrier: CarrierCode
+  carrier: CarrierCode | null
   trackingNo: string
   note: string
   allocations: AllocationInput[]
 }>({
-  carrier: 'manual',
+  carrier: null,
   trackingNo: '',
   note: '',
   allocations: [{ orderItemId: null, quantity: 1 }],
@@ -133,8 +150,23 @@ const allocationOptions = computed(() => availableOrderItems.value.map(item => (
   label: `#${item.id} ${productSnapshotLabel(item.product_snapshot)} (${item.remaining_quantity} 件)`,
   value: item.id,
 })))
+const createCarrierOptions = computed(() => createOptions.value?.carriers.map(carrier => ({
+  label: carrierLabel(carrier.carrier_code),
+  value: carrier.carrier_code,
+})) ?? [])
+const selectedCreateCarrier = computed(() => createOptions.value?.carriers.find(
+  carrier => carrier.carrier_code === createForm.carrier,
+))
+const canSetDeliveryTime = computed(() => actionType.value === 'delivered'
+  && Boolean(actionShipment.value?.shipment.shipped_at))
+const actionReasonLabel = computed(() => ({
+  dispatch: '',
+  cancel: '取消原因',
+  delivered: '签收原因',
+  recovery: '重试原因',
+})[actionType.value])
 const shipmentSummary = computed(() => ({
-  total: shipments.value.length,
+  total: pagination.totalItems,
   readyToDispatch: shipments.value.filter(({ shipment }) => shipment.status === 'LABEL_CREATED').length,
   inTransit: shipments.value.filter(({ shipment }) => (
     shipment.status === 'IN_TRANSIT' || shipment.status === 'OUT_FOR_DELIVERY'
@@ -153,6 +185,7 @@ const actionTitle = computed(() => {
     dispatch: '确认发货',
     cancel: '取消运单',
     delivered: '手动确认签收',
+    recovery: '重试物流任务',
   }
   return titles[actionType.value]
 })
@@ -258,6 +291,21 @@ function canMarkDelivered(shipment: AdminShipment): boolean {
   return carrier === 'manual' && ['LABEL_CREATED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'].includes(status)
 }
 
+function hasRecoveryTask(shipment: AdminShipment): boolean {
+  return ['LABEL_PENDING', 'CANCEL_PENDING'].includes(shipment.shipment.status)
+}
+
+function isRecoveryPending(status: string | null): boolean {
+  return ['PENDING', 'QUEUED', 'RUNNING', 'RETRY_WAITING', 'IN_PROGRESS'].includes(status?.toUpperCase() ?? '')
+}
+
+function recoveryStatusMessage(status: ShipmentRecovery): string {
+  if (status.task_status?.toUpperCase() === 'CANCELLED') return '物流任务已取消，未继续执行。'
+  if (isRecoveryPending(status.task_status)) return '物流任务已提交，当前仍在后台处理中。'
+  if (status.retryable) return '物流任务已重新提交，等待后台处理。'
+  return `物流任务当前不可重试${status.last_error_code ? `（${status.last_error_code}）` : ''}。`
+}
+
 function canDeleteShipment(shipment: AdminShipment): boolean {
   const { status, shipped_at, delivered_at } = shipment.shipment
   return (status === 'CANCELLED' || status === 'DELETED') && !shipped_at && !delivered_at
@@ -278,6 +326,9 @@ function actionValidationMessage(type: ShipmentAction, shipment: AdminShipment):
   }
   if (type === 'delivered' && !canMarkDelivered(shipment)) {
     return '只有待发货（LABEL_CREATED）、运输中（IN_TRANSIT）或派送中（OUT_FOR_DELIVERY）状态的手工运单可以签收'
+  }
+  if (type === 'recovery' && !hasRecoveryTask(shipment)) {
+    return '只有待生成面单或取消处理中的运单可以重试物流任务'
   }
   return null
 }
@@ -318,10 +369,10 @@ function confirmDeleteShipment(shipment: AdminShipment) {
 }
 
 function resetCreateForm() {
-  createForm.carrier = 'manual'
+  createForm.carrier = createCarrierOptions.value[0]?.value ?? null
   createForm.trackingNo = ''
   createForm.note = ''
-  createForm.allocations = availableOrderItems.value.map(item => ({
+  createForm.allocations = availableOrderItems.value.slice(0, 50).map(item => ({
     orderItemId: item.id,
     quantity: item.remaining_quantity,
   }))
@@ -331,8 +382,13 @@ function resetCreateForm() {
 }
 
 function closeCreate() {
-  if (creating.value) return
+  ++createVersion
   createOpen.value = false
+  orderLoading.value = false
+  creating.value = false
+  orderDetail.value = null
+  createOptions.value = null
+  createRestriction.value = ''
   resetCreateForm()
 }
 
@@ -351,53 +407,72 @@ function removeAllocation(index: number) {
 }
 
 function updateSelectedShipment(result: ShipmentMutationResponse) {
-  const shipmentNo = result.shipment.shipment_no
-  const index = shipments.value.findIndex(item => item.shipment.shipment_no === shipmentNo)
-  if (index >= 0) {
-    shipments.value[index] = result
-  } else {
-    shipments.value = [result, ...shipments.value]
-  }
-  if (selectedShipment.value?.shipment.shipment_no === shipmentNo) {
+  if (detailOpen.value && selectedShipment.value?.shipment.shipment_no === result.shipment.shipment_no) {
+    ++detailVersion
+    detailLoading.value = false
     selectedShipment.value = result
+    void loadRecovery(result)
   }
 }
 
 async function loadShipments() {
+  const version = ++listVersion
   loading.value = true
   try {
-    const data = await api.listAll({
-      page: pagination.page,
-      size: pagination.pageSize,
-      status: statusFilter.value ?? undefined,
-      carrier: carrierFilter.value ?? undefined,
-      order_no: orderNo.value.trim() || undefined,
-      tracking_no: trackingNoFilter.value.trim() || undefined,
-      has_error: hasErrorFilter.value === null ? undefined : hasErrorFilter.value === 'error',
-    })
-    shipments.value = data.list ?? []
-    pagination.pageCount = Math.max(data.pagination.total_pages, 1)
-    pagination.totalItems = data.pagination.total_items
-    if (selectedShipment.value) {
-      const matched = shipments.value.find(item => item.shipment.shipment_no === selectedShipment.value?.shipment.shipment_no)
-      selectedShipment.value = matched ?? null
-      if (!matched) detailOpen.value = false
+    const query = { ...submittedCriteria.value, page: pagination.page, size: pagination.pageSize }
+    while (version === listVersion) {
+      const data = await api.listAll({ ...query })
+      if (version !== listVersion) return
+      const pageCount = Math.max(data.pagination.total_pages, 1)
+      if (query.page > pageCount && data.pagination.total_items > 0) {
+        query.page = pageCount
+        continue
+      }
+      pagination.page = Math.min(query.page, pageCount)
+      pagination.pageCount = pageCount
+      pagination.totalItems = data.pagination.total_items
+      shipments.value = data.list
+      break
     }
   } catch (error) {
+    if (version !== listVersion) return
     shipments.value = []
-    selectedShipment.value = null
-    detailOpen.value = false
+    pagination.page = 1
+    pagination.pageCount = 1
+    pagination.totalItems = 0
     message.error(`加载运单失败：${errorMessage(error)}`)
   } finally {
-    loading.value = false
+    if (version === listVersion) loading.value = false
   }
 }
 
-async function searchShipments() {
+function applyCriteria(criteria: ShipmentCriteria) {
+  if (submittedCriteria.value.order_no !== criteria.order_no) {
+    closeCreate()
+    closeAction()
+    detailOpen.value = false
+  }
+  submittedCriteria.value = criteria
   pagination.page = 1
-  const normalizedOrderNo = orderNo.value.trim() || undefined
-  await router.replace({ query: { ...route.query, order_no: normalizedOrderNo } })
-  await loadShipments()
+  shipments.value = []
+  pagination.pageCount = 1
+  pagination.totalItems = 0
+  return loadShipments()
+}
+
+async function searchShipments() {
+  const normalizedOrderNo = orderNo.value.trim()
+  orderNo.value = normalizedOrderNo
+  await Promise.all([
+    applyCriteria({
+      order_no: normalizedOrderNo || undefined,
+      tracking_no: trackingNoFilter.value.trim() || undefined,
+      status: statusFilter.value ?? undefined,
+      carrier: carrierFilter.value ?? undefined,
+      has_error: hasErrorFilter.value === null ? undefined : hasErrorFilter.value === 'error',
+    }),
+    router.replace({ query: { ...route.query, order_no: normalizedOrderNo || undefined } }),
+  ])
 }
 
 async function changePage(page: number) {
@@ -417,57 +492,66 @@ async function resetSearch() {
   statusFilter.value = null
   carrierFilter.value = null
   hasErrorFilter.value = null
-  pagination.page = 1
-  selectedShipment.value = null
+  closeCreate()
+  closeAction()
   detailOpen.value = false
-  await router.replace({ query: { ...route.query, order_no: undefined } })
-  await loadShipments()
+  await searchShipments()
 }
 
 async function openCreate() {
   if (orderLoading.value || createOpen.value || creating.value) return
-  const requestedOrderNo = orderNo.value.trim()
+  const requestedOrderNo = submittedCriteria.value.order_no
   if (!requestedOrderNo) {
-    message.warning('请先填写需要发货的订单号')
+    message.warning('请先按需要发货的订单号查询')
     return
   }
+  const version = ++createVersion
   orderLoading.value = true
   try {
+    const options = await api.orderOptions(requestedOrderNo)
+    if (version !== createVersion) return
+    if (!options.can_create || options.carriers.length === 0) {
+      message.warning(options.block_reason || (options.can_create ? '当前没有可用于创建运单的承运商' : '当前订单不可创建运单'))
+      return
+    }
     const detail = await orderApi.detail(requestedOrderNo)
-    if (orderNo.value.trim() !== requestedOrderNo) return
-    if (!['PAID', 'SHIPPED'].includes(detail.status) || ['REFUNDING', 'REFUNDED'].includes(detail.payment_status)) {
-      message.warning('只有已付款或已发货，且未在退款中或已退款的订单可以创建运单')
-      return
-    }
-    if (detail.payment_provider === 'alipay' && detail.payment_status === 'REFUND_FAILED') {
-      message.warning('支付宝退款失败，请先在订单详情核查退款记录')
-      return
-    }
+    if (version !== createVersion) return
+    if (detail.order_no !== requestedOrderNo) throw new Error('返回的订单与查询的订单号不一致')
     orderDetail.value = detail
-    if (detail.fulfillment_pending === false) {
-      message.warning('该订单已无待发商品')
-      return
-    }
     if (availableOrderItems.value.length === 0) {
-      message.warning('该订单没有可分配的商品行')
+      message.warning('该订单已无可分配的待发商品行')
       return
     }
+    createOptions.value = options
     resetCreateForm()
     createOpen.value = true
   } catch (error) {
-    message.error(`加载订单商品失败：${errorMessage(error)}`)
+    if (version === createVersion) message.error(`无法核实创建运单条件：${errorMessage(error)}`)
   } finally {
-    orderLoading.value = false
+    if (version === createVersion) orderLoading.value = false
   }
 }
 
 function validateCreateForm(): boolean {
-  if (createForm.trackingNo.trim().length > 64) {
-    message.warning('物流追踪号不能超过 64 个字符')
+  const carrier = selectedCreateCarrier.value
+  if (!carrier) {
+    message.warning('请选择当前可用的承运商')
     return false
   }
-  if (createForm.note.trim().length > 200) {
-    message.warning('运单备注不能超过 200 个字符')
+  if (createForm.trackingNo.length > 64) {
+    message.warning('物流追踪号原始输入最多为 64 个字符（含首尾空格）')
+    return false
+  }
+  if (carrier.requires_tracking_no && !createForm.trackingNo.trim()) {
+    message.warning('该承运商要求填写物流追踪号，去除首尾空格后必须保留 1–64 个字符')
+    return false
+  }
+  if (!carrier.requires_tracking_no && createForm.trackingNo.trim()) {
+    message.warning('该承运商的物流追踪号将在生成面单后自动填入，请清空追踪号')
+    return false
+  }
+  if (createForm.note.length > 200) {
+    message.warning('运单备注原始输入最多为 200 个字符（含首尾空格）')
     return false
   }
   if (createForm.allocations.length === 0 || createForm.allocations.length > 50) {
@@ -486,31 +570,53 @@ function validateCreateForm(): boolean {
     message.warning('同一订单商品行不能重复选择')
     return false
   }
+  if (createForm.allocations.some(allocation => !availableOrderItems.value.some(item => (
+    item.id === allocation.orderItemId && item.remaining_quantity === allocation.quantity
+  )))) {
+    message.warning('必须选择该订单的待发商品行，并完整分配该行全部待发数量')
+    return false
+  }
   return true
 }
 
 async function submitCreate() {
   const order = orderDetail.value
-  if (!createOpen.value || creating.value || !order || !validateCreateForm()) return
+  const carrier = selectedCreateCarrier.value
+  if (!createOpen.value || creating.value || !order || createRestriction.value || !validateCreateForm() || !carrier) return
 
+  const version = createVersion
   creating.value = true
   try {
+    const options = await api.orderOptions(order.order_no)
+    if (version !== createVersion) return
+    createOptions.value = options
+    if (!options.can_create || options.carriers.length === 0) {
+      createRestriction.value = options.block_reason || '当前订单不可创建运单'
+      return
+    }
+    if (!validateCreateForm()) return
+    const currentCarrier = selectedCreateCarrier.value
+    if (!currentCarrier) return
     const result = await api.create(order.order_no, {
-      carrier_code: createForm.carrier,
+      carrier_code: currentCarrier.carrier_code,
       tracking_no: createForm.trackingNo.trim() || undefined,
       order_item_ids: createForm.allocations.map(allocation => allocation.orderItemId as number),
       quantities: createForm.allocations.map(allocation => allocation.quantity as number),
       note: createForm.note.trim() || undefined,
     })
+    if (version !== createVersion) return
     updateSelectedShipment(result)
-    createOpen.value = false
-    resetCreateForm()
-    message.success(`运单 ${result.shipment.shipment_no} 已创建`)
+    closeCreate()
+    if (result.shipment.status === 'LABEL_PENDING') {
+      message.info(`运单 ${result.shipment.shipment_no} 已提交，等待生成面单`)
+    } else {
+      message.success(`运单 ${result.shipment.shipment_no} 已创建`)
+    }
     await loadShipments()
   } catch (error) {
-    message.error(`创建运单失败：${errorMessage(error)}`)
+    if (version === createVersion) message.error(`创建运单失败：${errorMessage(error)}`)
   } finally {
-    creating.value = false
+    if (version === createVersion) creating.value = false
   }
 }
 
@@ -522,9 +628,14 @@ async function openDetail(shipment: AdminShipment) {
   selectedShipment.value = shipment
   detailOpen.value = true
   detailLoading.value = true
+  recovery.value = null
+  recoveryError.value = ''
   try {
     const detail = await api.get(shipmentNo)
-    if (isCurrent()) selectedShipment.value = detail
+    if (isCurrent()) {
+      selectedShipment.value = detail
+      void loadRecovery(detail)
+    }
   } catch (error) {
     if (isCurrent()) message.error(`加载运单详情失败：${errorMessage(error)}`)
   } finally {
@@ -532,7 +643,35 @@ async function openDetail(shipment: AdminShipment) {
   }
 }
 
-function openAction(type: ShipmentAction, shipment: AdminShipment) {
+async function loadRecovery(shipment: AdminShipment) {
+  if (!hasRecoveryTask(shipment)) {
+    recovery.value = null
+    recoveryError.value = ''
+    recoveryLoading.value = false
+    return
+  }
+  const version = ++recoveryVersion
+  const shipmentNo = shipment.shipment.shipment_no
+  recoveryLoading.value = true
+  recovery.value = null
+  recoveryError.value = ''
+  try {
+    const result = await api.recovery(shipmentNo)
+    if (version === recoveryVersion && (
+      selectedShipment.value?.shipment.shipment_no === shipmentNo
+      || actionShipment.value?.shipment.shipment_no === shipmentNo
+    )) recovery.value = result
+  } catch (error) {
+    if (version === recoveryVersion && (
+      selectedShipment.value?.shipment.shipment_no === shipmentNo
+      || actionShipment.value?.shipment.shipment_no === shipmentNo
+    )) recoveryError.value = errorMessage(error)
+  } finally {
+    if (version === recoveryVersion) recoveryLoading.value = false
+  }
+}
+
+async function openAction(type: ShipmentAction, shipment: AdminShipment) {
   const validationMessage = actionValidationMessage(type, shipment)
   if (validationMessage) {
     message.warning(validationMessage)
@@ -543,28 +682,56 @@ function openAction(type: ShipmentAction, shipment: AdminShipment) {
   actionForm.note = shipment.note ?? ''
   actionForm.reason = ''
   actionForm.occurredAt = null
+  dispatchRestriction.value = ''
   actionOpen.value = true
+  const version = ++actionVersion
+  if (type === 'dispatch') {
+    dispatchOptionsLoading.value = true
+    try {
+      const options = await api.orderOptions(shipment.shipment.order_no)
+      if (version !== actionVersion || actionShipment.value?.shipment.shipment_no !== shipment.shipment.shipment_no) return
+      if (!options.can_dispatch) dispatchRestriction.value = options.block_reason || '当前订单不允许发货'
+    } catch (error) {
+      if (version === actionVersion) dispatchRestriction.value = `无法核实发货条件：${errorMessage(error)}`
+    } finally {
+      if (version === actionVersion) dispatchOptionsLoading.value = false
+    }
+  } else if (type === 'recovery') {
+    await loadRecovery(shipment)
+    if (version !== actionVersion || actionShipment.value?.shipment.shipment_no !== shipment.shipment.shipment_no) return
+    if (!recovery.value?.retryable) {
+      message.warning(recovery.value ? recoveryStatusMessage(recovery.value) : `无法核实重试条件：${recoveryError.value || '任务状态未知'}`)
+      closeAction()
+    }
+  }
 }
 
 function closeAction() {
-  if (actionLoading.value) return
+  ++actionVersion
   actionOpen.value = false
+  actionLoading.value = false
+  dispatchOptionsLoading.value = false
   actionShipment.value = null
+  dispatchRestriction.value = ''
   actionForm.note = ''
   actionForm.reason = ''
   actionForm.occurredAt = null
 }
 
 function validateActionForm(): boolean {
-  if (actionType.value === 'dispatch' && actionForm.note.trim().length > 200) {
-    message.warning('运单备注去除首尾空格后最多为 200 个字符')
+  if (actionType.value === 'dispatch' && actionForm.note.length > 200) {
+    message.warning('运单备注原始输入最多为 200 个字符（含首尾空格）')
     return false
   }
-  if (actionType.value === 'cancel' || actionType.value === 'delivered') {
-    const reasonLabel = actionType.value === 'cancel' ? '取消原因' : '签收原因'
+  if (actionType.value === 'cancel' || actionType.value === 'delivered' || actionType.value === 'recovery') {
+    const reasonLabel = actionReasonLabel.value
     const reasonLength = actionForm.reason.trim().length
     if (reasonLength < 1 || reasonLength > 200) {
       message.warning(`${reasonLabel}去除首尾空格后必须为 1–200 个字符`)
+      return false
+    }
+    if (actionForm.reason.length > 200) {
+      message.warning(`${reasonLabel}原始输入最多为 200 个字符（含首尾空格）`)
       return false
     }
   }
@@ -584,21 +751,35 @@ function validateActionForm(): boolean {
 
 async function submitAction() {
   const shipment = actionShipment.value
-  if (!shipment || actionLoading.value || !validateActionForm()) return
+  if (!shipment || actionLoading.value || dispatchOptionsLoading.value || recoveryLoading.value || dispatchRestriction.value || !validateActionForm()) return
 
+  const version = actionVersion
   actionLoading.value = true
   try {
     const latest = await api.get(shipment.shipment.shipment_no)
-    updateSelectedShipment(latest)
+    if (version !== actionVersion || actionShipment.value?.shipment.shipment_no !== shipment.shipment.shipment_no) return
     actionShipment.value = latest
     const validationMessage = actionValidationMessage(actionType.value, latest)
+    if (actionType.value === 'dispatch') {
+      const options = await api.orderOptions(latest.shipment.order_no)
+      if (version !== actionVersion || actionShipment.value?.shipment.shipment_no !== shipment.shipment.shipment_no) return
+      if (!options.can_dispatch) {
+        dispatchRestriction.value = options.block_reason || '当前订单不允许发货'
+        return
+      }
+    }
+    if (actionType.value === 'recovery') {
+      const options = await api.recovery(latest.shipment.shipment_no)
+      if (version !== actionVersion || actionShipment.value?.shipment.shipment_no !== shipment.shipment.shipment_no) return
+      recovery.value = options
+      if (!options.retryable) {
+        message.warning(recoveryStatusMessage(options))
+        return
+      }
+    }
     if (validationMessage) {
       message.warning(validationMessage)
-      actionOpen.value = false
-      actionShipment.value = null
-      actionForm.note = ''
-      actionForm.reason = ''
-      actionForm.occurredAt = null
+      closeAction()
       return
     }
     if (!validateActionForm()) return
@@ -610,23 +791,87 @@ async function submitAction() {
       })
     } else if (actionType.value === 'cancel') {
       result = await api.cancel(latest.shipment.shipment_no, { reason: actionForm.reason.trim() })
-    } else {
+    } else if (actionType.value === 'delivered') {
       result = await api.markDelivered(latest.shipment.shipment_no, {
-        occurred_at: actionForm.occurredAt ? new Date(actionForm.occurredAt).toISOString() : undefined,
+        occurred_at: latest.shipment.shipped_at && actionForm.occurredAt
+          ? new Date(actionForm.occurredAt).toISOString()
+          : undefined,
         reason: actionForm.reason.trim(),
       })
+    } else {
+      const reason = actionForm.reason.trim()
+      const retryResult = await api.retryRecovery(latest.shipment.shipment_no, { reason })
+      recovery.value = retryResult
+      closeAction()
+      await loadShipments()
+      if (detailOpen.value) {
+        const refreshed = shipments.value.find(item => item.shipment.shipment_no === shipment.shipment.shipment_no)
+        if (refreshed) await openDetail(refreshed)
+      }
+      message.info(`运单 ${shipment.shipment.shipment_no} 的${recoveryStatusMessage(retryResult)}`)
+      return
     }
+    if (version !== actionVersion) return
     updateSelectedShipment(result)
-    actionOpen.value = false
-    actionShipment.value = null
-    message.success(`运单 ${result.shipment.shipment_no} 已${actionTitle.value}`)
+    const title = actionTitle.value
+    closeAction()
+    message.success(`运单 ${result.shipment.shipment_no} 已${title}`)
     await loadShipments()
   } catch (error) {
-    message.error(`${actionTitle.value}失败：${errorMessage(error)}`)
+    if (version === actionVersion) message.error(`${actionTitle.value}失败：${errorMessage(error)}`)
   } finally {
-    actionLoading.value = false
+    if (version === actionVersion) actionLoading.value = false
   }
 }
+
+async function copyShippingAddress(address: OrderDetail['shipping_address']) {
+  const lines = [
+    address.name,
+    address.company,
+    address.phone,
+    [address.country, address.state_or_province, address.city, address.district, address.address1, address.address2, address.postal_code]
+      .filter(Boolean).join(' '),
+    address.delivery_instructions,
+  ].filter(Boolean)
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(lines.join('\n'))
+    } else {
+      const textarea = document.createElement('textarea')
+      textarea.value = lines.join('\n')
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      if (!document.execCommand('copy')) throw new Error('浏览器未允许复制')
+      textarea.remove()
+    }
+    message.success('完整收货信息已复制')
+  } catch (error) {
+    message.error(`复制收货信息失败：${errorMessage(error)}`)
+  }
+}
+
+watch(routeOrderNo, (value) => {
+  if ((value || undefined) === submittedCriteria.value.order_no) return
+  orderNo.value = value
+  trackingNoFilter.value = ''
+  statusFilter.value = null
+  carrierFilter.value = null
+  hasErrorFilter.value = null
+  closeCreate()
+  closeAction()
+  detailOpen.value = false
+  void applyCriteria({ order_no: value || undefined })
+})
+
+onScopeDispose(() => {
+  ++listVersion
+  ++detailVersion
+  ++createVersion
+  ++actionVersion
+  ++recoveryVersion
+})
 
 function openExternalUrl(url: string | null) {
   if (url) window.open(url, '_blank', 'noopener,noreferrer')
@@ -713,6 +958,15 @@ const columns: DataTableColumns<AdminShipment> = [
       h(
         NButton,
         {
+          size: 'small', tertiary: true,
+          disabled: !hasRecoveryTask(row),
+          onClick: () => openAction('recovery', row),
+        },
+        { default: () => '恢复任务' },
+      ),
+      h(
+        NButton,
+        {
           size: 'small',
           tertiary: true,
           type: 'warning',
@@ -763,7 +1017,7 @@ onMounted(() => {
         </div>
         <NSpace>
           <NButton :loading="loading" @click="loadShipments">刷新</NButton>
-          <NButton type="primary" :loading="orderLoading" :disabled="loading || !orderNo.trim()" @click="openCreate">
+          <NButton type="primary" :loading="orderLoading" :disabled="loading || !submittedCriteria.order_no" @click="openCreate">
             创建运单
           </NButton>
         </NSpace>
@@ -801,6 +1055,7 @@ onMounted(() => {
             <NSelect v-model:value="hasErrorFilter" :options="errorOptions" clearable placeholder="全部" />
           </NFormItemGi>
         </NGrid>
+        <NText v-if="submittedCriteria.order_no" depth="3">列表按已查询订单 {{ submittedCriteria.order_no }} 筛选，创建运单也将使用此订单。</NText>
         <NSpace justify="end">
           <NButton :disabled="loading" @click="resetSearch">重置</NButton>
           <NButton type="primary" :loading="loading" @click="searchShipments">查询</NButton>
@@ -809,7 +1064,7 @@ onMounted(() => {
 
       <NGrid cols="1 s:2 m:4" :x-gap="12" :y-gap="12" responsive="screen">
         <NGridItem>
-          <NCard size="small" :bordered="false"><NStatistic label="运单数量" :value="shipmentSummary.total" /></NCard>
+          <NCard size="small" :bordered="false"><NStatistic label="匹配运单总数" :value="shipmentSummary.total" /></NCard>
         </NGridItem>
         <NGridItem>
           <NCard size="small" :bordered="false"><NStatistic label="待发货" :value="shipmentSummary.readyToDispatch" /></NCard>
@@ -821,6 +1076,7 @@ onMounted(() => {
           <NCard size="small" :bordered="false"><NStatistic label="已签收" :value="shipmentSummary.delivered" /></NCard>
         </NGridItem>
       </NGrid>
+      <NText depth="3" class="page-only-hint">下方状态数量仅统计当前页，匹配总数使用服务器分页结果。</NText>
 
       <NCard size="small" :bordered="false">
         <template #header>
@@ -883,8 +1139,23 @@ onMounted(() => {
               <NDescriptionsItem label="签收时间">{{ formatDate(selected.delivered_at) }}</NDescriptionsItem>
               <NDescriptionsItem label="创建人">{{ selectedShipment.created_by_username }}</NDescriptionsItem>
               <NDescriptionsItem label="连续同步失败">{{ selectedShipment.consecutive_track_failures }}</NDescriptionsItem>
-              <NDescriptionsItem label="运单备注" :span="2">{{ selectedShipment.note ?? '-' }}</NDescriptionsItem>
+            <NDescriptionsItem label="运单备注" :span="2">{{ selectedShipment.note ?? '-' }}</NDescriptionsItem>
             </NDescriptions>
+
+            <NAlert v-if="recoveryLoading" type="info" :bordered="false">正在读取物流任务状态…</NAlert>
+            <NAlert v-else-if="recoveryError" type="warning" :bordered="false">无法读取恢复状态：{{ recoveryError }}</NAlert>
+            <NDescriptions v-else-if="recovery" label-placement="top" bordered :column="2" size="small">
+              <NDescriptionsItem label="任务类型">{{ recovery.task_type || '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="任务状态">{{ recovery.task_status || '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="最近错误">{{ recovery.last_error_code || '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="可重试">{{ recovery.retryable ? '可以' : '当前不可重试' }}</NDescriptionsItem>
+            </NDescriptions>
+            <NAlert v-if="recovery && isRecoveryPending(recovery.task_status)" type="info" :bordered="false">
+              物流任务已提交，当前仍在后台处理中。请稍后刷新任务状态。
+            </NAlert>
+            <NAlert v-else-if="recovery?.task_status?.toUpperCase() === 'CANCELLED'" type="warning" :bordered="false">
+              物流任务已取消，未继续执行。
+            </NAlert>
 
             <NSpace v-if="selected.tracking_url || selectedShipment.carrier_label_url">
               <NButton v-if="selected.tracking_url" @click="openExternalUrl(selected.tracking_url)">查看追踪</NButton>
@@ -985,9 +1256,17 @@ onMounted(() => {
             <NButton
               v-if="selectedShipment && canDispatch(selectedShipment)"
               type="primary"
+              :disabled="dispatchOptionsLoading || Boolean(dispatchRestriction)"
               @click="openAction('dispatch', selectedShipment)"
             >
               确认发货
+            </NButton>
+            <NButton
+              v-if="selectedShipment && hasRecoveryTask(selectedShipment)"
+              :disabled="recoveryLoading || recovery?.retryable === false"
+              @click="openAction('recovery', selectedShipment)"
+            >
+              恢复任务
             </NButton>
             <NButton
               v-if="selectedShipment && canMarkDelivered(selectedShipment)"
@@ -1016,10 +1295,27 @@ onMounted(() => {
       :mask-closable="!creating"
       :closable="!creating"
     >
+      <div v-if="orderDetail" class="shipping-address">
+        <div class="section-heading">
+          <NText strong>收货地址</NText>
+          <NButton size="small" @click="copyShippingAddress(orderDetail.shipping_address)">复制完整信息</NButton>
+        </div>
+        <NDescriptions label-placement="top" bordered :column="2" size="small">
+          <NDescriptionsItem label="收件人">{{ orderDetail.shipping_address.name }}</NDescriptionsItem>
+          <NDescriptionsItem label="联系电话">{{ orderDetail.shipping_address.phone }}</NDescriptionsItem>
+          <NDescriptionsItem label="公司">{{ orderDetail.shipping_address.company || '-' }}</NDescriptionsItem>
+          <NDescriptionsItem label="邮政编码">{{ orderDetail.shipping_address.postal_code || '-' }}</NDescriptionsItem>
+          <NDescriptionsItem label="完整地址" :span="2">
+            {{ [orderDetail.shipping_address.country, orderDetail.shipping_address.state_or_province, orderDetail.shipping_address.city, orderDetail.shipping_address.district, orderDetail.shipping_address.address1, orderDetail.shipping_address.address2, orderDetail.shipping_address.postal_code].filter(Boolean).join(' ') }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="配送说明" :span="2">{{ orderDetail.shipping_address.delivery_instructions || '-' }}</NDescriptionsItem>
+        </NDescriptions>
+      </div>
       <NForm label-placement="top">
         <NGrid cols="1 s:2" :x-gap="12" responsive="screen">
           <NFormItemGi label="承运商">
-            <NSelect v-model:value="createForm.carrier" :options="CARRIER_OPTIONS" :disabled="creating" />
+            <NSelect v-model:value="createForm.carrier" :options="createCarrierOptions" :disabled="creating" />
+            <small class="field-hint">仅显示服务器确认当前订单可用的承运商。</small>
           </NFormItemGi>
           <NFormItemGi label="物流追踪号">
             <NInput
@@ -1027,8 +1323,11 @@ onMounted(() => {
               maxlength="64"
               show-count
               :disabled="creating"
-              placeholder="可选"
+              :placeholder="selectedCreateCarrier?.requires_tracking_no ? '必填，去除首尾空格后仍需有内容' : '远程面单将自动填入'"
             />
+            <small class="field-hint">
+              {{ selectedCreateCarrier?.requires_tracking_no ? '该承运商要求填写追踪号，原始输入最多 64 个字符。' : '当前承运商不接受预填追踪号。' }}
+            </small>
           </NFormItemGi>
         </NGrid>
         <NFormItem label="运单备注">
@@ -1097,6 +1396,7 @@ onMounted(() => {
           <NButton type="primary" :loading="creating" @click="submitCreate">创建运单</NButton>
         </NSpace>
       </template>
+      <NAlert v-if="createRestriction" type="warning" :bordered="false">{{ createRestriction }}</NAlert>
     </NModal>
 
     <NModal
@@ -1112,6 +1412,15 @@ onMounted(() => {
           <NDescriptionsItem label="运单号">{{ actionShipment.shipment.shipment_no }}</NDescriptionsItem>
           <NDescriptionsItem label="当前状态">{{ statusLabel(actionShipment.shipment.status) }}</NDescriptionsItem>
         </NDescriptions>
+        <NAlert v-if="actionType === 'dispatch' && dispatchRestriction" type="warning" :bordered="false">
+          {{ dispatchRestriction }}
+        </NAlert>
+        <NAlert v-if="actionType === 'recovery' && recoveryLoading" type="info" :bordered="false">
+          正在读取物流任务状态，确认可重试后才会提交。
+        </NAlert>
+        <NAlert v-if="actionType === 'recovery' && recovery && !recovery.retryable" type="warning" :bordered="false">
+          {{ recoveryStatusMessage(recovery) }}
+        </NAlert>
         <NForm label-placement="top">
           <NFormItem v-if="actionType === 'dispatch'" label="运单备注">
             <div class="field-with-hint">
@@ -1127,7 +1436,7 @@ onMounted(() => {
               <small class="field-hint">可选，去除首尾空格后最多为 200 个字符。</small>
             </div>
           </NFormItem>
-          <NFormItem v-else :label="actionType === 'cancel' ? '取消原因' : '签收原因'" required>
+          <NFormItem v-else :label="actionReasonLabel" required>
             <div class="field-with-hint">
               <NInput
                 v-model:value="actionForm.reason"
@@ -1136,14 +1445,14 @@ onMounted(() => {
                 show-count
                 :autosize="{ minRows: 3, maxRows: 5 }"
                 :disabled="actionLoading"
-                :placeholder="actionType === 'cancel' ? '请输入取消原因' : '请输入签收原因'"
+                :placeholder="`请输入${actionReasonLabel}`"
               />
               <small class="field-hint">
-                {{ actionType === 'cancel' ? '取消原因' : '签收原因' }}必填，去除首尾空格后必须为 1–200 个字符。
+                {{ actionReasonLabel }}必填，去除首尾空格后必须为 1–200 个字符，原始输入最多 200 个字符。
               </small>
             </div>
           </NFormItem>
-          <NFormItem v-if="actionType === 'delivered'" label="签收时间">
+          <NFormItem v-if="actionType === 'delivered' && canSetDeliveryTime" label="签收时间">
             <div class="field-with-hint">
               <NDatePicker
                 v-model:value="actionForm.occurredAt"
@@ -1152,16 +1461,17 @@ onMounted(() => {
                 :disabled="actionLoading"
                 style="width: 100%"
               />
-              <small class="field-hint">可选；不填写时使用当前时间。不得早于发货时间，也不得晚于当前时间 5 分钟以上。</small>
+              <small class="field-hint">可选，不填写时使用当前时间。不得早于发货时间，也不得晚于当前时间 5 分钟以上。</small>
             </div>
           </NFormItem>
+          <NText v-if="actionType === 'delivered' && !canSetDeliveryTime" depth="3">该运单尚无发货时间，系统将使用当前时间记录签收。</NText>
         </NForm>
       </NSpace>
 
       <template #footer>
         <NSpace justify="end">
-          <NButton :disabled="actionLoading" @click="closeAction">取消</NButton>
-          <NButton :type="actionType === 'cancel' ? 'error' : 'primary'" :loading="actionLoading" @click="submitAction">
+          <NButton :disabled="actionLoading" @click="() => closeAction()">取消</NButton>
+          <NButton :type="actionType === 'cancel' ? 'error' : 'primary'" :loading="actionLoading" :disabled="recoveryLoading || dispatchOptionsLoading || Boolean(dispatchRestriction)" @click="submitAction">
             确认{{ actionTitle }}
           </NButton>
         </NSpace>

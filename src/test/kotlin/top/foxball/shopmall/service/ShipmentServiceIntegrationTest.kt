@@ -34,16 +34,20 @@ import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.Role
+import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.ShipmentTrack
 import top.foxball.shopmall.entity.jdbc.StripeWebhookEvent
 import top.foxball.shopmall.entity.jdbc.TrackSource
 import top.foxball.shopmall.entity.jdbc.User
+import top.foxball.shopmall.config.LogisticsProperties
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.handler.ShipmentAllocationConflictException
 import top.foxball.shopmall.handler.ShipmentNotFoundException
 import top.foxball.shopmall.handler.ShipmentStatusException
+import top.foxball.shopmall.handler.TrackingNumberConflictException
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.logistics.CancelLabelRequest
 import top.foxball.shopmall.logistics.CancelLabelResult
 import top.foxball.shopmall.logistics.Carrier
@@ -64,6 +68,7 @@ import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.PaymentInventoryService
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
+import top.foxball.shopmall.service.impl.ShipmentOutboxMarkers
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.math.BigDecimal
 import java.time.Instant
@@ -105,6 +110,7 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
     private val productRepository: ProductRepository,
     private val variantRepository: ProductVariantRepository,
     private val paymentInventory: PaymentInventoryService,
+    private val logisticsProperties: LogisticsProperties,
     private val jdbcTemplate: JdbcTemplate,
     transactionManager: PlatformTransactionManager,
 ) {
@@ -126,34 +132,43 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             fixture.orderNo, CarrierCode.MANUAL, "TRACK-DISPUTE", listOf(fixture.orderItemId), listOf(1),
             null, fixture.adminId, "create-dispute-shipment",
         ).shipment
+        val shipmentId = requireNotNull(shipment.id)
+        stubTrackingInsert(shipmentId)
         val received = stripeWebhookEventRepository.saveAndFlush(
-            top.foxball.shopmall.entity.jdbc.StripeWebhookEvent(
+            StripeWebhookEvent(
                 eventId = "evt_dispute_shipping", eventType = "charge.dispute.created",
                 paymentIntentId = order.paymentIntentId,
             ),
         )
-        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+        val dispatchBlocked = assertFailsWith<OrderStatusException> {
             shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
         }
-        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+        val deliveryBlocked = assertFailsWith<OrderStatusException> {
             shipmentService.markManualDelivered(
                 shipment.shipmentNo, null, "parcel received", fixture.adminId, "deliver-dispute",
             )
         }
-        received.processedAt = java.time.LocalDateTime.of(2026, 11, 22, 12, 0)
+        assertTrue(dispatchBlocked.message.orEmpty().contains("Stripe 支付争议"))
+        assertEquals(dispatchBlocked.message, deliveryBlocked.message)
+        assertEquals(ShipmentStatus.LABEL_CREATED, shipmentRepository.findById(shipmentId).orElseThrow().status)
+        assertEquals(OrderStatus.PAID, orderRepository.findStatusById(fixture.orderId))
+
+        received.processedAt = LocalDateTime.of(2026, 11, 22, 12, 0)
         stripeWebhookEventRepository.saveAndFlush(received)
         val review = outboxEventRepository.saveAndFlush(
-            top.foxball.shopmall.entity.jdbc.OutboxEvent(
+            OutboxEvent(
                 aggregateType = "ORDER", aggregateId = fixture.orderId, eventType = "PAYMENT_DISPUTE",
-                status = top.foxball.shopmall.entity.jdbc.OutboxEvent.Status.NEEDS_REPLAY,
+                status = OutboxEvent.Status.NEEDS_REPLAY,
             ),
         )
-        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+        val reviewBlocked = assertFailsWith<OrderStatusException> {
             shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
         }
-        review.status = top.foxball.shopmall.entity.jdbc.OutboxEvent.Status.ACKNOWLEDGED
+        assertEquals(dispatchBlocked.message, reviewBlocked.message)
+        review.status = OutboxEvent.Status.ACKNOWLEDGED
         outboxEventRepository.saveAndFlush(review)
-        shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
+        val dispatched = shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-dispute")
+        assertEquals(ShipmentStatus.IN_TRANSIT, dispatched.shipment.status)
         assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
     }
 
@@ -230,7 +245,10 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         }
         orderRepository.saveAndFlush(order)
 
-        assertFailsWith<ShipmentStatusException> {
+        val options = shipmentService.shipmentOptions(fixture.orderNo, fixture.adminId)
+        assertFalse(options.canCreate)
+        assertFalse(options.canDispatch)
+        val dispatchError = assertFailsWith<ShipmentStatusException> {
             shipmentService.dispatchShipment(
                 shipmentNo = created.shipment.shipmentNo,
                 note = null,
@@ -238,7 +256,7 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
                 idempotencyKey = "dispatch-refunded-shipment",
             )
         }
-        assertFailsWith<top.foxball.shopmall.handler.OrderStatusException> {
+        val createError = assertFailsWith<OrderStatusException> {
             shipmentService.createShipment(
                 orderNo = fixture.orderNo,
                 carrierCode = CarrierCode.MANUAL,
@@ -250,6 +268,8 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
                 idempotencyKey = "create-refunded-shipment-2",
             )
         }
+        assertEquals(options.blockReason, dispatchError.message)
+        assertEquals(options.blockReason, createError.message)
         assertEquals(
             ShipmentStatus.LABEL_CREATED,
             shipmentRepository.findById(requireNotNull(created.shipment.id)).orElseThrow().status,
@@ -484,6 +504,344 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         assertEquals(2, shipmentRepository.findAllByOrderIdOrderByCreatedAtAsc(fixture.orderId).size)
     }
 
+    @Test
+    fun `historical shipped order without shipment detail cannot create a second parcel`() {
+        val fixture = createFixture("historical-shipped")
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        order.status = OrderStatus.SHIPPED
+        order.shippedAt = Instant.parse("2024-04-12T10:00:00Z")
+        orderRepository.saveAndFlush(order)
+
+        val options = shipmentService.shipmentOptions(fixture.orderNo, fixture.adminId)
+        assertEquals(false, options.canCreate)
+        assertTrue(options.canDispatch)
+        assertEquals("订单已有历史发货记录，不能重复创建运单", options.blockReason)
+        assertTrue(orderRepository.findFulfillmentPendingIds(listOf(fixture.orderId)).isEmpty())
+        assertFailsWith<ForbiddenException> { shipmentService.shipmentOptions(fixture.orderNo, order.customerId) }
+        val failure = assertFailsWith<OrderStatusException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "TRACK-HISTORICAL-SHIPMENT",
+                listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "historical-create",
+            )
+        }
+        assertEquals(options.blockReason, failure.message)
+        assertEquals(0L, shipmentRepository.countByOrderId(fixture.orderId))
+    }
+
+    @Test
+    fun `existing shipment still dispatches when only the order records historical shipping`() {
+        val fixture = createFixture("historical-existing")
+        val parcel = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-HISTORICAL-EXISTING",
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "historical-existing-create",
+        ).shipment
+        val order = orderRepository.findById(fixture.orderId).orElseThrow()
+        order.status = OrderStatus.SHIPPED
+        orderRepository.saveAndFlush(order)
+        val options = shipmentService.shipmentOptions(fixture.orderNo, fixture.adminId)
+        assertFalse(options.canCreate)
+        assertTrue(options.canDispatch)
+
+        val dispatched = shipmentService.dispatchShipment(
+            parcel.shipmentNo, null, fixture.adminId, "historical-existing-dispatch",
+        )
+        assertEquals(ShipmentStatus.IN_TRANSIT, dispatched.shipment.status)
+    }
+
+    @Test
+    fun `cancelled shipment tracking number remains reserved after reissue`() {
+        val fixture = createFixture("tracking-reissue")
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "  case-track-1  ",
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "tracking-first",
+        ).shipment
+        shipmentService.cancelShipment(
+            shipment.shipmentNo, "tracking correction", fixture.adminId, "tracking-cancel",
+        )
+
+        assertFailsWith<TrackingNumberConflictException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "CASE-TRACK-1",
+                listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "tracking-reissue-same",
+            )
+        }
+        val reissued = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "CASE-TRACK-2",
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "tracking-reissue-new",
+        )
+        assertEquals(ShipmentStatus.LABEL_CREATED, reissued.shipment.status)
+    }
+
+    @Test
+    fun `shipment creation enforces carrier tracking rules and full line quantities`() {
+        val fixture = createFixture("shipment-constraints", quantity = 2)
+        val carrier = mock(Carrier::class.java)
+        `when`(carrier.capabilities).thenReturn(CarrierCapabilities(remoteLabel = true, webhook = false, polling = false))
+        doReturn(carrier).`when`(carrierRegistry).find(CarrierCode.FOUR_PX)
+        val options = shipmentService.shipmentOptions(fixture.orderNo, fixture.adminId)
+        assertTrue(options.canCreate)
+        assertTrue(options.canDispatch)
+        assertNull(options.blockReason)
+        assertEquals(
+            listOf(ShipmentCarrierOption(CarrierCode.MANUAL, true), ShipmentCarrierOption(CarrierCode.FOUR_PX, false)),
+            options.carriers,
+        )
+
+        assertFailsWith<ParamErrorException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "  ", listOf(fixture.orderItemId), listOf(2),
+                null, fixture.adminId, "constraints-manual",
+            )
+        }
+        assertFailsWith<ParamErrorException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.FOUR_PX, "PREASSIGNED", listOf(fixture.orderItemId), listOf(2),
+                null, fixture.adminId, "constraints-remote",
+            )
+        }
+        assertFailsWith<ParamErrorException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "ß".repeat(33), listOf(fixture.orderItemId), listOf(2),
+                null, fixture.adminId, "constraints-normalized-length",
+            )
+        }
+        assertFailsWith<ParamErrorException> {
+            shipmentService.createShipment(
+                fixture.orderNo, CarrierCode.MANUAL, "TRACK-PARTIAL", listOf(fixture.orderItemId), listOf(1),
+                null, fixture.adminId, "constraints-quantity",
+            )
+        }
+    }
+
+    @Test
+    fun `manual signing rejects ignored occurred_at for a label without shipped time`() {
+        val fixture = createFixture("manual-signing-time")
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-MANUAL-SIGNING-TIME",
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "manual-signing-time-create",
+        ).shipment
+        stubTrackingInsert(requireNotNull(shipment.id))
+
+        val error = assertFailsWith<ParamErrorException> {
+            shipmentService.markManualDelivered(
+                shipment.shipmentNo,
+                Instant.parse("2024-04-12T10:00:00Z"),
+                "historical handoff cannot be inferred",
+                fixture.adminId,
+                "manual-signing-time-rejected",
+            )
+        }
+        assertEquals("尚未记录发货时间的运单只能按当前时间签收，请省略 occurred_at", error.message)
+
+        val dispatched = shipmentService.dispatchShipment(
+            shipment.shipmentNo, null, fixture.adminId, "manual-signing-time-dispatch",
+        ).shipment
+        val deliveredAt = requireNotNull(dispatched.shippedAt).plusSeconds(1)
+        val delivered = shipmentService.markManualDelivered(
+            shipment.shipmentNo, deliveredAt, "historic delivery confirmation", fixture.adminId,
+            "manual-signing-time-valid",
+        )
+        assertEquals(ShipmentStatus.DELIVERED, delivered.shipment.status)
+        assertEquals(deliveredAt, delivered.shipment.deliveredAt)
+        assertTrue(deliveredAt.isAfter(requireNotNull(dispatched.shippedAt)))
+    }
+
+    @Test
+    fun `manual signing without occurred_at records current time for a historical label`() {
+        val fixture = createFixture("manual-signing-current")
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-MANUAL-SIGNING-CURRENT",
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "manual-signing-current-create",
+        ).shipment
+        stubTrackingInsert(requireNotNull(shipment.id))
+        val before = Instant.now()
+
+        val delivered = shipmentService.markManualDelivered(
+            shipment.shipmentNo, null, "signed at the warehouse", fixture.adminId,
+            "manual-signing-current-deliver",
+        )
+
+        assertEquals(ShipmentStatus.DELIVERED, delivered.shipment.status)
+        assertNotNull(delivered.shipment.deliveredAt)
+        assertTrue(delivered.shipment.deliveredAt!! >= before)
+        assertTrue(delivered.shipment.deliveredAt!! <= Instant.now().plusSeconds(1))
+    }
+
+    @Test
+    fun `unknown webhook retries only while a label outbox task is active`() {
+        val fixture = createFixture("webhook-association")
+        val remoteCarrier = mock(Carrier::class.java)
+        val trackingNo = "UNRELATED-TRACKING-NO"
+        `when`(remoteCarrier.capabilities).thenReturn(CarrierCapabilities(remoteLabel = true, webhook = true, polling = false))
+        `when`(remoteCarrier.normalizeTrackingNo(trackingNo)).thenReturn(trackingNo)
+        doReturn(remoteCarrier).`when`(carrierRegistry).find(CarrierCode.TRACK17)
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.TRACK17, null,
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "webhook-association-create",
+        ).shipment
+        val task = outboxEventRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+            "SHIPMENT", requireNotNull(shipment.id), "SHIPMENT_LABEL_REQUESTED",
+        ) ?: error("label request should create an outbox task")
+        task.status = OutboxEvent.Status.DEAD
+        outboxEventRepository.saveAndFlush(task)
+        val event = TrackingEvent(
+            trackingNo = trackingNo,
+            carrierEventId = "unrelated-webhook",
+            statusCode = "IN_TRANSIT",
+            normalizedStatus = NormalizedTrackingStatus.IN_TRANSIT,
+            location = null,
+            description = null,
+            occurredAt = Instant.parse("2026-08-20T12:00:00Z"),
+            raw = null,
+        )
+
+        for (inactiveStatus in listOf(OutboxEvent.Status.DEAD, OutboxEvent.Status.NEEDS_REPLAY, OutboxEvent.Status.ACKNOWLEDGED)) {
+            task.status = inactiveStatus
+            outboxEventRepository.saveAndFlush(task)
+            shipmentService.handleTrackingEvent(CarrierCode.TRACK17, event, TrackSource.WEBHOOK)
+        }
+
+        task.status = OutboxEvent.Status.SENT
+        outboxEventRepository.saveAndFlush(task)
+        assertFailsWith<TrackingAssociationPendingException> {
+            shipmentService.handleTrackingEvent(
+                CarrierCode.TRACK17,
+                event.copy(carrierEventId = "active-webhook"),
+                TrackSource.WEBHOOK,
+            )
+        }
+        assertTrue(shipmentTrackRepository.findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(requireNotNull(shipment.id)).isEmpty())
+    }
+
+    @Test
+    fun `dispatch schedules the first poll using configured initial delay`() {
+        val fixture = createFixture("poll-initial-delay")
+        val carrier = mock(Carrier::class.java)
+        val trackingNo = "TRACK-POLL-INITIAL-DELAY"
+        `when`(carrier.capabilities).thenReturn(CarrierCapabilities(remoteLabel = true, webhook = false, polling = true))
+        doReturn(carrier).`when`(carrierRegistry).find(CarrierCode.FOUR_PX)
+        doReturn(carrier).`when`(carrierRegistry).require(CarrierCode.FOUR_PX)
+        val created = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.FOUR_PX, null,
+            listOf(fixture.orderItemId), listOf(1), null, fixture.adminId, "poll-initial-delay-create",
+        ).shipment
+        val delaySeconds = 37L
+        val originalDelay = logisticsProperties.pollInitialDelaySeconds
+        logisticsProperties.pollInitialDelaySeconds = delaySeconds
+        try {
+            assertEquals(1, shipmentRepository.markLabelCreated(
+                requireNotNull(created.id), ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED,
+                trackingNo, trackingNo, null, null,
+            ))
+            val beforeDispatch = Instant.now()
+            shipmentService.dispatchShipment(
+                created.shipmentNo, null, fixture.adminId, "poll-initial-delay-dispatch",
+            )
+            val scheduled = shipmentRepository.findById(requireNotNull(created.id)).orElseThrow().nextTrackPollAt
+            assertNotNull(scheduled)
+            assertTrue(scheduled >= beforeDispatch.plusSeconds(delaySeconds))
+            assertTrue(scheduled <= Instant.now().plusSeconds(delaySeconds + 1))
+        } finally {
+            logisticsProperties.pollInitialDelaySeconds = originalDelay
+        }
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    fun `concurrent creates with the same normalized tracking number keep one owner`() {
+        val firstFixture = createFixture("tracking-concurrent-first")
+        val secondFixture = createFixture("tracking-concurrent-second")
+        val start = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val results = listOf(firstFixture, secondFixture).mapIndexed { index, fixture ->
+                executor.submit<Result<ShipmentDetails>> {
+                    start.await(10, SECONDS)
+                    runCatching {
+                        transactions.execute {
+                            shipmentService.createShipment(
+                                fixture.orderNo,
+                                CarrierCode.MANUAL,
+                                "  concurrent-track-owner  ",
+                                listOf(fixture.orderItemId),
+                                listOf(1),
+                                null,
+                                fixture.adminId,
+                                "tracking-concurrent-$index",
+                            )
+                        }
+                    }
+                }
+            }
+            start.countDown()
+            val completed = results.map { it.get(20, SECONDS) }
+            assertEquals(1, completed.count { it.isSuccess })
+            assertEquals(1, completed.count { it.isFailure })
+            assertTrue(completed.single { it.isFailure }.exceptionOrNull() is TrackingNumberConflictException)
+            assertEquals(
+                1,
+                shipmentRepository.findTrackingIdentities(CarrierCode.MANUAL, "CONCURRENT-TRACK-OWNER").size,
+            )
+        } finally {
+            executor.shutdownNow()
+            transactions.executeWithoutResult {
+                val fixtures = listOf(firstFixture, secondFixture)
+                val orderIds = fixtures.map { it.orderId }
+                val shipmentIds = shipmentRepository.findIdsByOrderIdIn(orderIds)
+                if (shipmentIds.isNotEmpty()) {
+                    shipmentIds.forEach(logisticsIdempotencyRepository::deleteAllByShipmentId)
+                    shipmentItemRepository.deleteAllByShipmentIdIn(shipmentIds)
+                    shipmentRepository.deleteAllByIdIn(shipmentIds)
+                }
+                orderItemRepository.deleteAllByOrderIdIn(orderIds)
+                orderRepository.deleteAllByIdIn(orderIds)
+                userRepository.deleteAllById(fixtures.map { it.adminId })
+            }
+        }
+    }
+
+    @Test
+    fun `legacy tracking collisions neither disclose shipments nor apply a callback to either owner`() {
+        val first = createFixture("legacy-tracking-first")
+        val second = createFixture("legacy-tracking-second")
+        val trackingNo = "TRACK-LEGACY-COLLISION"
+        val firstShipment = shipmentService.createShipment(
+            first.orderNo, CarrierCode.MANUAL, trackingNo, listOf(first.orderItemId), listOf(1),
+            null, first.adminId, "legacy-tracking-first",
+        ).shipment
+        val otherOrder = orderRepository.findById(second.orderId).orElseThrow()
+        otherOrder.customerId = 101
+        val otherShipment = shipmentRepository.saveAndFlush(
+            Shipment(
+                shipmentNo = "LEGACY-TRACKING-SECOND",
+                orderId = second.orderId,
+                status = ShipmentStatus.CANCELLED,
+                trackingNo = trackingNo.lowercase(),
+                trackingNoNormalized = trackingNo,
+                shippingAddress = otherOrder.shippingAddress.copySnapshot(),
+                createdBy = second.adminId,
+            ),
+        )
+
+        for (viewer in listOf(100L, 101L, first.adminId)) {
+            assertFailsWith<ShipmentNotFoundException> {
+                shipmentService.trackByTrackingNumber(CarrierCode.MANUAL, trackingNo.lowercase(), viewer)
+            }
+        }
+        assertEquals(firstShipment.id, shipmentService.getCustomer(first.orderNo, firstShipment.shipmentNo, 100L).shipment.id)
+        shipmentService.handleTrackingEvent(
+            CarrierCode.MANUAL,
+            TrackingEvent(
+                trackingNo, "ambiguous-callback", "IN_TRANSIT", NormalizedTrackingStatus.IN_TRANSIT,
+                null, null, Instant.now(), null,
+            ),
+            TrackSource.WEBHOOK,
+        )
+        for (id in listOf(requireNotNull(firstShipment.id), requireNotNull(otherShipment.id))) {
+            assertTrue(shipmentTrackRepository.findAllByShipment_IdOrderByOccurredAtAscCarrierEventIdAsc(id).isEmpty())
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = [true, false])
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -569,7 +927,7 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         "CANCEL_PENDING, SHIPMENT_LABEL_REQUESTED, false",
         "CANCEL_PENDING, SHIPMENT_CANCEL_REQUESTED, true",
     )
-    fun `replaying a pending shipment operation requeues only its exhausted task`(
+    fun `replaying a pending shipment operation leaves its exhausted task for explicit recovery`(
         pendingStatus: ShipmentStatus,
         eventType: String,
         hasTrackingNumber: Boolean,
@@ -617,10 +975,9 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
 
         val task = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType("SHIPMENT", shipmentId, eventType).single()
         assertEquals(exhausted.id, task.id)
-        assertEquals(OutboxEvent.Status.PENDING, task.status)
-        assertEquals(0, task.attempts)
-        assertNull(task.lastErrorCode)
-        assertNotNull(task.nextAttemptAt)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, task.status)
+        assertEquals(3, task.attempts)
+        assertEquals("CarrierException", task.lastErrorCode)
     }
 
     @Test
@@ -717,6 +1074,8 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
 
         shipmentService.reconcileOrderDelivery(fixture.orderId)
         assertEquals(OrderStatus.SHIPPED, orderRepository.findStatusById(fixture.orderId))
+        assertEquals(listOf(fixture.orderId), orderRepository.findFulfillmentPendingIds(listOf(fixture.orderId)))
+        assertTrue(shipmentService.shipmentOptions(fixture.orderNo, fixture.adminId).canCreate)
         val second = shipmentService.createShipment(
             fixture.orderNo, CarrierCode.MANUAL, "TRACK-SPLIT-SECOND", listOf(secondItemId), listOf(1),
             null, fixture.adminId, "create-second",
@@ -1014,6 +1373,72 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `admin error filter includes current exhausted label and void tasks and ignores recovered tasks`() {
+        val fixture = createFixture("admin-async-errors")
+        val adapter = mock(Carrier::class.java)
+        `when`(adapter.capabilities).thenReturn(CarrierCapabilities(remoteLabel = true, webhook = false, polling = false))
+        doReturn(adapter).`when`(carrierRegistry).find(CarrierCode.FOUR_PX)
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.FOUR_PX, null, listOf(fixture.orderItemId), listOf(1),
+            null, fixture.adminId, "create-admin-async-errors",
+        ).shipment
+        val shipmentId = requireNotNull(shipment.id)
+        val labelType = "SHIPMENT_LABEL_REQUESTED"
+        val labelTask = requireNotNull(
+            outboxEventRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+                "SHIPMENT", shipmentId, labelType,
+            ),
+        )
+        val errorQuery = AdminShipmentQuery(orderNo = fixture.orderNo, hasError = true)
+        val okQuery = errorQuery.copy(hasError = false)
+        val assertCurrentError = { expected: Boolean ->
+            assertEquals(
+                if (expected) listOf(shipmentId) else emptyList(),
+                shipmentService.listAdmin(fixture.adminId, errorQuery).content.map { it.shipment.id },
+            )
+            assertEquals(
+                if (expected) emptyList() else listOf(shipmentId),
+                shipmentService.listAdmin(fixture.adminId, okQuery).content.map { it.shipment.id },
+            )
+        }
+
+        labelTask.status = OutboxEvent.Status.DEAD
+        outboxEventRepository.saveAndFlush(labelTask)
+        assertCurrentError(true)
+        val replacementTask = outboxEventRepository.saveAndFlush(
+            OutboxEvent(
+                aggregateType = "SHIPMENT", aggregateId = shipmentId, eventType = labelType,
+                status = OutboxEvent.Status.SENT, lastErrorCode = "${ShipmentOutboxMarkers.LEASE_PREFIX}label-test",
+            ),
+        )
+        assertCurrentError(false)
+
+        val cancelled = shipmentRepository.findById(shipmentId).orElseThrow()
+        cancelled.status = ShipmentStatus.CANCEL_PENDING
+        cancelled.trackingNo = "CANCEL-TASK-NO"
+        cancelled.trackingNoNormalized = "CANCEL-TASK-NO"
+        shipmentRepository.saveAndFlush(cancelled)
+        replacementTask.status = OutboxEvent.Status.DEAD
+        replacementTask.lastErrorCode = "CarrierException"
+        outboxEventRepository.saveAndFlush(replacementTask)
+        assertCurrentError(false)
+        val voidTask = outboxEventRepository.saveAndFlush(
+            OutboxEvent(
+                aggregateType = "SHIPMENT", aggregateId = shipmentId, eventType = "SHIPMENT_CANCEL_REQUESTED",
+                status = OutboxEvent.Status.NEEDS_REPLAY,
+            ),
+        )
+        assertCurrentError(true)
+
+        voidTask.status = OutboxEvent.Status.ACKNOWLEDGED
+        outboxEventRepository.saveAndFlush(voidTask)
+        assertCurrentError(false)
+        cancelled.lastTrackError = "tracking provider unavailable"
+        shipmentRepository.saveAndFlush(cancelled)
+        assertCurrentError(true)
+    }
+
+    @Test
     fun `customer cannot read another customers shipment`() {
         val fixture = createFixture("customer-ownership")
         val created = shipmentService.createShipment(
@@ -1037,6 +1462,27 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             shipmentService.trackByTrackingNumber(CarrierCode.MANUAL, "TRACK-CUSTOMER-MISSING", 101L)
         }
         assertEquals(missing.message, inaccessible.message)
+    }
+
+    private fun stubTrackingInsert(shipmentId: Long) {
+        val fallbackEvent = mock(TrackingEvent::class.java)
+        doAnswer { invocation ->
+            val event = invocation.getArgument<TrackingEvent>(1)
+            shipmentTrackRepository.saveAndFlush(
+                ShipmentTrack(
+                    shipment = shipmentRepository.getReferenceById(shipmentId),
+                    carrierEventId = event.carrierEventId,
+                    statusCode = event.statusCode,
+                    normalizedStatus = event.normalizedStatus,
+                    source = invocation.getArgument<TrackSource>(2),
+                    description = event.description,
+                    occurredAt = event.occurredAt,
+                ),
+            )
+            true
+        }.`when`(shipmentTrackRepository).insertOnConflictDoNothing(
+            eq(shipmentId), any(TrackingEvent::class.java) ?: fallbackEvent, eq(TrackSource.MANUAL) ?: TrackSource.MANUAL,
+        )
     }
 
     private fun seedDelivery(shipmentId: Long, deliveredAt: Instant) {

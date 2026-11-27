@@ -32,6 +32,15 @@ data class CheckoutVariantOptions(
     val attributes: Map<String, String>,
 )
 
+data class CheckoutShippingPolicy(
+    val currency: String = "USD",
+    val method: String = "standard",
+    val fee: BigDecimal = BigDecimal("6.00"),
+    val freeShippingThreshold: BigDecimal = BigDecimal("79.00"),
+    val minBusinessDays: Int = 3,
+    val maxBusinessDays: Int = 5,
+)
+
 data class CheckoutQuote(
     val quoteId: UUID,
     val currency: CheckoutCurrency,
@@ -39,4 +48,6 @@ data class CheckoutQuote(
     val expiresAt: LocalDateTime,
     val availableOptions: List<CheckoutCurrency>,
     val items: List<CheckoutQuoteItem>,
+    val shippingMethod: String = "standard",
+    val shippingPolicy: CheckoutShippingPolicy = CheckoutShippingPolicy(),
 )

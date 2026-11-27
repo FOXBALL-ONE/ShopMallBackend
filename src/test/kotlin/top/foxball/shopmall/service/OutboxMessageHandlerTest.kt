@@ -20,6 +20,9 @@ import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.service.impl.OutboxMessageHandler
+import top.foxball.shopmall.service.impl.ShipmentDeliveryFailure
+import top.foxball.shopmall.service.impl.ShipmentDispatchNotification
+import top.foxball.shopmall.service.impl.ShipmentOutboxLease
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
 import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.service.payMent.PaymentAmount
@@ -35,11 +38,10 @@ import java.time.ZoneOffset
 import java.util.Optional
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNull
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.test.assertFailsWith
 
 class OutboxMessageHandlerTest {
     private val repository = mock(OutboxEventRepository::class.java)
@@ -47,6 +49,7 @@ class OutboxMessageHandlerTest {
     private val paymentService = mock(OrderPaymentService::class.java)
     private val orderMailService = mock(OrderMailService::class.java)
     private val shipmentOutboxProcessor = mock(ShipmentOutboxProcessor::class.java)
+    private val shipmentDispatchNotification = mock(ShipmentDispatchNotification::class.java)
     private val stripeService = mock(StripeService::class.java)
     private val transactionManager = object : PlatformTransactionManager {
         override fun getTransaction(definition: TransactionDefinition?): TransactionStatus =
@@ -63,6 +66,7 @@ class OutboxMessageHandlerTest {
         paymentService,
         orderMailService,
         shipmentOutboxProcessor,
+        shipmentDispatchNotification,
         stripeService,
         OrderProperties(outboxMaxAttempts = 2),
         clock,
@@ -406,14 +410,186 @@ class OutboxMessageHandlerTest {
 
     @Test
     fun `shipment command is delegated before outbox acknowledgement`() {
-        val event = storedEvent(7, 30, "SHIPMENT_LABEL_REQUESTED", "SHIPMENT")
+        val token = "7-0"
+        val event = storedShipmentEvent(7, 30, "SHIPMENT_LABEL_REQUESTED", token)
         `when`(repository.findById(7)).thenReturn(Optional.of(event))
 
-        handler.handle(7, "SHIPMENT", 30, "SHIPMENT_LABEL_REQUESTED")
+        assertTrue(handler.handle(7, "SHIPMENT", 30, "SHIPMENT_LABEL_REQUESTED", token))
 
         verify(shipmentOutboxProcessor).handle(30, "SHIPMENT_LABEL_REQUESTED")
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(clock.instant(), event.acknowledgedAt)
+    }
+
+    @Test
+    fun `shipment dispatch notification is acknowledged only after successful send`() {
+        val token = "8-0"
+        val event = storedShipmentEvent(8, 30, "SHIPMENT_DISPATCHED", token)
+
+        handler.handle(8, "SHIPMENT", 30, "SHIPMENT_DISPATCHED", token)
+
+        verify(shipmentDispatchNotification).send(30)
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
+    }
+
+    @Test
+    fun `shipment send failure carries its lease and remains retryable`() {
+        val token = "9-0"
+        val event = storedShipmentEvent(9, 31, "SHIPMENT_DISPATCHED", token)
+        doThrow(IllegalStateException("SMTP unavailable"))
+            .`when`(shipmentDispatchNotification).send(31)
+
+        val failure = assertFailsWith<ShipmentDeliveryFailure> {
+            handler.handle(9, "SHIPMENT", 31, "SHIPMENT_DISPATCHED", token)
+        }
+
+        assertEquals("IllegalStateException", failure.cause?.javaClass?.simpleName)
+        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals("OUTBOX_LEASE:$token", event.lastErrorCode)
+        assertFalse(handler.recordFailure(9, "IllegalStateException", failure.leaseMarker))
+        assertEquals(OutboxEvent.Status.PENDING, event.status)
+        assertEquals(1, event.attempts)
+        assertEquals("OUTBOX_RETRY:$token:IllegalStateException", event.lastErrorCode)
+        assertFalse(handler.recordFailure(9, "IllegalStateException", failure.leaseMarker))
+        assertEquals(1, event.attempts)
+        verify(repository, never()).findById(9)
+    }
+
+    @Test
+    fun `early shipment stream entry remains pending until relay commit is visible`() {
+        val event = storedShipmentEvent(21, 33, "SHIPMENT_LABEL_REQUESTED", token = "21-0")
+        event.status = OutboxEvent.Status.PENDING
+        event.lastErrorCode = null
+
+        val acknowledge = handler.handle(21, "SHIPMENT", 33, "SHIPMENT_LABEL_REQUESTED", "21-0")
+
+        assertFalse(acknowledge)
+        verifyNoInteractions(shipmentOutboxProcessor, shipmentDispatchNotification)
+        assertEquals(OutboxEvent.Status.PENDING, event.status)
+    }
+
+    @Test
+    fun `stale shipment record cannot run or overwrite a newer relay token`() {
+        val event = storedShipmentEvent(22, 34, "SHIPMENT_LABEL_REQUESTED", token = "22-1")
+
+        val acknowledge = handler.handle(22, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "22-0")
+
+        assertTrue(acknowledge)
+        verifyNoInteractions(shipmentOutboxProcessor, shipmentDispatchNotification)
+        assertEquals("OUTBOX_SENT:22-1", event.lastErrorCode)
+        assertEquals(OutboxEvent.Status.SENT, event.status)
+    }
+
+    @Test
+    fun `shipment record from a rolled back relay is kept pending against the earlier committed token`() {
+        val event = storedShipmentEvent(26, 34, "SHIPMENT_LABEL_REQUESTED", "26-0")
+
+        assertFalse(handler.handle(26, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "26-1"))
+
+        verifyNoInteractions(shipmentOutboxProcessor, shipmentDispatchNotification)
+        assertEquals("OUTBOX_SENT:26-0", event.lastErrorCode)
+        assertNull(event.acknowledgedAt)
+    }
+
+    @Test
+    fun `active shipment lease acknowledges only strictly older valid stream records`() {
+        val event = storedShipmentEvent(29, 34, "SHIPMENT_LABEL_REQUESTED", "30-10").apply {
+            lastErrorCode = "OUTBOX_LEASE:30-10"
+        }
+
+        assertTrue(handler.handle(29, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "30-9"))
+        assertFalse(handler.handle(29, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "30-11"))
+        assertFalse(handler.handle(29, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "29-malformed"))
+        assertFalse(handler.handle(29, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "29"))
+
+        verifyNoInteractions(shipmentOutboxProcessor, shipmentDispatchNotification)
+        assertEquals("OUTBOX_LEASE:30-10", event.lastErrorCode)
+        assertNull(event.acknowledgedAt)
+    }
+
+    @Test
+    fun `malformed committed shipment marker cannot acknowledge a mismatched stream record`() {
+        val event = storedShipmentEvent(30, 34, "SHIPMENT_LABEL_REQUESTED", "31-invalid")
+
+        assertFalse(handler.handle(30, "SHIPMENT", 34, "SHIPMENT_LABEL_REQUESTED", "29-0"))
+
+        verifyNoInteractions(shipmentOutboxProcessor, shipmentDispatchNotification)
+        assertEquals("OUTBOX_SENT:31-invalid", event.lastErrorCode)
+        assertNull(event.acknowledgedAt)
+    }
+
+    @Test
+    fun `late shipment failure cannot increment the attempts of another lease`() {
+        val event = storedShipmentEvent(27, 35, "SHIPMENT_CANCEL_REQUESTED", "27-1").apply {
+            lastErrorCode = "OUTBOX_LEASE:27-1"
+            nextAttemptAt = clock.instant().plusSeconds(300)
+        }
+
+        assertFalse(handler.recordFailure(27, "CarrierException", ShipmentOutboxLease("27-0")))
+
+        assertEquals(0, event.attempts)
+        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals("OUTBOX_LEASE:27-1", event.lastErrorCode)
+        assertEquals(clock.instant().plusSeconds(300), event.nextAttemptAt)
+    }
+
+    @Test
+    fun `new relay attempt retries the same dispatch after backoff without running old stream records`() {
+        val event = storedShipmentEvent(28, 35, "SHIPMENT_DISPATCHED", "28-0")
+        doThrow(IllegalStateException("SMTP unavailable")).doNothing()
+            .`when`(shipmentDispatchNotification).send(35)
+        val failure = assertFailsWith<ShipmentDeliveryFailure> {
+            handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-0")
+        }
+        assertFalse(handler.recordFailure(28, "IllegalStateException", failure.leaseMarker))
+        assertEquals(clock.instant().plusSeconds(2), event.nextAttemptAt)
+        assertTrue(handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-0"))
+        verify(shipmentDispatchNotification).send(35)
+
+        event.status = OutboxEvent.Status.SENT
+        event.lastErrorCode = "OUTBOX_SENT:28-1"
+        assertTrue(handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-0"))
+        assertTrue(handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-1"))
+
+        verify(shipmentDispatchNotification, times(2)).send(35)
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
+        assertEquals(1, event.attempts)
+        assertNull(event.lastErrorCode)
+    }
+
+    @Test
+    fun `concurrent duplicate shipment delivery cannot claim an active lease`() {
+        val token = "23-0"
+        val event = storedShipmentEvent(23, 35, "SHIPMENT_LABEL_REQUESTED", token)
+        doAnswer {
+            assertFalse(handler.handle(23, "SHIPMENT", 35, "SHIPMENT_LABEL_REQUESTED", token))
+            null
+        }.`when`(shipmentOutboxProcessor).handle(35, "SHIPMENT_LABEL_REQUESTED")
+
+        handler.handle(23, "SHIPMENT", 35, "SHIPMENT_LABEL_REQUESTED", token)
+
+        verify(shipmentOutboxProcessor).handle(35, "SHIPMENT_LABEL_REQUESTED")
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
+    }
+
+    @Test
+    fun `late shipment success cannot acknowledge a newer relay attempt`() {
+        val token = "24-0"
+        val event = storedShipmentEvent(24, 36, "SHIPMENT_LABEL_REQUESTED", token)
+        val newerAttemptAt = clock.instant().plusSeconds(1)
+        doAnswer {
+            event.status = OutboxEvent.Status.SENT
+            event.lastErrorCode = "OUTBOX_SENT:24-1"
+            event.nextAttemptAt = newerAttemptAt
+            null
+        }.`when`(shipmentOutboxProcessor).handle(36, "SHIPMENT_LABEL_REQUESTED")
+
+        handler.handle(24, "SHIPMENT", 36, "SHIPMENT_LABEL_REQUESTED", token)
+
+        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals("OUTBOX_SENT:24-1", event.lastErrorCode)
+        assertEquals(newerAttemptAt, event.nextAttemptAt)
+        assertNull(event.acknowledgedAt)
     }
 
     @Test
@@ -447,7 +623,7 @@ class OutboxMessageHandlerTest {
         assertEquals(1, event.attempts)
         assertEquals(null, event.lastErrorCode)
         assertEquals(null, event.nextAttemptAt)
-        verify(repository).lockById(18)
+        verify(repository, times(2)).lockById(18)
     }
 
     @Test
@@ -464,7 +640,7 @@ class OutboxMessageHandlerTest {
 
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(acknowledgedAt, event.acknowledgedAt)
-        verify(repository).lockById(19)
+        verify(repository, times(2)).lockById(19)
     }
 
     private fun storedEvent(
@@ -483,6 +659,15 @@ class OutboxMessageHandlerTest {
     ).also {
         `when`(repository.findById(id)).thenReturn(Optional.of(it))
         `when`(repository.lockById(id)).thenReturn(it)
+    }
+
+    private fun storedShipmentEvent(
+        id: Long,
+        shipmentId: Long,
+        eventType: String,
+        token: String,
+    ): OutboxEvent = storedEvent(id, shipmentId, eventType, "SHIPMENT").also {
+        it.lastErrorCode = "OUTBOX_SENT:$token"
     }
 
     private fun refundNotice(orderId: Long, status: PaymentRefundStatus): PaymentRefundNotice = PaymentRefundNotice(

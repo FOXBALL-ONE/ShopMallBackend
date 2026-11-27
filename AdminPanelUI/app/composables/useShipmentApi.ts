@@ -10,6 +10,9 @@ import type {
     ShipmentMutationResponse,
     ShipmentDeleteResponse,
     ShipmentPermanentDeleteResponse,
+    ShipmentOrderOptions,
+    ShipmentRecovery,
+    ShipmentRecoveryPayload,
 } from "~/types/shipment";
 
 export const CARRIER_OPTIONS: Array<{ label: string; value: CarrierCode }> = [
@@ -31,6 +34,16 @@ export const useShipmentApi = () => {
         return `admin-shipment-${operation}-${randomPart}`;
     }
 
+    function readRecovery(result: ShipmentRecovery): ShipmentRecovery {
+        if (typeof result?.retryable !== "boolean"
+            || [result.task_status, result.last_error_code, result.task_type].some(value => (
+                value != null && typeof value !== "string"
+            ))) {
+            throw new Error("服务器返回的物流任务状态不完整");
+        }
+        return result;
+    }
+
     return {
         listAll(query: ShipmentListQuery) {
             return get<ShipmentPageResponse>("/shipments", { ...query });
@@ -42,6 +55,32 @@ export const useShipmentApi = () => {
 
         list(orderNo: string) {
             return get<ShipmentListResponse>(`/orders/${encodeURIComponent(orderNo)}/shipments`);
+        },
+
+        async orderOptions(orderNo: string) {
+            const result = await get<ShipmentOrderOptions>(`/orders/${encodeURIComponent(orderNo)}/shipment-options`);
+            if (typeof result?.can_create !== "boolean" || typeof result.can_dispatch !== "boolean"
+                || (result.block_reason != null && typeof result.block_reason !== "string")
+                || !Array.isArray(result.carriers) || result.carriers.some(carrier => (
+                    !carrier || !CARRIER_OPTIONS.some(option => option.value === carrier.carrier_code)
+                    || typeof carrier.requires_tracking_no !== "boolean"
+                ))) {
+                throw new Error("服务器返回的物流操作选项不完整");
+            }
+            return result;
+        },
+
+        async recovery(shipmentNo: string) {
+            const result = await get<ShipmentRecovery>(`/shipments/${encodeURIComponent(shipmentNo)}/recovery`);
+            return readRecovery(result);
+        },
+
+        retryRecovery(shipmentNo: string, payload: ShipmentRecoveryPayload) {
+            return post<ShipmentRecovery, ShipmentRecoveryPayload>(
+                `/shipments/${encodeURIComponent(shipmentNo)}/recovery`,
+                payload,
+                { payloadMode: "query" },
+            ).then(readRecovery);
         },
 
         create(orderNo: string, payload: CreateShipmentPayload) {

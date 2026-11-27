@@ -43,7 +43,7 @@ const session = useCustomerSession()
 const customerCart = useCustomerCart()
 const announcementCenter = useAnnouncementCenter()
 const { catalogCategoryName, t } = useStorefrontI18n()
-const { countryCode, currencyCode } = useStorefrontRegion()
+const { countryLabel, currencyCode } = useStorefrontRegion()
 
 useHead(() => ({
   title: t('home.seoTitle'),
@@ -470,7 +470,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="footer-column">
           <strong>{{ t('footer.help') }}</strong>
-          <NuxtLink to="/search?q=shipping">{{ t('footer.shippingReturns') }}</NuxtLink>
+          <NuxtLink to="/shipping-returns">{{ t('footer.shippingReturns') }}</NuxtLink>
           <NuxtLink to="/account/logistics">{{ t('footer.trackOrder') }}</NuxtLink>
           <NuxtLink to="/search?q=contact">{{ t('footer.contact') }}</NuxtLink>
           <NuxtLink to="/search?q=faq">{{ t('footer.faqs') }}</NuxtLink>
@@ -478,7 +478,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="page-width footer-bottom">
         <span>{{ t('footer.rights', { year: new Date().getFullYear() }) }}</span>
-        <div><NuxtLink to="/privacy-policy">{{ t('footer.privacy') }}</NuxtLink><NuxtLink to="/terms-of-service">{{ t('footer.terms') }}</NuxtLink><button type="button">{{ countryCode }} / {{ currencyCode }}</button></div>
+        <div><NuxtLink to="/privacy-policy">{{ t('footer.privacy') }}</NuxtLink><NuxtLink to="/terms-of-service">{{ t('footer.terms') }}</NuxtLink><button type="button">{{ countryLabel }} / {{ currencyCode }}</button></div>
       </div>
     </footer>
   </main>

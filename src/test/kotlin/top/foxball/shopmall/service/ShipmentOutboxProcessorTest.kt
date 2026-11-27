@@ -1,5 +1,6 @@
 package top.foxball.shopmall.service
 
+import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.times
@@ -19,6 +20,7 @@ import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.handler.CarrierException
+import top.foxball.shopmall.handler.ShipmentStatusException
 import top.foxball.shopmall.logistics.CancelLabelRequest
 import top.foxball.shopmall.logistics.CancelLabelResult
 import top.foxball.shopmall.logistics.Carrier
@@ -29,6 +31,7 @@ import top.foxball.shopmall.logistics.LabelResponse
 import top.foxball.shopmall.logistics.TrackingEvent
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
+import top.foxball.shopmall.repository.ShipmentIdentity
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.repository.StripeWebhookEventRepository
@@ -107,6 +110,7 @@ class ShipmentOutboxProcessorTest {
         processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
 
         // 承运商按 shipmentNo 作为幂等引用，且按整行分配构造 items。
+        assertEquals("S-10", carrier.lastLabelRequest?.idempotencyReference)
         assertEquals(2, carrier.lastLabelRequest?.items?.single()?.quantity)
         // 状态推进走条件 UPDATE，事件只在推进成功（返回 1）时发布。
         verify(eventPublisher).publishInTx(
@@ -115,6 +119,44 @@ class ShipmentOutboxProcessorTest {
             "SHIPMENT_LABEL_CREATED",
             "{\"shipmentId\":10}",
         )
+    }
+
+    @Test
+    fun `carrier tracking collision can retry with the same shipment reference after the conflict clears`() {
+        val shipment = shipment(ShipmentStatus.LABEL_PENDING).apply { trackingNo = null }
+        val other = mock(ShipmentIdentity::class.java)
+        val self = mock(ShipmentIdentity::class.java)
+        `when`(other.shipmentId).thenReturn(99L)
+        `when`(self.shipmentId).thenReturn(10L)
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        `when`(orderRepository.lockById(5)).thenReturn(OrderEntity(id = 5, status = OrderStatus.PAID))
+        `when`(shipmentRepository.findTrackingIdentities(CarrierCode.FOUR_PX, "TRACK-10"))
+            .thenReturn(listOf(other), listOf(self))
+        `when`(
+            shipmentRepository.markLabelCreated(
+                10, ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED,
+                "TRACK-10", "TRACK-10", null, "https://carrier.test/track/TRACK-10",
+            ),
+        ).thenReturn(1)
+
+        assertFailsWith<ShipmentStatusException> { processor.handle(10, "SHIPMENT_LABEL_REQUESTED") }
+        val firstRequest = carrier.lastLabelRequest
+        assertNull(shipment.trackingNo)
+        assertEquals(emptyList(), carrier.cancelRequests)
+        verify(eventPublisher, never()).publishInTx("SHIPMENT", 10, "SHIPMENT_LABEL_CREATED", "{\"shipmentId\":10}")
+
+        processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+
+        assertEquals("S-10", firstRequest?.idempotencyReference)
+        assertEquals(firstRequest?.idempotencyReference, carrier.lastLabelRequest?.idempotencyReference)
+        val writes = inOrder(shipmentRepository, eventPublisher)
+        writes.verify(shipmentRepository, times(2)).lockTrackingNumber(CarrierCode.FOUR_PX, "TRACK-10")
+        writes.verify(shipmentRepository).markLabelCreated(
+            10, ShipmentStatus.LABEL_PENDING, ShipmentStatus.LABEL_CREATED,
+            "TRACK-10", "TRACK-10", null, "https://carrier.test/track/TRACK-10",
+        )
+        writes.verify(eventPublisher).publishInTx("SHIPMENT", 10, "SHIPMENT_LABEL_CREATED", "{\"shipmentId\":10}")
     }
 
     @Test
@@ -256,6 +298,41 @@ class ShipmentOutboxProcessorTest {
         assertEquals(ShipmentStatus.CANCELLED, shipment.status)
         assertNull(shipment.lastTrackError)
         verify(eventPublisher, times(2)).publishInTx("SHIPMENT", 10, "SHIPMENT_CANCELLED", "{\"shipmentId\":10}")
+    }
+
+    @Test
+    fun `late label after administrator cancellation is voided without releasing allocation twice`() {
+        val reason = "CUSTOMER_REQUEST"
+        val shipment = shipment(ShipmentStatus.LABEL_PENDING).apply { trackingNo = null }
+        `when`(orderRepository.lockById(5)).thenReturn(OrderEntity(id = 5, status = OrderStatus.PAID))
+        `when`(shipmentRepository.findById(10)).thenReturn(Optional.of(shipment))
+        `when`(shipmentRepository.findOrderIdById(10)).thenReturn(5L)
+        `when`(shipmentRepository.findByIdForUpdate(10)).thenReturn(shipment)
+        `when`(shipmentRepository.markCancelledFromPending(10, ShipmentStatus.CANCEL_PENDING, ShipmentStatus.CANCELLED))
+            .thenAnswer {
+                shipment.status = ShipmentStatus.CANCELLED
+                1
+            }
+        `when`(shipmentItemRepository.releaseAllocatedByShipmentId(10, clock.instant(), reason)).thenReturn(0)
+        carrier.beforeLabelResponse = {
+            // The old label was cancelled and its allocation already released before this label arrived.
+            shipment.status = ShipmentStatus.CANCELLED
+            shipment.cancelReason = reason
+            shipment.trackingNo = "TRACK-OLD"
+            shipment.trackingNoNormalized = "TRACK-OLD"
+        }
+
+        processor.handle(10, "SHIPMENT_LABEL_REQUESTED")
+
+        assertEquals(ShipmentStatus.CANCEL_PENDING, shipment.status)
+        assertEquals("TRACK-10", shipment.trackingNo)
+        verify(eventPublisher).publishInTx("SHIPMENT", 10, "SHIPMENT_CANCEL_REQUESTED", "{\"shipmentId\":10}")
+
+        processor.handle(10, "SHIPMENT_CANCEL_REQUESTED")
+
+        assertEquals(ShipmentStatus.CANCELLED, shipment.status)
+        assertEquals(listOf(CancelLabelRequest("S-10", "TRACK-10", "cancel:S-10:TRACK-10")), carrier.cancelRequests)
+        assertNull(shipment.lastTrackError)
     }
 
     @Test

@@ -91,6 +91,61 @@ class OutboxEventRepositoryIntegrationTest @Autowired constructor(
         assertEquals(retained, remainingEventIds())
     }
 
+    @Test
+    fun `relay batch includes due lease and stale sent but excludes fresh sent`() {
+        val now = Instant.parse("2026-11-21T08:09:10Z")
+        val sentBefore = now.minusSeconds(60)
+        val dueLease = repository.save(
+            OutboxEvent(
+                aggregateType = "SHIPMENT",
+                aggregateId = 11,
+                eventType = "SHIPMENT_LABEL_REQUESTED",
+                status = OutboxEvent.Status.SENT,
+                nextAttemptAt = now.minusSeconds(1),
+                lastErrorCode = "OUTBOX_LEASE:172-0",
+            ),
+        )
+        val freshLease = repository.save(
+            OutboxEvent(
+                aggregateType = "SHIPMENT",
+                aggregateId = 12,
+                eventType = "SHIPMENT_LABEL_REQUESTED",
+                status = OutboxEvent.Status.SENT,
+                nextAttemptAt = now.plusSeconds(1),
+                lastErrorCode = "OUTBOX_LEASE:173-0",
+            ),
+        )
+        val freshSent = repository.save(
+            OutboxEvent(
+                aggregateType = "SHIPMENT",
+                aggregateId = 13,
+                eventType = "SHIPMENT_LABEL_REQUESTED",
+                status = OutboxEvent.Status.SENT,
+                nextAttemptAt = now.minusSeconds(1),
+                lastErrorCode = "OUTBOX_SENT:174-0",
+            ),
+        )
+        val staleSent = repository.save(
+            OutboxEvent(
+                aggregateType = "SHIPMENT",
+                aggregateId = 14,
+                eventType = "SHIPMENT_LABEL_REQUESTED",
+                status = OutboxEvent.Status.SENT,
+                nextAttemptAt = sentBefore.minusSeconds(1),
+                lastErrorCode = "OUTBOX_SENT:175-0",
+            ),
+        )
+
+        entityManager.flush()
+        val selected = repository.lockRelayBatch(now, sentBefore)
+            .mapNotNull { it.id }
+            .toSet()
+
+        assertEquals(setOf(dueLease.id, staleSent.id), selected)
+        assertEquals(false, selected.contains(freshLease.id))
+        assertEquals(false, selected.contains(freshSent.id))
+    }
+
     private fun order(
         suffix: String,
         paymentStatus: OrderPaymentStatus = OrderPaymentStatus.PENDING_PAYMENT,

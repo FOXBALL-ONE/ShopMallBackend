@@ -27,7 +27,23 @@ data class AdminShipmentQuery(
     val hasError: Boolean? = null,
 )
 
+data class ShipmentCarrierOption(
+    val carrierCode: CarrierCode,
+    val requiresTrackingNo: Boolean,
+)
+
+data class ShipmentOptions(
+    val canCreate: Boolean,
+    val canDispatch: Boolean,
+    val blockReason: String?,
+    val carriers: List<ShipmentCarrierOption>,
+)
+
+class TrackingAssociationPendingException : RuntimeException("Carrier tracking association is pending")
+
 interface ShipmentService {
+    fun shipmentOptions(orderNo: String, adminId: Long): ShipmentOptions
+
     fun createShipment(
         orderNo: String,
         carrierCode: CarrierCode,

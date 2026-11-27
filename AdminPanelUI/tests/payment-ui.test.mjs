@@ -17,7 +17,7 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 
-function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', route = { query: {} }, confirmDelete = () => {} } = {}) {
+function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', route = { query: {} }, router = null, confirmDelete = () => {} } = {}) {
   let source = readFileSync(new URL(relative, root), 'utf8')
   if (relative.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const code = ts.transpileModule(`${source}\n${expose ? `exports.exposed = { ${expose} };` : ''}`, {
@@ -34,7 +34,7 @@ function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', ro
     definePageMeta() {}, useOrderApi: () => api, usePaymentTaskApi: () => api, useShipmentApi: () => shipmentApi,
     useRuntimeConfig: () => ({ public: {} }), useHttp: () => http,
     useRoute: () => route, navigateTo: value => navigations.push(value),
-    useRouter: () => ({ replace: async () => {} }),
+    useRouter: () => router || { replace: async () => {} },
     useDeleteConfirmation: () => ({ confirmDeleteRequest: confirmDelete }),
     require: name => {
       if (name === 'vue') return { ...vue, onMounted() {} }
@@ -45,7 +45,7 @@ function load(relative, { api = {}, shipmentApi = {}, http = {}, expose = '', ro
     },
   }
   scope.run(() => vm.runInNewContext(code, context, { filename: fileURLToPath(new URL(relative, root)) }))
-  return { ...exports.exposed, exports, messages, navigations, stop: () => scope.stop() }
+  return { ...exports.exposed, exports, messages, navigations, route, router, stop: () => scope.stop() }
 }
 
 const order = (overrides = {}) => ({
@@ -60,6 +60,11 @@ const payment = (overrides = {}) => ({
   provider: 'stripe', provider_status: 'SUCCEEDED', amount: '12.50',
   currency: 'USD', amount_matches_order: true, ...overrides,
 })
+const shipmentOptions = (overrides = {}) => ({
+  can_create: true, can_dispatch: true, block_reason: null,
+  carriers: [{ carrier_code: '4px', requires_tracking_no: false }, { carrier_code: 'manual', requires_tracking_no: true }],
+  ...overrides,
+})
 
 test('split shipment creation keeps the loaded order and submits only once while pending', async t => {
   const creation = deferred()
@@ -67,11 +72,11 @@ test('split shipment creation keeps the loaded order and submits only once while
   const page = load('pages/shipments/index.vue', {
     expose: 'openCreate, submitCreate, orderNo',
     route: { query: { order_no: 'ORDER-7' } },
-    api: { detail: async () => order({
+    api: { orderOptions: async () => shipmentOptions(), detail: async () => ({ ...order({
       status: 'SHIPPED', payment_status: 'PAID', fulfillment_pending: true,
-      items: [{ id: 42, remaining_quantity: 2, product_snapshot: '{}' }],
-    }) },
+    }), items: [{ id: 42, remaining_quantity: 2, product_snapshot: '{}' }] }) },
     shipmentApi: {
+      orderOptions: async () => shipmentOptions(),
       create: async (orderNo, payload) => {
         submissions.push([orderNo, Array.from(payload.order_item_ids), Array.from(payload.quantities)])
         return creation.promise
@@ -91,20 +96,191 @@ test('split shipment creation keeps the loaded order and submits only once while
 
 test('shipment creation rejects delivered orders and fully allocated split orders', async t => {
   let detail = order({ status: 'DELIVERED', payment_status: 'PAID', items: [{ id: 42, remaining_quantity: 2 }] })
+  let options = shipmentOptions({ can_create: false, block_reason: '订单未付款' })
   const page = load('pages/shipments/index.vue', {
     expose: 'openCreate, createOpen',
     route: { query: { order_no: 'ORDER-7' } },
     api: { detail: async () => detail },
+    shipmentApi: { orderOptions: async () => options },
   })
   t.after(page.stop)
   await page.openCreate()
   assert.equal(page.createOpen.value, false)
-  assert.match(page.messages.at(-1).text, /只有已付款或已发货/)
+  assert.match(page.messages.at(-1).text, /订单未付款/)
 
   detail = order({ status: 'SHIPPED', payment_status: 'PAID', items: [{ id: 42, remaining_quantity: 0 }] })
+  options = shipmentOptions()
   await page.openCreate()
   assert.equal(page.createOpen.value, false)
-  assert.match(page.messages.at(-1).text, /已无待发商品/)
+  assert.match(page.messages.at(-1).text, /已无可分配的待发商品行/)
+})
+
+test('shipment create target stays bound to submitted order criteria', async t => {
+  const details = []
+  const routeUpdates = []
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openCreate, orderNo, submittedCriteria, resetSearch',
+    route: { query: { order_no: 'ORDER-7' } },
+    router: { replace: async value => routeUpdates.push(value) },
+    api: { detail: async no => {
+      details.push(no)
+      return { ...order({ status: 'SHIPPED' }), order_no: no, items: [{ id: 42, remaining_quantity: 1 }] }
+    } },
+    shipmentApi: {
+      orderOptions: async () => shipmentOptions(),
+      listAll: async () => ({ list: [], pagination: { total_pages: 1, total_items: 0 } }),
+    },
+  })
+  t.after(page.stop)
+  page.orderNo.value = 'ORDER-8'
+  await page.openCreate()
+  assert.deepEqual(details, ['ORDER-7'])
+  assert.equal(page.submittedCriteria.value.order_no, 'ORDER-7')
+  await page.resetSearch()
+  assert.equal(page.submittedCriteria.value.order_no, undefined)
+  assert.equal(routeUpdates.at(-1).query.order_no, undefined)
+})
+
+test('late shipment options cannot open a create window after the query target changes', async t => {
+  const options = deferred()
+  const details = []
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openCreate, orderNo, createOpen, resetSearch',
+    route: { query: { order_no: 'ORDER-7' } },
+    api: { detail: async no => {
+      details.push(no)
+      return { ...order({ status: 'SHIPPED' }), order_no: no, items: [{ id: 42, remaining_quantity: 1 }] }
+    } },
+    shipmentApi: {
+      orderOptions: () => options.promise,
+      listAll: async () => ({ list: [], pagination: { total_pages: 1, total_items: 0 } }),
+    },
+  })
+  t.after(page.stop)
+  const pending = page.openCreate()
+  await page.resetSearch()
+  options.resolve(shipmentOptions())
+  await pending
+  assert.equal(page.createOpen.value, false)
+  assert.deepEqual(details, [])
+})
+
+test('shipment list uses submitted criteria, page totals and clamps a deleted final page', async t => {
+  const calls = []
+  const row = { shipment: { shipment_no: 'SHIP-1', status: 'LABEL_CREATED', items: [] } }
+  const page = load('pages/shipments/index.vue', {
+    expose: 'loadShipments, pagination, shipmentSummary, shipments, submittedCriteria',
+    api: {},
+    shipmentApi: { listAll: async query => {
+      calls.push({ ...query })
+      return query.page === 4
+        ? { list: [], pagination: { total_pages: 2, total_items: 26 } }
+        : { list: [row], pagination: { total_pages: 2, total_items: 26 } }
+    } },
+  })
+  t.after(page.stop)
+  page.submittedCriteria.value = { order_no: 'ORDER-SUBMITTED', status: 'LABEL_CREATED' }
+  page.pagination.page = 4
+  await page.loadShipments()
+  assert.deepEqual(calls, [
+    { order_no: 'ORDER-SUBMITTED', status: 'LABEL_CREATED', page: 4, size: 25 },
+    { order_no: 'ORDER-SUBMITTED', status: 'LABEL_CREATED', page: 2, size: 25 },
+  ])
+  assert.equal(page.pagination.page, 2)
+  assert.equal(page.shipmentSummary.value.total, 26)
+  assert.equal(page.shipmentSummary.value.readyToDispatch, 1)
+})
+
+test('shipment recovery binds reason, respects pending/cancelled metadata and surfaces failures', async t => {
+  const calls = []
+  let state = { retryable: true, task_status: 'NEEDS_REPLAY', last_error_code: 'REMOTE_TIMEOUT', task_type: 'SHIPMENT_LABEL_REQUESTED' }
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openAction, submitAction, actionForm, actionShipment, actionType, actionOpen',
+    shipmentApi: {
+      get: async () => ({ shipment: { shipment_no: 'SHIP-1', order_no: 'ORDER-1', status: 'LABEL_PENDING' } }),
+      recovery: async () => state,
+      retryRecovery: async (no, payload) => {
+        calls.push([no, payload])
+        state = calls.length === 1
+          ? { retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED' }
+          : { retryable: false, task_status: 'CANCELLED', last_error_code: 'CANCELLED', task_type: 'SHIPMENT_LABEL_REQUESTED' }
+        return state
+      },
+      listAll: async () => ({ list: [], pagination: { total_pages: 1, total_items: 0 } }),
+    },
+  })
+  t.after(page.stop)
+  const row = { shipment: { shipment_no: 'SHIP-1', order_no: 'ORDER-1', status: 'LABEL_PENDING' } }
+  await page.openAction('recovery', row)
+  page.actionForm.reason = '核对远程承运商状态后重试'
+  await page.submitAction()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'SHIP-1')
+  assert.equal(calls[0][1].reason, '核对远程承运商状态后重试')
+  assert.equal(page.actionOpen.value, false)
+  assert.match(page.messages.at(-1).text, /仍在后台处理中/)
+
+  state = { retryable: true, task_status: 'NEEDS_REPLAY', last_error_code: null, task_type: 'SHIPMENT_CANCEL_REQUESTED' }
+  await page.openAction('recovery', row)
+  page.actionForm.reason = ' '.repeat(201)
+  await page.submitAction()
+  assert.equal(calls.length, 1)
+  assert.match(page.messages.at(-1).text, /1–200 个字符/)
+
+  page.actionForm.reason = '再次核对后重试'
+  await page.submitAction()
+  assert.equal(calls.length, 2)
+  assert.match(page.messages.at(-1).text, /已取消/)
+})
+
+test('shipment API uses and validates authoritative logistics and recovery wire shapes', async () => {
+  const calls = []
+  const responses = [
+    { can_create: true, can_dispatch: false, block_reason: '存在争议', carriers: [{ carrier_code: '4px', requires_tracking_no: false }] },
+    { retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED' },
+    { retryable: false, task_status: 'CANCELLED', last_error_code: 'CANCELLED', task_type: 'SHIPMENT_LABEL_REQUESTED' },
+  ]
+  const { exports } = load('composables/useShipmentApi.ts', { http: {
+    get: async (...args) => { calls.push(['get', ...args]); return responses.shift() },
+    post: async (...args) => { calls.push(['post', ...args]); return responses.shift() },
+  } })
+  const api = exports.useShipmentApi()
+  assert.deepEqual(await api.orderOptions('ORD /1'), {
+    can_create: true, can_dispatch: false, block_reason: '存在争议',
+    carriers: [{ carrier_code: '4px', requires_tracking_no: false }],
+  })
+  assert.deepEqual(await api.recovery('SHIP /1'), {
+    retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED',
+  })
+  assert.deepEqual(await api.retryRecovery('SHIP /1', { reason: '人工核对后重试' }), {
+    retryable: false, task_status: 'CANCELLED', last_error_code: 'CANCELLED', task_type: 'SHIPMENT_LABEL_REQUESTED',
+  })
+  assert.equal(calls[0][1], '/orders/ORD%20%2F1/shipment-options')
+  assert.equal(calls[1][1], '/shipments/SHIP%20%2F1/recovery')
+  assert.equal(calls[2][1], '/shipments/SHIP%20%2F1/recovery')
+  assert.deepEqual(calls[2][2], { reason: '人工核对后重试' })
+})
+
+test('manual delivery without shipped_at omits operator-selected occurred_at', async t => {
+  const deliveries = []
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openAction, submitAction, actionForm',
+    shipmentApi: {
+      get: async () => ({ shipment: { shipment_no: 'SHIP-M', order_no: 'ORDER-M', carrier: 'manual', status: 'LABEL_CREATED', shipped_at: null } }),
+      markDelivered: async (_no, payload) => {
+        deliveries.push(payload)
+        return { shipment: { shipment_no: 'SHIP-M', order_no: 'ORDER-M', carrier: 'manual', status: 'DELIVERED', items: [] } }
+      },
+      listAll: async () => ({ list: [], pagination: { total_pages: 1, total_items: 0 } }),
+    },
+  })
+  t.after(page.stop)
+  await page.openAction('delivered', { shipment: { shipment_no: 'SHIP-M', order_no: 'ORDER-M', carrier: 'manual', status: 'LABEL_CREATED', shipped_at: null } })
+  page.actionForm.reason = '已与收件人确认交付'
+  page.actionForm.occurredAt = Date.now() - 60000
+  await page.submitAction()
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].occurred_at, undefined)
 })
 
 test('the fulfillment filter persists across API pages and distinguishes split orders', async t => {

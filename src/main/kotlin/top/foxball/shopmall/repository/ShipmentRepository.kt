@@ -1,6 +1,8 @@
 package top.foxball.shopmall.repository
 
 import jakarta.persistence.LockModeType
+import org.springframework.jdbc.core.ConnectionCallback
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.data.domain.Pageable
 import org.springframework.data.domain.Page
 import org.springframework.data.jpa.repository.JpaRepository
@@ -8,17 +10,33 @@ import org.springframework.data.jpa.repository.Lock
 import org.springframework.data.jpa.repository.Modifying
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
+import java.util.concurrent.locks.ReentrantLock
 import top.foxball.shopmall.entity.jdbc.CarrierCode
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import java.time.Instant
+
+private const val IS_LATEST_SHIPMENT_TASK =
+    "not exists (select newer.id from OutboxEvent newer where newer.aggregateType = e.aggregateType " +
+        "and newer.aggregateId = e.aggregateId and newer.eventType = e.eventType and newer.id > e.id)"
+
+private const val CURRENT_SHIPMENT_TASK_ERROR =
+    "exists (select e.id from OutboxEvent e where e.aggregateType = 'SHIPMENT' and e.aggregateId = s.id " +
+        "and e.status in ('DEAD', 'NEEDS_REPLAY') " +
+        "and ((e.eventType = 'SHIPMENT_LABEL_REQUESTED' and s.trackingNo is null " +
+        "and s.status in ('LABEL_PENDING', 'CANCEL_PENDING')) " +
+        "or (e.eventType = 'SHIPMENT_CANCEL_REQUESTED' and s.status = 'CANCEL_PENDING')) " +
+        "and $IS_LATEST_SHIPMENT_TASK)"
 
 interface ShipmentIdentity {
     val shipmentId: Long
     val orderId: Long
 }
 
-interface ShipmentRepository : JpaRepository<Shipment, Long> {
+interface ShipmentRepository : JpaRepository<Shipment, Long>, ShipmentRepositoryCustom {
     @Query("select s.id from Shipment s where s.orderId in :orderIds order by s.id")
     fun findIdsByOrderIdIn(@Param("orderIds") orderIds: Collection<Long>): List<Long>
 
@@ -36,14 +54,27 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
     fun findIdentityByShipmentNo(@Param("shipmentNo") shipmentNo: String): ShipmentIdentity?
 
     @Query(
-        "select s.id as shipmentId, s.orderId as orderId from Shipment s where s.carrierCode = :carrierCode " +
-            "and s.trackingNoNormalized = :trackingNo and s.status <> :excludedStatus",
+        "select s.id as shipmentId, s.orderId as orderId from Shipment s " +
+            "where s.carrierCode = :carrierCode and s.trackingNoNormalized = :trackingNo",
     )
-    fun findIdentityByTrackingNo(
+    fun findTrackingIdentities(
         @Param("carrierCode") carrierCode: CarrierCode,
-        @Param("trackingNo") trackingNo: String,
-        @Param("excludedStatus") excludedStatus: ShipmentStatus,
-    ): ShipmentIdentity?
+        @Param("trackingNo") trackingNoNormalized: String,
+    ): List<ShipmentIdentity>
+
+    @Query(
+        "select count(s) from Shipment s " +
+            "where s.carrierCode = :carrierCode and s.status = :labelPending " +
+            "and s.trackingNoNormalized is null " +
+            "and exists (select e.id from OutboxEvent e where e.aggregateType = 'SHIPMENT' " +
+            "and e.aggregateId = s.id and e.eventType = 'SHIPMENT_LABEL_REQUESTED' " +
+            "and e.status in :activeTaskStatuses and $IS_LATEST_SHIPMENT_TASK)",
+    )
+    fun countPendingRemoteTrackingAssociations(
+        @Param("carrierCode") carrierCode: CarrierCode,
+        @Param("labelPending") labelPending: ShipmentStatus,
+        @Param("activeTaskStatuses") activeTaskStatuses: Collection<OutboxEvent.Status>,
+    ): Long
 
     fun findByShipmentNoAndStatusNot(shipmentNo: String, status: ShipmentStatus): Shipment?
 
@@ -63,6 +94,8 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
 
     fun findAllByOrderIdOrderByCreatedAtAsc(orderId: Long): List<Shipment>
 
+    fun countByOrderId(orderId: Long): Long
+
     fun findAllByOrderIdAndStatusNotOrderByCreatedAtAsc(
         orderId: Long,
         status: ShipmentStatus,
@@ -75,8 +108,8 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
             "(:orderNo is null or s.orderId in " +
             "(select o.id from OrderEntity o where o.orderNo = :orderNo)) and " +
             "(:trackingNo = '' or lower(s.trackingNo) like lower(concat('%', :trackingNo, '%'))) and " +
-            "(:hasError is null or (:hasError = true and s.lastTrackError is not null) or " +
-            "(:hasError = false and s.lastTrackError is null)) " +
+            "(:hasError is null or :hasError = case " +
+            "when s.lastTrackError is not null or $CURRENT_SHIPMENT_TASK_ERROR then true else false end) " +
             "order by s.createdAt desc, s.id desc",
     )
     fun findAllForAdmin(
@@ -88,17 +121,6 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
         @Param("hasError") hasError: Boolean?,
         pageable: Pageable,
     ): Page<Shipment>
-
-    fun findByCarrierCodeAndTrackingNoNormalized(
-        carrierCode: CarrierCode,
-        trackingNoNormalized: String,
-    ): Shipment?
-
-    fun findByCarrierCodeAndTrackingNoNormalizedAndStatusNot(
-        carrierCode: CarrierCode,
-        trackingNoNormalized: String,
-        status: ShipmentStatus,
-    ): Shipment?
 
     @Query(
         "select s from Shipment s where s.nextTrackPollAt is not null " +
@@ -243,4 +265,43 @@ interface ShipmentRepository : JpaRepository<Shipment, Long> {
         @Param("next") next: ShipmentStatus,
         @Param("reason") reason: String,
     ): Int
+}
+
+interface ShipmentRepositoryCustom {
+    fun lockTrackingNumber(carrierCode: CarrierCode, trackingNoNormalized: String)
+}
+
+/**
+ * Serializes tracking-number association before either a manual insert or a remote-label callback
+ * can publish the number. PostgreSQL uses a transaction advisory lock. H2 has no equivalent, so
+ * tests use a process-local lock that is released with the surrounding transaction.
+ */
+class ShipmentRepositoryCustomImpl(
+    private val jdbcTemplate: JdbcTemplate,
+) : ShipmentRepositoryCustom {
+    override fun lockTrackingNumber(carrierCode: CarrierCode, trackingNoNormalized: String) {
+        check(TransactionSynchronizationManager.isActualTransactionActive())
+        val key = "shipment-tracking:${carrierCode.name}:$trackingNoNormalized"
+        val databaseProductName = jdbcTemplate.execute(ConnectionCallback { connection ->
+            val productName = connection.metaData.databaseProductName
+            if (productName == "PostgreSQL") {
+                connection.prepareStatement("select pg_advisory_xact_lock(hashtextextended(?, 0))").use {
+                    it.setString(1, key)
+                    it.execute()
+                }
+            }
+            productName
+        })
+        if (databaseProductName == "PostgreSQL") return
+        check(databaseProductName == "H2")
+        val lock = testLocks[Math.floorMod(key.hashCode(), testLocks.size)]
+        lock.lock()
+        TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+            override fun afterCompletion(status: Int) = lock.unlock()
+        })
+    }
+
+    private companion object {
+        val testLocks = Array(256) { ReentrantLock() }
+    }
 }

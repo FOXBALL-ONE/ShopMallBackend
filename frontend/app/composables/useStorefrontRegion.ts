@@ -1,4 +1,5 @@
 import { computed } from 'vue'
+import { useShippingPolicy } from '~/composables/useShippingPolicy'
 
 export const STOREFRONT_REGION_OPTIONS = [
   { code: 'US', currency: 'USD' },
@@ -38,6 +39,7 @@ function isCurrencyCode(value: string | null | undefined): value is StorefrontCu
 
 export function useStorefrontRegion() {
   const { currentLocale } = useStorefrontI18n()
+  const shippingPolicy = useShippingPolicy()
   const countryCode = useCookie<StorefrontCountryCode>('pelissa_country', {
     default: () => 'US',
     maxAge: 60 * 60 * 24 * 365,
@@ -66,6 +68,15 @@ export function useStorefrontRegion() {
     }))
   })
   const countryLabel = computed(() => countryOptions.value.find(option => option.code === countryCode.value)?.label ?? countryCode.value)
+  const shippingCountryPolicy = computed(() => shippingPolicy.policyForDestination(countryCode.value))
+  const shippingCountryEligible = computed(() => shippingPolicy.isDestinationEligible(countryCode.value))
+  const shippingDestinationState = computed<'eligible' | 'unsupported' | 'missing' | 'unavailable' | 'checking'>(() => {
+    if (shippingPolicy.status.value === 'loading') return 'checking'
+    if (shippingPolicy.status.value === 'unavailable') return 'unavailable'
+    if (shippingCountryPolicy.value) return 'eligible'
+    if (shippingPolicy.status.value === 'missing' || shippingPolicy.missingDestinations.value.includes(countryCode.value)) return 'missing'
+    return 'unsupported'
+  })
 
   function setCountry(value: string) {
     if (isCountryCode(value)) countryCode.value = value
@@ -81,6 +92,11 @@ export function useStorefrontRegion() {
     countryLabel,
     countryOptions,
     currencyOptions,
+    shippingCountryPolicy,
+    shippingPolicyStatus: shippingPolicy.status,
+    shippingPolicyMissingDestinations: shippingPolicy.missingDestinations,
+    shippingCountryEligible,
+    shippingDestinationState,
     setCountry,
     setCurrency,
   }

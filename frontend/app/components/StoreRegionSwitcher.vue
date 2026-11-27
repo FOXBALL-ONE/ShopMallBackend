@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 const { t } = useStorefrontI18n()
 const {
@@ -8,6 +8,7 @@ const {
   countryLabel,
   countryOptions,
   currencyOptions,
+  shippingDestinationState,
   setCountry,
   setCurrency,
 } = useStorefrontRegion()
@@ -16,6 +17,7 @@ const isOpen = ref(false)
 const draftCountry = ref(countryCode.value)
 const draftCurrency = ref(currencyCode.value)
 const root = ref<HTMLElement | null>(null)
+const shippingStatusMessage = computed(() => t(`shippingPolicy.region.${shippingDestinationState.value}`))
 
 watch([countryCode, currencyCode], () => {
   if (!isOpen.value) {
@@ -106,6 +108,8 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
+
+      <p class="store-region-policy" role="status">{{ shippingStatusMessage }}</p>
 
       <button class="store-region-apply" type="button" @click="applySelection">
         {{ t('common.regionPicker.apply') }}
@@ -267,6 +271,13 @@ onBeforeUnmount(() => {
 .store-region-apply:hover {
   color: var(--store-ink);
   background: transparent;
+}
+
+.store-region-policy {
+  margin: 12px 0 0;
+  color: var(--store-muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 @media (max-width: 820px) {

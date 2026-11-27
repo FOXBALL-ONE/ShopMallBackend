@@ -12,6 +12,7 @@ import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import tools.jackson.databind.ObjectMapper
 import top.foxball.shopmall.config.OrderProperties
+import top.foxball.shopmall.config.ShippingPolicy
 import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
@@ -68,6 +69,14 @@ class OrderCheckoutQuotationTest {
     private val numberGenerator = mock(OrderNoGenerator::class.java)
     private val objectMapper = ObjectMapper()
     private val customer = User(id = 7, emailVerified = true)
+    private val testShippingPolicy = ShippingPolicy(
+        policies = mapOf(
+            "US" to ShippingPolicy.CountryPolicy(
+                fee = BigDecimal.ZERO,
+                freeShippingThreshold = BigDecimal.ZERO,
+            ),
+        ),
+    )
     private val address = DeliveryAddressItem(name = "Test Buyer", country = "US", city = "Seattle", address1 = "1 Market Street")
     private val command = PlaceOrderCommand(
         items = listOf(OrderLineCommand(10, 3)),
@@ -81,7 +90,7 @@ class OrderCheckoutQuotationTest {
         idempotency, issuedKeys, numberGenerator, OrderProperties(), objectMapper,
         Clock.fixed(Instant.parse("2026-11-22T03:00:00Z"), ZoneOffset.UTC),
         mock(OutboxEventRepository::class.java), products, mock(CheckoutCancellationGuard::class.java),
-        NoOpTransactionManager(), checkoutQuoteService = quotes,
+        NoOpTransactionManager(), shippingPolicy = testShippingPolicy, checkoutQuoteService = quotes,
     )
 
     @Test
@@ -97,6 +106,7 @@ class OrderCheckoutQuotationTest {
             quotes.validate(
                 7, requireNotNull(command.quoteId), address.id, shippingAddress, CheckoutCurrency.CNY, command.items,
                 sourcePrices, mapOf(10L to CheckoutVariantOptions("SKU-10", "Blue", null, emptyMap())),
+                testShippingPolicy.fingerprint("US"),
             ),
         ).thenReturn(pricing)
         `when`(numberGenerator.next()).thenReturn("ORDER-CNY")

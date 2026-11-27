@@ -90,6 +90,15 @@ class OrderController(
 
         data class AttributeData(val code: String, val value: String)
 
+        data class ShippingPolicyData(
+            val currency: String,
+            val method: String,
+            val fee: BigDecimal,
+            @param:JsonProperty("free_shipping_threshold") val freeShippingThreshold: BigDecimal,
+            @param:JsonProperty("min_business_days") val minBusinessDays: Int,
+            @param:JsonProperty("max_business_days") val maxBusinessDays: Int,
+        )
+
         data class ItemData(
             @param:JsonProperty("variant_id")
             val variantId: Long,
@@ -115,6 +124,10 @@ class OrderController(
             val itemsSubtotal: BigDecimal,
             @param:JsonProperty("shipping_fee")
             val shippingFee: BigDecimal,
+            @param:JsonProperty("shipping_method")
+            val shippingMethod: String,
+            @param:JsonProperty("shipping_policy")
+            val shippingPolicy: ShippingPolicyData,
             @param:JsonProperty("tax_amount")
             val taxAmount: BigDecimal,
             @param:JsonProperty("discount_amount")
@@ -145,6 +158,15 @@ class OrderController(
             paymentProvider = quote.currency.paymentProvider,
             itemsSubtotal = quote.amounts.itemsSubtotal,
             shippingFee = quote.amounts.shippingFee,
+            shippingMethod = quote.shippingMethod,
+            shippingPolicy = ShippingPolicyData(
+                currency = quote.shippingPolicy.currency,
+                method = quote.shippingPolicy.method,
+                fee = quote.shippingPolicy.fee,
+                freeShippingThreshold = quote.shippingPolicy.freeShippingThreshold,
+                minBusinessDays = quote.shippingPolicy.minBusinessDays,
+                maxBusinessDays = quote.shippingPolicy.maxBusinessDays,
+            ),
             taxAmount = quote.amounts.taxAmount,
             discountAmount = quote.amounts.discountAmount,
             totalAmount = quote.amounts.totalAmount,

@@ -84,6 +84,29 @@ export interface ShipmentPageResponse extends ShipmentListResponse {
 
 export type ShipmentMutationResponse = AdminShipment;
 
+export interface ShipmentCarrierOption {
+    carrier_code: CarrierCode;
+    requires_tracking_no: boolean;
+}
+
+export interface ShipmentOrderOptions {
+    can_create: boolean;
+    can_dispatch: boolean;
+    block_reason: string | null;
+    carriers: ShipmentCarrierOption[];
+}
+
+export interface ShipmentRecovery {
+    retryable: boolean;
+    task_status: string | null;
+    last_error_code: string | null;
+    task_type: string | null;
+}
+
+export interface ShipmentRecoveryPayload {
+    reason: string;
+}
+
 export interface ShipmentDeleteResponse {
     shipment_no: string;
     status: "DELETED";

@@ -157,6 +157,15 @@ shopmall:
     max-quantity-per-line: "${ORDER_SINGLE_SKU_LIMIT:99}"
     creation-window-minutes: "${ORDER_CREATION_WINDOW_MINUTES:10}"
     idempotency-key-ttl-minutes: "${ORDER_KEY_TTL_MINUTES:10}"
+  shipping:
+    policies:
+      US:
+        currency: "${SHIPPING_US_CURRENCY:USD}"
+        method: "${SHIPPING_US_METHOD:standard}"
+        fee: "${SHIPPING_US_FEE_USD:6.00}"
+        free-shipping-threshold: "${SHIPPING_US_FREE_THRESHOLD_USD:79.00}"
+        min-business-days: "${SHIPPING_US_MIN_BUSINESS_DAYS:3}"
+        max-business-days: "${SHIPPING_US_MAX_BUSINESS_DAYS:5}"
   support-ticket:
     create-rate-limit: "${SUPPORT_TICKET_CREATE_RATE_LIMIT:5}"
     create-rate-window-seconds: "${SUPPORT_TICKET_CREATE_RATE_WINDOW_SECONDS:600}"

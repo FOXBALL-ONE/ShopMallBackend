@@ -9,7 +9,7 @@ const {
   addresses, selectedAddressId, clientMessage, pendingOrder, pendingSubmission, submissionState, hasOrderConflict,
   selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview,
   isLoading, preparationFailed, isSubmitting, requestError, hasOpenedPayment, cartItems, unavailableItems, changedQuantities,
-  exceedsOrderLineLimit, changedQuotedItems, pricedOrder, currency, isOrderLocked, isExpired, retrySeconds, lines,
+  exceedsOrderLineLimit, changedQuotedItems, pricedOrder, quotedDelivery, currency, isOrderLocked, isExpired, retrySeconds, lines,
   canPay, payButtonLabel, deadlineLabel, addressLabel, optionAvailable, confirmQuoteSpecifications, refreshCartForQuote,
   loadCheckout, openPaymentCheckout,
   providerName, isPaymentProcessing, isCancellationPending, retryLabel
@@ -182,6 +182,7 @@ useHead(() => ({
           <small v-if="availableOptions.length && !optionAvailable(paymentOptions[1])" class="payment-option-hint">
             {{ t('customerPayment.alipayUnavailable') }}
           </small>
+          <small class="payment-option-hint">{{ t('shippingPolicy.paymentCurrency') }}</small>
         </fieldset>
         <div v-else class="fixed-payment">
           <span>{{ t('customerPayment.method') }}</span>
@@ -215,9 +216,11 @@ useHead(() => ({
         <div v-if="pricedOrder" class="summary-totals" aria-live="polite">
           <div><span>{{ t('checkoutPage.subtotal') }}</span><strong>{{ formatMoney(pricedOrder.items_subtotal, currency) }}</strong></div>
           <div><span>{{ t('checkoutPage.delivery') }}</span><strong>{{ formatMoney(pricedOrder.shipping_fee, currency) }}</strong></div>
+          <div v-if="quotedDelivery"><span>{{ quotedDelivery.service }}</span><strong>{{ quotedDelivery.estimate }}</strong></div>
           <div><span>{{ t('checkoutPage.tax') }}</span><strong>{{ formatMoney(pricedOrder.tax_amount, currency) }}</strong></div>
           <div v-if="Number(pricedOrder.discount_amount)"><span>{{ t('orderDetail.discount') }}</span><strong>−{{ formatMoney(pricedOrder.discount_amount, currency) }}</strong></div>
           <div class="total-line"><span>{{ t('checkoutPage.total') }} ({{ currency }})</span><strong>{{ formatMoney(pricedOrder.total_amount, currency) }}</strong></div>
+          <p v-if="quotedDelivery" class="import-charges-note">{{ t('shippingPolicy.importCharges') }}</p>
         </div>
         <div v-if="!isOrderLocked && (isQuoting || quoteNeedsReview)" class="quote-feedback" role="status">
           {{ isQuoting ? t('customerPayment.quoting') : t('customerPayment.quoteChanged') }}
@@ -421,6 +424,7 @@ useHead(() => ({
 .summary-totals > div strong { color: var(--store-ink); font-size: 10px; font-weight: 600; }
 .summary-totals .total-line { margin-top: 8px; padding: 15px 0 11px; border-top: 1px solid var(--store-line); color: var(--store-ink); font-size: 12px; }
 .summary-totals .total-line strong { color: var(--store-wine); font-family: 'Playfair Display', Georgia, serif; font-size: 25px; font-weight: 500; }
+.import-charges-note { margin: 0; color: var(--store-muted); font-size: 11px; }
 .summary-warning { display: flex; align-items: flex-start; gap: 7px; margin: 6px 17px 12px; padding: 9px 10px; color: #8d3140; background: #fff1f1; font-size: 9px; line-height: 1.45; }
 .summary-warning .iconify { width: 13px; height: 13px; flex: 0 0 auto; }
 .summary-review-items { margin: 6px 0; padding-inline-start: 16px; }
