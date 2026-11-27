@@ -23,7 +23,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 
-@SpringBootTest
+@SpringBootTest(
+    properties = [
+        "spring.datasource.url=jdbc:h2:mem:product-aggregate-transaction;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE",
+    ],
+)
 @ActiveProfiles("test")
 @MockitoBean(name = "redisMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 @MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])
