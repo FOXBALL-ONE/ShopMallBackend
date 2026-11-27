@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
@@ -24,7 +25,6 @@ import top.foxball.shopmall.entity.jdbc.StoredFile
 import top.foxball.shopmall.service.DownloadableFile
 import top.foxball.shopmall.service.FileDetails
 import top.foxball.shopmall.service.FileService
-import top.foxball.shopmall.service.SUPPORT_TICKET_DOWNLOAD_SCOPE
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.nio.file.Files
 import java.nio.file.Path
@@ -98,40 +98,19 @@ class FileControllerTest {
     }
 
     @Test
-    fun `downloads support ticket scoped links through the ordinary download endpoint`() {
+    fun `ordinary download retires the legacy support ticket link scope`() {
         val fileId = UUID.randomUUID()
-        val path = tempDir.resolve("support-ticket.txt")
-        Files.writeString(path, "payload")
-        `when`(
-            fileService.openSignedDownload(
-                fileId,
-                SUPPORT_TICKET_DOWNLOAD_SCOPE,
-                2_000_000_000,
-                "nonce-2",
-                "signature-2",
-                null,
-                false,
-            ),
-        ).thenReturn(DownloadableFile(path, "support-ticket.txt", MediaType.TEXT_PLAIN_VALUE, 7))
 
         mockMvc.perform(
             get("/api/files/$fileId/download")
-                .queryParam("scope", SUPPORT_TICKET_DOWNLOAD_SCOPE)
+                .queryParam("scope", "support-ticket")
                 .queryParam("expires", "2000000000")
                 .queryParam("nonce", "nonce-2")
                 .queryParam("signature", "signature-2"),
         )
-            .andExpect(status().isOk)
+            .andExpect(status().isNotFound)
 
-        verify(fileService).openSignedDownload(
-            fileId,
-            SUPPORT_TICKET_DOWNLOAD_SCOPE,
-            2_000_000_000,
-            "nonce-2",
-            "signature-2",
-            null,
-            false,
-        )
+        verifyNoInteractions(fileService)
     }
 
     @Test

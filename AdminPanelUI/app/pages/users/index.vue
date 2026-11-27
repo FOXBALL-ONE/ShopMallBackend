@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ChevronsUpDown, ImagePlus, KeyRound, Pencil, Plus, Trash2, X } from '@lucide/vue'
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, onScopeDispose, reactive, ref } from 'vue'
 import type {
   AutoCompleteOption,
   DataTableColumns,
@@ -20,12 +20,21 @@ import type {
   AdminUserMutation,
   AdminUserRole,
   AdminUserStatus,
+  AdminUserSupportResult,
 } from '~/types/user'
 
 definePageMeta({ layout: 'default' })
 
 type EditorMode = 'create' | 'edit'
 type BatchAction = 'enable' | 'disable' | 'customer' | 'admin' | 'active' | 'inactive' | 'restore'
+type SupportAction = 'grant' | 'revoke' | 'disable' | 'restore'
+
+const supportActionLabels: Record<SupportAction, string> = {
+  grant: '授权为客服',
+  revoke: '撤销客服权限',
+  disable: '停用客服',
+  restore: '恢复客服',
+}
 
 const api = useUserApi()
 const productApi = useProductApi()
@@ -50,6 +59,14 @@ const passwordUser = ref<AdminUserListItem | null>(null)
 const formRef = ref<FormInst | null>(null)
 const passwordFormRef = ref<FormInst | null>(null)
 const passwordSaving = ref(false)
+const supportAction = ref<SupportAction | null>(null)
+const supportReason = ref('')
+const supportNotice = ref('')
+const supportSaving = ref(false)
+const supportRefreshing = ref(false)
+const supportNeedsRefresh = ref(false)
+let userListSequence = 0
+let userDetailSequence = 0
 
 const filters = reactive<{
   keyword: string
@@ -110,9 +127,11 @@ const passwordForm = reactive({
 })
 
 const roleOptions = [
-  { label: '客户', value: 'CUSTOMER' },
+  { label: '普通顾客', value: 'CUSTOMER' },
   { label: '管理员', value: 'ADMIN' },
+  { label: '平台客服', value: 'SUPPORT' },
 ]
+const editableRoleOptions = roleOptions.filter(option => option.value !== 'SUPPORT')
 
 const statusOptions = [
   { label: '正常', value: 'ACTIVE' },
@@ -199,11 +218,25 @@ const selectedRows = computed(() => {
   const ids = new Set(checkedRowKeys.value.map(Number))
   return users.value.filter(item => ids.has(item.id))
 })
-const selectedAvailable = computed(() => selectedRows.value.filter(item => item.status !== 'DELETED'))
-const selectedDeleted = computed(() => selectedRows.value.filter(item => item.status === 'DELETED'))
+const selectedAvailable = computed(() => selectedRows.value.filter(item => item.role !== 'SUPPORT' && item.status !== 'DELETED'))
+const selectedDeleted = computed(() => selectedRows.value.filter(item => item.role !== 'SUPPORT' && item.status === 'DELETED'))
 const isEditingSelf = computed(() => (
   editorMode.value === 'edit' && editingUser.value?.id === currentAdminId.value
 ))
+const supportProfile = computed(() => editingUser.value?.role === 'SUPPORT')
+const supportActions = computed<SupportAction[]>(() => {
+  const user = editingUser.value
+  if (!user || user.auth_version == null || !Number.isSafeInteger(user.auth_version)
+    || user.auth_version < 0 || user.status === 'DELETED') return []
+  const canLogin = user.enabled && user.status === 'ACTIVE'
+  if (user.role === 'CUSTOMER') return canLogin ? ['grant'] : []
+  if (user.role === 'SUPPORT') return canLogin ? ['revoke', 'disable'] : ['revoke', 'restore']
+  return []
+})
+const showsSupportReason = computed(() => supportAction.value === 'grant' || supportAction.value === 'revoke')
+const supportReasonError = computed(() => showsSupportReason.value && supportReason.value.trim().length > 200
+  ? '授权说明最多 200 个字符。'
+  : '')
 const resultSummary = computed(() => {
   if (loading.value) return '正在加载用户…'
   if (users.value.length === 0) return '当前条件下没有用户'
@@ -282,7 +315,7 @@ function renderCodeOption(option: AutoCompleteOption) {
 }
 
 function roleLabel(role: AdminUserRole): string {
-  return role === 'ADMIN' ? '管理员' : '客户'
+  return roleOptions.find(option => option.value === role)?.label ?? role
 }
 
 function statusLabel(status: AdminUserStatus): string {
@@ -332,6 +365,7 @@ function resetForm() {
 }
 
 async function loadUsers() {
+  const sequence = ++userListSequence
   loading.value = true
   try {
     const query: AdminUserListQuery = {
@@ -343,6 +377,7 @@ async function loadUsers() {
     if (filters.status) query.status = filters.status
     if (filters.enabled !== null) query.enabled = filters.enabled === 'enabled'
     const data = await api.list(query)
+    if (sequence !== userListSequence) return
     const pageCount = Math.max(data.pagination.total_pages, 1)
     if (pagination.page > pageCount) {
       pagination.page = pageCount
@@ -354,12 +389,13 @@ async function loadUsers() {
     pagination.totalItems = data.pagination.total_items
     checkedRowKeys.value = []
   } catch (error) {
+    if (sequence !== userListSequence) return
     users.value = []
     pagination.totalItems = 0
     pagination.pageCount = 1
     message.error(`加载用户失败：${errorMessage(error)}`)
   } finally {
-    loading.value = false
+    if (sequence === userListSequence) loading.value = false
   }
 }
 
@@ -389,20 +425,26 @@ async function changePageSize(size: number) {
 }
 
 function openCreate() {
+  userDetailSequence++
   editorMode.value = 'create'
   editingUser.value = null
+  editorLoading.value = false
+  supportNeedsRefresh.value = false
   resetForm()
   editorOpen.value = true
 }
 
 async function openEdit(row: AdminUserListItem) {
+  const sequence = ++userDetailSequence
   editorMode.value = 'edit'
   editingUser.value = null
+  supportNeedsRefresh.value = false
   resetForm()
   editorOpen.value = true
   editorLoading.value = true
   try {
     const detail = await api.getOne(row.id)
+    if (sequence !== userDetailSequence || !editorOpen.value) return
     editingUser.value = detail
     form.email = detail.email
     form.username = detail.username
@@ -419,18 +461,124 @@ async function openEdit(row: AdminUserListItem) {
     form.enabled = detail.enabled
     form.status = detail.status
   } catch (error) {
+    if (sequence !== userDetailSequence || !editorOpen.value) return
     editorOpen.value = false
     message.error(`加载用户详情失败：${errorMessage(error)}`)
   } finally {
-    editorLoading.value = false
+    if (sequence === userDetailSequence) editorLoading.value = false
   }
 }
 
 function closeEditor() {
-  if (saving.value || pendingAvatarUploads.value > 0) return
+  if (saving.value || pendingAvatarUploads.value > 0 || supportAction.value) return
+  userDetailSequence++
+  editorLoading.value = false
   editorOpen.value = false
   editingUser.value = null
   resetForm()
+}
+
+function startSupportAction(action: SupportAction) {
+  if (!supportActions.value.includes(action) || saving.value || supportSaving.value || supportNeedsRefresh.value) return
+  supportReason.value = ''
+  supportNotice.value = ''
+  supportNeedsRefresh.value = false
+  supportAction.value = action
+}
+
+function applySupportAccount(account: Pick<AdminUserDetail, 'id' | 'role' | 'enabled' | 'status' | 'auth_version'>) {
+  const current = editingUser.value
+  if (current?.id === account.id) {
+    editingUser.value = { ...current, ...account }
+    form.role = account.role
+    form.enabled = account.enabled
+    form.status = account.status
+  }
+  users.value = users.value.map(row => row.id === account.id
+    ? { ...row, role: account.role, enabled: account.enabled, status: account.status }
+    : row)
+}
+
+async function refreshSupportAccount(userId: number, unavailable = false) {
+  const sequence = userDetailSequence
+  supportRefreshing.value = true
+  supportNeedsRefresh.value = true
+  try {
+    const current = await api.getOne(userId)
+    if (sequence !== userDetailSequence || editingUser.value?.id !== userId || !editorOpen.value) return
+    if (unavailable) current.auth_version = null
+    applySupportAccount(current)
+    supportNeedsRefresh.value = false
+    await loadUsers()
+  } catch (error) {
+    if (sequence !== userDetailSequence || editingUser.value?.id !== userId || !editorOpen.value) return
+    const { statusCode } = error as { statusCode?: number }
+    if (statusCode === 404) {
+      supportAction.value = null
+      closeEditor()
+      await loadUsers()
+      message.warning('此账号已无法查看，请重新选择用户。')
+    } else {
+      supportNotice.value = `核对最新授权状态失败。${errorMessage(error)}`
+    }
+  } finally {
+    supportRefreshing.value = false
+  }
+}
+
+async function submitSupportAction() {
+  const action = supportAction.value
+  const target = editingUser.value
+  if (!action || target?.auth_version == null || !supportActions.value.includes(action)
+    || supportSaving.value || supportRefreshing.value || supportNeedsRefresh.value || supportReasonError.value) return
+  const adminId = currentAdminId.value ?? undefined
+  const sequence = userDetailSequence
+  const usesRole = action === 'grant' || action === 'revoke'
+  const reason = usesRole ? supportReason.value.trim() : ''
+  supportSaving.value = true
+  supportNotice.value = ''
+  try {
+    const result: AdminUserSupportResult = await api.updateSupport(target.id, usesRole ? 'support-role' : 'support-availability', {
+      enabled: action === 'grant' || action === 'restore',
+      expected_auth_version: target.auth_version,
+      ...(reason ? { reason } : {}),
+    }, adminId)
+    if (sequence !== userDetailSequence) return
+    applySupportAccount({ id: result.user_id, role: result.role, enabled: result.enabled, status: result.status, auth_version: result.auth_version })
+    supportAction.value = null
+    message.success(result.changed_at
+      ? `${supportActionLabels[action]}成功，实际收回 ${result.released_ticket_count} 张未关闭工单。`
+      : '账号已处于目标状态，实际收回 0 张工单。')
+    await refreshSupportAccount(target.id)
+    if (supportNeedsRefresh.value) message.warning(supportNotice.value)
+  } catch (error) {
+    if (sequence !== userDetailSequence) return
+    const { statusCode, data } = error as { statusCode?: number; data?: { data?: { error?: string } } }
+    if (statusCode === 409) {
+      const code = data?.data?.error
+      const unavailable = code === 'SUPPORT_ROLE_SOURCE_DISABLED'
+      if (unavailable) {
+        applySupportAccount({ ...target, auth_version: null })
+        supportNotice.value = '当前环境通过配置管理客服授权，页面中的授权操作已关闭。'
+      } else if (code === 'SUPPORT_ACCOUNT_STATE_CONFLICT') {
+        supportNotice.value = action === 'grant'
+          ? '仅启用且状态为正常的普通顾客可以授权为客服。请核对刷新后的账号状态。'
+          : '账号状态已变化，请核对刷新后的角色和登录状态。'
+      } else if (code === 'AUTH_VERSION_CONFLICT') {
+        supportNotice.value = '授权版本已变化。请核对刷新后的账号和工单数量，再次确认。'
+      } else {
+        supportNotice.value = '客服权限操作发生冲突。请核对刷新后的账号和工单数量，再次确认。'
+      }
+      await refreshSupportAccount(target.id, unavailable)
+    } else if (statusCode === 404 || statusCode === 408 || statusCode === undefined || statusCode >= 500) {
+      supportNotice.value = '正在核对最新授权状态。请检查刷新后的角色、状态和审计记录。'
+      await refreshSupportAccount(target.id)
+    } else {
+      supportNotice.value = errorMessage(error)
+    }
+  } finally {
+    supportSaving.value = false
+  }
 }
 
 function openPasswordModal(row: AdminUserListItem) {
@@ -493,6 +641,7 @@ async function uploadAvatar(options: UploadCustomRequestOptions) {
 }
 
 function changeFormStatus(status: AdminUserStatus) {
+  if (supportProfile.value) return
   if (status === 'DELETED' && editorMode.value === 'edit' && editingUser.value?.status !== 'DELETED') {
     message.info('请使用“标记删除”操作将用户设置为已删除状态')
     return
@@ -502,6 +651,7 @@ function changeFormStatus(status: AdminUserStatus) {
 }
 
 async function submitEditor() {
+  if (supportAction.value || supportSaving.value || supportRefreshing.value || supportNeedsRefresh.value) return
   if (pendingAvatarUploads.value > 0) {
     message.info('头像仍在上传，请稍候')
     return
@@ -511,7 +661,7 @@ async function submitEditor() {
   } catch {
     return
   }
-  if (form.status !== 'ACTIVE' && form.enabled) {
+  if (!supportProfile.value && form.status !== 'ACTIVE' && form.enabled) {
     message.warning('非正常状态的用户不能允许登录')
     return
   }
@@ -557,6 +707,7 @@ async function submitEditor() {
 }
 
 function confirmDelete(row: AdminUserListItem) {
+  if (row.role === 'SUPPORT') return
   confirmDeleteRequest({
     title: '逻辑删除用户',
     content: `确认将用户 ${row.username} 标记为“已删除”？账号会立即禁止登录，但订单、工单和物流数据会保留；之后可单独执行彻底删除。`,
@@ -695,7 +846,7 @@ function handleBatchSelect(key: string) {
 const columns: DataTableColumns<AdminUserListItem> = [
   {
     type: 'selection',
-    disabled: row => row.id === currentAdminId.value,
+    disabled: row => row.id === currentAdminId.value || row.role === 'SUPPORT',
   },
   {
     title: '用户',
@@ -716,10 +867,10 @@ const columns: DataTableColumns<AdminUserListItem> = [
   {
     title: '角色',
     key: 'role',
-    width: 100,
+    width: 110,
     render: row => h(
       NTag,
-      { size: 'small', type: row.role === 'ADMIN' ? 'info' : 'default', bordered: false },
+      { size: 'small', type: row.role === 'ADMIN' ? 'info' : row.role === 'SUPPORT' ? 'success' : 'default', bordered: false },
       { default: () => roleLabel(row.role) },
     ),
   },
@@ -727,10 +878,13 @@ const columns: DataTableColumns<AdminUserListItem> = [
     title: '账号状态',
     key: 'status',
     width: 130,
-    render: row => h('div', { class: 'status-cell' }, [
-      h(NTag, { size: 'small', type: statusTagType(row.status), bordered: false }, { default: () => statusLabel(row.status) }),
-      h('span', { class: row.enabled ? 'login-allowed' : 'login-blocked' }, row.enabled ? '可登录' : '禁止登录'),
-    ]),
+    render: row => {
+      const canLogin = row.enabled && row.status === 'ACTIVE'
+      return h('div', { class: 'status-cell' }, [
+        h(NTag, { size: 'small', type: statusTagType(row.status), bordered: false }, { default: () => statusLabel(row.status) }),
+        h('span', { class: canLogin ? 'login-allowed' : 'login-blocked' }, canLogin ? '可登录' : '禁止登录'),
+      ])
+    },
   },
   {
     title: '邮箱验证',
@@ -779,7 +933,8 @@ const columns: DataTableColumns<AdminUserListItem> = [
           size: 'small',
           tertiary: true,
           type: 'error',
-          disabled: row.status === 'DELETED' || row.id === currentAdminId.value,
+          disabled: row.status === 'DELETED' || row.role === 'SUPPORT' || row.id === currentAdminId.value,
+          title: row.role === 'SUPPORT' ? '请先撤销客服权限' : undefined,
           loading: deletingUserId.value === row.id,
           onClick: () => confirmDelete(row),
         },
@@ -791,7 +946,7 @@ const columns: DataTableColumns<AdminUserListItem> = [
           size: 'small',
           tertiary: true,
           type: 'error',
-          disabled: row.status !== 'DELETED' || row.id === currentAdminId.value,
+          disabled: row.status !== 'DELETED' || row.role === 'SUPPORT' || row.id === currentAdminId.value,
           loading: purgingUserId.value === row.id,
           onClick: () => confirmPurge(row),
         },
@@ -804,6 +959,11 @@ const columns: DataTableColumns<AdminUserListItem> = [
 onMounted(() => {
   void loadUsers()
 })
+
+onScopeDispose(() => {
+  userDetailSequence++
+  userListSequence++
+})
 </script>
 
 <template>
@@ -812,7 +972,7 @@ onMounted(() => {
       <div class="page-heading">
         <div>
           <h2>用户管理</h2>
-          <NText depth="3">管理客户与管理员账号、登录准入和账号生命周期。</NText>
+          <NText depth="3">管理顾客、平台客服和管理员的账号。</NText>
         </div>
         <NSpace>
           <NButton :loading="loading" @click="loadUsers">刷新</NButton>
@@ -932,9 +1092,52 @@ onMounted(() => {
       </NCard>
     </NSpace>
 
-    <NDrawer v-model:show="editorOpen" placement="right" width="min(720px, 96vw)">
+    <NDrawer :show="editorOpen" placement="right" width="min(720px, 96vw)" @update:show="visible => { if (!visible) closeEditor() }">
       <NDrawerContent :title="editorMode === 'create' ? '新建用户' : `编辑用户 · ${editingUser?.username ?? ''}`" closable>
         <NSpin :show="editorLoading">
+          <NCard v-if="editingUser" size="small" title="客服权限" class="support-account">
+            <NDescriptions :column="2" label-placement="left" size="small">
+              <NDescriptionsItem label="用户 ID">#{{ editingUser.id }}</NDescriptionsItem>
+              <NDescriptionsItem label="角色">{{ roleLabel(editingUser.role) }}</NDescriptionsItem>
+              <NDescriptionsItem label="账号状态">{{ statusLabel(editingUser.status) }}</NDescriptionsItem>
+              <NDescriptionsItem label="登录权限">
+                {{ editingUser.enabled && editingUser.status === 'ACTIVE' ? '可登录' : '禁止登录' }}
+              </NDescriptionsItem>
+            </NDescriptions>
+            <template v-if="editingUser.last_support_role_change">
+              <NDivider>最近一次授权变更</NDivider>
+              <NDescriptions :column="2" label-placement="left" size="small">
+                <NDescriptionsItem label="操作人">用户 #{{ editingUser.last_support_role_change.actor_id }}</NDescriptionsItem>
+                <NDescriptionsItem label="时间">{{ formatDate(editingUser.last_support_role_change.changed_at) }}</NDescriptionsItem>
+                <NDescriptionsItem label="角色变更">
+                  {{ roleLabel(editingUser.last_support_role_change.previous_role) }} → {{ roleLabel(editingUser.last_support_role_change.role) }}
+                </NDescriptionsItem>
+                <NDescriptionsItem label="实际收回">{{ editingUser.last_support_role_change.released_ticket_count }} 张工单</NDescriptionsItem>
+                <NDescriptionsItem label="说明" :span="2">{{ editingUser.last_support_role_change.reason || '无' }}</NDescriptionsItem>
+              </NDescriptions>
+            </template>
+            <NSpace v-if="supportActions.length || supportNeedsRefresh" class="support-actions">
+              <NButton
+                v-if="supportNeedsRefresh"
+                size="small"
+                :loading="supportRefreshing"
+                @click="refreshSupportAccount(editingUser.id)"
+              >
+                刷新授权状态
+              </NButton>
+              <NButton
+                v-for="action in supportActions"
+                :key="action"
+                size="small"
+                :type="action === 'revoke' || action === 'disable' ? 'warning' : 'primary'"
+                :disabled="saving || supportSaving || supportNeedsRefresh"
+                secondary
+                @click="startSupportAction(action)"
+              >
+                {{ supportActionLabels[action] }}
+              </NButton>
+            </NSpace>
+          </NCard>
           <NForm ref="formRef" :model="form" :rules="formRules" label-placement="top">
             <NGrid cols="1 s:2" :x-gap="16" responsive="screen">
               <NFormItemGi label="用户名" path="username">
@@ -1045,20 +1248,20 @@ onMounted(() => {
               <NFormItemGi label="角色">
                 <NSelect
                   v-model:value="form.role"
-                  :options="roleOptions"
-                  :disabled="saving || isEditingSelf"
+                  :options="supportProfile ? roleOptions : editableRoleOptions"
+                  :disabled="saving || isEditingSelf || supportProfile"
                 />
               </NFormItemGi>
               <NFormItemGi label="账号状态">
                 <NSelect
                   :value="form.status"
                   :options="statusOptions"
-                  :disabled="saving || isEditingSelf"
+                  :disabled="saving || isEditingSelf || supportProfile"
                   @update:value="changeFormStatus"
                 />
               </NFormItemGi>
               <NFormItemGi label="允许登录">
-                <NSwitch v-model:value="form.enabled" :disabled="saving || isEditingSelf || form.status !== 'ACTIVE'" />
+                <NSwitch v-model:value="form.enabled" :disabled="saving || isEditingSelf || supportProfile || form.status !== 'ACTIVE'" />
               </NFormItemGi>
               <NFormItemGi label="邮箱已验证">
                 <NSwitch v-model:value="form.emailVerified" :disabled="saving" />
@@ -1083,13 +1286,93 @@ onMounted(() => {
         <template #footer>
           <NSpace justify="end">
             <NButton :disabled="saving || pendingAvatarUploads > 0" @click="closeEditor">取消</NButton>
-            <NButton type="primary" :loading="saving" :disabled="editorLoading || pendingAvatarUploads > 0" @click="submitEditor">
+            <NButton
+              type="primary"
+              :loading="saving"
+              :disabled="editorLoading || pendingAvatarUploads > 0 || supportSaving || supportRefreshing || supportNeedsRefresh"
+              @click="submitEditor"
+            >
               {{ editorMode === 'create' ? '创建用户' : '保存修改' }}
             </NButton>
           </NSpace>
         </template>
       </NDrawerContent>
     </NDrawer>
+
+    <NModal
+      :show="Boolean(supportAction)"
+      preset="dialog"
+      :title="supportAction ? supportActionLabels[supportAction] : ''"
+      :mask-closable="!supportSaving && !supportRefreshing"
+      :close-on-esc="!supportSaving && !supportRefreshing"
+      :closable="!supportSaving && !supportRefreshing"
+      :style="{ width: 'min(500px, calc(100vw - 32px))' }"
+      @update:show="visible => { if (!visible && !supportSaving && !supportRefreshing) supportAction = null }"
+    >
+      <NSpace v-if="editingUser && supportAction" vertical :size="12">
+        <NDescriptions :column="1" label-placement="left" size="small">
+          <NDescriptionsItem label="目标用户">{{ editingUser.username }} · 用户 #{{ editingUser.id }}</NDescriptionsItem>
+          <NDescriptionsItem label="当前状态">
+            {{ roleLabel(editingUser.role) }} · {{ statusLabel(editingUser.status) }} ·
+            {{ editingUser.enabled && editingUser.status === 'ACTIVE' ? '可登录' : '禁止登录' }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="操作结果">
+            <template v-if="supportAction === 'grant'">普通顾客 → 平台客服，可进入管理端「工单支持」。授权期间，此账号无法使用商城个人功能。</template>
+            <template v-else-if="supportAction === 'revoke'">
+              平台客服 → 普通顾客。
+              {{ editingUser.enabled && editingUser.status === 'ACTIVE' ? '撤权后可重新登录商城。' : '撤权后账号仍处于停用状态。' }}
+            </template>
+            <template v-else-if="supportAction === 'disable'">保留平台客服角色，账号须恢复后才可登录。</template>
+            <template v-else>恢复平台客服登录，已交接工单按当前归属继续处理。</template>
+          </NDescriptionsItem>
+          <NDescriptionsItem label="会话影响">
+            <template v-if="supportAction === 'restore'">用户须重新登录管理端。</template>
+            <template v-else-if="supportAction === 'grant'">当前登录会话将退出，用户须重新登录管理端。</template>
+            <template v-else>当前登录会话将退出。</template>
+          </NDescriptionsItem>
+          <NDescriptionsItem v-if="supportAction === 'revoke' || supportAction === 'disable'" label="预计收回">
+            {{ editingUser.active_ticket_count }} 张未关闭工单，实际数量以提交结果为准。
+          </NDescriptionsItem>
+        </NDescriptions>
+        <NFormItem v-if="showsSupportReason" :label="supportAction === 'grant' ? '授权说明（选填）' : '撤权说明（选填）'">
+          <div class="field-with-hint">
+            <NInput
+              v-model:value="supportReason"
+              type="textarea"
+              :rows="3"
+              :status="supportReasonError ? 'error' : undefined"
+              :disabled="supportSaving || supportRefreshing"
+            />
+            <small class="field-hint">去除首尾空白后最多 200 个字符，留空可直接提交。</small>
+            <NText v-if="supportReasonError" type="error" role="alert">{{ supportReasonError }}</NText>
+          </div>
+        </NFormItem>
+        <NAlert v-if="supportNotice" type="warning">{{ supportNotice }}</NAlert>
+        <NText v-if="supportRefreshing" depth="3" role="status">正在核对最新授权状态…</NText>
+        <NText v-else-if="!supportNeedsRefresh && !supportActions.includes(supportAction)" depth="3">
+          当前账号已不符合此操作的条件，请核对上方状态及最近的授权记录。
+        </NText>
+      </NSpace>
+      <template #action>
+        <NButton :disabled="supportSaving || supportRefreshing" @click="supportAction = null">关闭</NButton>
+        <NButton
+          v-if="supportNeedsRefresh && editingUser && !supportSaving"
+          :loading="supportRefreshing"
+          @click="refreshSupportAccount(editingUser.id)"
+        >
+          重新核对
+        </NButton>
+        <NButton
+          v-if="supportAction"
+          :type="supportAction === 'revoke' || supportAction === 'disable' ? 'warning' : 'primary'"
+          :loading="supportSaving"
+          :disabled="supportRefreshing || supportNeedsRefresh || Boolean(supportReasonError) || !supportActions.includes(supportAction)"
+          @click="submitSupportAction"
+        >
+          {{ supportNotice ? '核对后确认' : `确认${supportActionLabels[supportAction]}` }}
+        </NButton>
+      </template>
+    </NModal>
 
     <NModal
       v-model:show="passwordModalOpen"
@@ -1142,6 +1425,14 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.support-account {
+  margin-bottom: 16px;
+}
+
+.support-actions {
+  margin-top: 12px;
+}
+
 .user-page {
   display: flex;
   flex-direction: column;

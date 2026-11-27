@@ -25,11 +25,11 @@ interface UserService {
     /** 按主键集合查询用户，不保证包含所有传入主键。 */
     fun getUsersByIds(ids: List<Long>): List<User>
 
-    /** 更新单个用户；账号安全属性变化时由实现层撤销已有会话。 */
-    fun updateUser(user: User): User
+    /** 在账号行锁内更新发起请求的用户资料。 */
+    fun updateProfile(userId: Long, change: (User) -> Unit): User?
 
-    /** 批量更新用户；账号安全属性变化时由实现层撤销已有会话。 */
-    fun updateUsers(users: List<User>): List<User>
+    /** 在行锁内更新指定账号；任意账号不存在时整批不写。 */
+    fun updateUsers(userIds: List<Long>, change: (User) -> Unit): List<User>?
 
     /** 修改指定用户的密码并撤销其全部登录会话；用户不存在时返回 `false`。 */
     fun updatePassword(userId: Long, newPassword: String): Boolean

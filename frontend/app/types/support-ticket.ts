@@ -48,7 +48,6 @@ export interface CustomerSupportTicketAttachment {
   content_type: string | null
   size_bytes: number
   download_url: string
-  download_expires_at: string
 }
 
 export interface CustomerSupportTicketMessage {
@@ -57,6 +56,11 @@ export interface CustomerSupportTicketMessage {
   content: string | null
   attachments: CustomerSupportTicketAttachment[]
   created_at: string | null
+}
+
+export interface CustomerSupportTicketMessagePage {
+  page?: number
+  beforeMessageId?: number
 }
 
 export interface CustomerSupportTicketDetail extends CustomerSupportTicketSummary {
@@ -69,6 +73,7 @@ export interface CustomerSupportTicketDetail extends CustomerSupportTicketSummar
   message_pagination: {
     count: number
     total: number
+    has_more?: boolean
   }
 }
 

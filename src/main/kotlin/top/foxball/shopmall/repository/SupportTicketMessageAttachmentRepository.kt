@@ -19,6 +19,16 @@ interface SupportTicketMessageAttachmentRepository : JpaRepository<SupportTicket
     fun findAllWithFileByMessageIds(
         @Param("messageIds") messageIds: Collection<Long>,
     ): List<SupportTicketMessageAttachment>
+
+    @Query(
+        "select a from SupportTicketMessageAttachment a join fetch a.file " +
+            "where a.id = :attachmentId and a.message.ticket.id = :ticketId",
+    )
+    fun findWithFileByIdAndTicketId(
+        @Param("attachmentId") attachmentId: Long,
+        @Param("ticketId") ticketId: Long,
+    ): SupportTicketMessageAttachment?
+
     @Query(
         "select count(a) from SupportTicketMessageAttachment a " +
             "where a.message.ticket.id = :ticketId",

@@ -53,8 +53,8 @@ class JwtService(secret: String) {
      * 解析出的声明；验签失败、过期、类型不符或 role 非法时 [verify] 返回 null。
      *
      * - [familyId] 仅 refresh 有（会话族标识，复用检测按族撤销）；
-     * - [role] 仅 access 有（映射为 Spring Security authority）。
-     * 二者在对方令牌类型下为 null。
+     * - [role] 绑定签发时的会话身份。部署前签发的 refresh 可能无角色。
+     * - 环境模式以 [supportGrant] 和 [sessionVersion] 校验授权，数据库模式以 [authVersion] 校验。
      */
     data class Claims(
         val userId: Long,
@@ -64,6 +64,11 @@ class JwtService(secret: String) {
         val role: String?,
         val issuedAt: LocalDateTime,
         val expiresAt: LocalDateTime,
+        val supportGrant: UUID? = null,
+        val sessionVersion: UUID? = null,
+        val development: Boolean = false,
+        val adminSession: Boolean = false,
+        val authVersion: Long? = null,
     )
 
     /**
@@ -79,7 +84,7 @@ class JwtService(secret: String) {
     /**
      * 签发一张 JWT。[type] 决定写入哪些 claim：
      * - [TokenType.ACCESS]：写入 `role`，忽略 [familyId]；[role] 必须非 null 且在已知角色集内。
-     * - [TokenType.REFRESH]：写入 `fam`，忽略 [role]；[familyId] 必须非 null。
+     * - [TokenType.REFRESH]：写入 `fam`，并用 [role] 绑定会话身份。
      *
      * [jti] 可显式传入（刷新轮换时由调用方预生成，供 Lua 原子写入 `replacedBy`），缺省随机。
      * [ttlSeconds] 必须大于 0；[jti] 必须是合法 UUID；access 的 [role] 与 refresh 的 [familyId] 必须满足各自约束。
@@ -92,23 +97,43 @@ class JwtService(secret: String) {
         familyId: String? = null,
         role: String? = null,
         jti: String = UUID.randomUUID().toString(),
+        supportGrant: UUID? = null,
+        sessionVersion: UUID? = null,
+        development: Boolean = false,
+        adminSession: Boolean = false,
+        authVersion: Long? = null,
     ): IssuedToken {
         require(ttlSeconds > 0) { "JWT 有效期必须大于 0" }
         require(runCatching { UUID.fromString(jti) }.isSuccess) { "jti 必须是合法 UUID" }
         when (type) {
             TokenType.ACCESS -> {
                 require(role != null) { "access 令牌必须提供 role" }
-                require(role in KNOWN_ROLES) { "access 令牌的 role 不在已知角色集内：$role" }
             }
             TokenType.REFRESH -> {
                 require(familyId != null) { "refresh 令牌必须提供 familyId" }
                 require(runCatching { UUID.fromString(familyId) }.isSuccess) { "familyId 必须是合法 UUID" }
             }
         }
+        require(role == null || role in KNOWN_ROLES) { "令牌的 role 不在已知角色集内" }
+        require(validSessionBinding(role, supportGrant, sessionVersion, authVersion, adminSession)) {
+            "令牌的授权模式、角色或会话入口不匹配"
+        }
+        require(!development || type == TokenType.ACCESS && role == "ADMIN") { "开发令牌必须是管理员访问令牌" }
         // iat/exp 约定为秒级，统一截断到秒，使签发与回读的时间戳严格相等；以 UTC 表达以匹配 JWT 纪元定义
         val now = LocalDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS)
         val exp = now.plusSeconds(ttlSeconds)
-        val payload = buildPayload(userId, jti, type, familyId, role, now, exp)
+        val payload = buildString {
+            append("""{"sub":"$userId","jti":"$jti","typ":"${type.name.lowercase()}"""")
+            if (type == TokenType.REFRESH) append(""","fam":"$familyId"""")
+            if (role != null) append(""","role":"$role"""")
+            if (supportGrant != null) append(""","grant":"$supportGrant"""")
+            if (sessionVersion != null) append(""","ver":"$sessionVersion"""")
+            if (authVersion != null) append(""","auth_version":$authVersion""")
+            if (development) append(""","dev":true""")
+            if (adminSession) append(""","aud":"admin"""")
+            else if (authVersion != null) append(""","aud":"storefront"""")
+            append(""","iat":${now.toEpochSecond(ZoneOffset.UTC)},"exp":${exp.toEpochSecond(ZoneOffset.UTC)}}""")
+        }
         val payloadSegment = base64UrlEncode(payload.toByteArray(StandardCharsets.UTF_8))
         val signingInput = "$headerSegment.$payloadSegment"
         val signature = base64UrlEncode(sign(signingInput.toByteArray(StandardCharsets.UTF_8)))
@@ -169,33 +194,6 @@ class JwtService(secret: String) {
     }
 
     /**
-     * 按 [type] 决定字段：access 写 `role` 不写 `fam`；refresh 写 `fam` 不写 `role`。
-     * `typ` 始终写入（类型强隔离的钥匙）。
-     */
-    private fun buildPayload(
-        userId: Long,
-        jti: String,
-        type: TokenType,
-        familyId: String?,
-        role: String?,
-        iat: LocalDateTime,
-        exp: LocalDateTime,
-    ): String {
-        val iatSec = iat.toEpochSecond(ZoneOffset.UTC)
-        val expSec = exp.toEpochSecond(ZoneOffset.UTC)
-        return when (type) {
-            TokenType.ACCESS -> {
-                // role 由 issue 保证非 null
-                """{"sub":"$userId","jti":"$jti","typ":"access","role":"$role","iat":$iatSec,"exp":$expSec}"""
-            }
-            TokenType.REFRESH -> {
-                // familyId 由 issue 保证非 null
-                """{"sub":"$userId","jti":"$jti","typ":"refresh","fam":"$familyId","iat":$iatSec,"exp":$expSec}"""
-            }
-        }
-    }
-
-    /**
      * 解析 payload 为 [Claims]。
      *
      * 校验顺序：`typ`（必填，缺失或非法 → null）→ `sub` → `jti`（UUID 合法性）→ `iat`/`exp`。
@@ -215,23 +213,21 @@ class JwtService(secret: String) {
         val iat = IAT_REGEX.find(payload)?.groupValues?.get(1)?.toLongOrNull() ?: return null
         val exp = EXP_REGEX.find(payload)?.groupValues?.get(1)?.toLongOrNull() ?: return null
 
-        val familyId: String?
-        val role: String?
-        when (type) {
-            TokenType.ACCESS -> {
-                // role 必须存在且在白名单内；未知角色直接 null，不回退 CUSTOMER（防静默越权降级）
-                val r = ROLE_REGEX.find(payload)?.groupValues?.get(1) ?: return null
-                if (r !in KNOWN_ROLES) return null
-                role = r
-                familyId = null
-            }
-            TokenType.REFRESH -> {
-                val fam = FAM_REGEX.find(payload)?.groupValues?.get(1) ?: return null
-                runCatching { UUID.fromString(fam) }.getOrNull() ?: return null
-                familyId = fam
-                role = null
-            }
-        }
+        val role = ROLE_REGEX.find(payload)?.groupValues?.get(1)
+        if (role == null && type == TokenType.ACCESS || role != null && role !in KNOWN_ROLES) return null
+        val familyId = if (type == TokenType.REFRESH) {
+            val fam = FAM_REGEX.find(payload)?.groupValues?.get(1) ?: return null
+            runCatching { UUID.fromString(fam) }.getOrNull() ?: return null
+            fam
+        } else null
+        val supportGrant = GRANT_REGEX.find(payload)?.groupValues?.get(1)?.let(UUID::fromString)
+        val sessionVersion = VERSION_REGEX.find(payload)?.groupValues?.get(1)?.let(UUID::fromString)
+        val authVersion = AUTH_VERSION_REGEX.find(payload)?.groupValues?.get(1)?.toLongOrNull()
+        if (authVersion == null && AUTH_VERSION_PROPERTY.containsMatchIn(payload)) return null
+        val audience = AUDIENCE_REGEX.find(payload)?.groupValues?.get(1)
+        if (audience != "admin" && audience != if (authVersion == null) null else "storefront") return null
+        val adminSession = audience == "admin"
+        if (!validSessionBinding(role, supportGrant, sessionVersion, authVersion, adminSession)) return null
 
         return Claims(
             userId = sub,
@@ -241,7 +237,25 @@ class JwtService(secret: String) {
             role = role,
             issuedAt = LocalDateTime.ofEpochSecond(iat, 0, ZoneOffset.UTC),
             expiresAt = LocalDateTime.ofEpochSecond(exp, 0, ZoneOffset.UTC),
+            supportGrant = supportGrant,
+            sessionVersion = sessionVersion,
+            development = DEV_REGEX.containsMatchIn(payload),
+            adminSession = adminSession,
+            authVersion = authVersion,
         )
+    }
+
+    private fun validSessionBinding(
+        role: String?,
+        supportGrant: UUID?,
+        sessionVersion: UUID?,
+        authVersion: Long?,
+        adminSession: Boolean,
+    ): Boolean {
+        if (authVersion != null && (authVersion < 0 || role == null || sessionVersion != null)) return false
+        if ((supportGrant != null) != (role == "SUPPORT" && authVersion == null)) return false
+        if (adminSession) return role == "ADMIN" || role == "SUPPORT"
+        return role != "SUPPORT"
     }
 
     private fun base64UrlEncode(bytes: ByteArray): String =
@@ -252,7 +266,7 @@ class JwtService(secret: String) {
 
     private companion object {
         /** 已知角色白名单；新增角色时须同步此集合，否则带新角色的 access 会被 verify 判为非法（防静默越权降级）。 */
-        val KNOWN_ROLES: Set<String> = setOf("CUSTOMER", "ADMIN")
+        val KNOWN_ROLES: Set<String> = setOf("CUSTOMER", "ADMIN", "SUPPORT")
 
         val SUB_REGEX = Regex(""""sub"\s*:\s*"?(\d+)"?""")
         val JTI_REGEX = Regex(""""jti"\s*:\s*"([0-9a-fA-F-]{36})"""")
@@ -262,5 +276,11 @@ class JwtService(secret: String) {
         val FAM_REGEX = Regex(""""fam"\s*:\s*"([0-9a-fA-F-]{36})"""")
         // role 放宽为大写+下划线，避免新增角色时正则失配；真正的约束放在 parseClaims 的白名单校验里
         val ROLE_REGEX = Regex(""""role"\s*:\s*"([A-Z_]+)"""")
+        val GRANT_REGEX = Regex(""""grant"\s*:\s*"([^"]*)"""")
+        val VERSION_REGEX = Regex(""""ver"\s*:\s*"([^"]*)"""")
+        val AUTH_VERSION_PROPERTY = Regex(""""auth_version"\s*:""")
+        val AUTH_VERSION_REGEX = Regex(""""auth_version"\s*:\s*(\d+)\s*[,}]""")
+        val DEV_REGEX = Regex(""""dev"\s*:\s*true\b""")
+        val AUDIENCE_REGEX = Regex(""""aud"\s*:\s*"([^"]*)"""")
     }
 }

@@ -3,6 +3,7 @@ package top.foxball.shopmall.controller
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyList
@@ -10,6 +11,7 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.Page
 import org.springframework.security.authentication.TestingAuthenticationToken
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver
@@ -23,6 +25,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
@@ -35,8 +38,13 @@ import top.foxball.shopmall.handler.GlobalExceptionHandler
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.SupportTicketRateLimitException
 import top.foxball.shopmall.controller.admin.AdminSupportTicketController
+import top.foxball.shopmall.service.AdminSupportTicketQuery
 import top.foxball.shopmall.service.CreateSupportTicketCommand
+import top.foxball.shopmall.service.DownloadableFile
 import top.foxball.shopmall.service.SendSupportTicketMessageCommand
+import top.foxball.shopmall.service.SupportTicketAssignee
+import top.foxball.shopmall.service.SupportTicketAssigneeException
+import top.foxball.shopmall.service.SupportTicketAssignmentFilter
 import top.foxball.shopmall.service.SupportTicketAttachmentView
 import top.foxball.shopmall.service.SupportTicketMessageView
 import top.foxball.shopmall.service.SupportTicketService
@@ -44,11 +52,15 @@ import top.foxball.shopmall.service.SupportTicketView
 import top.foxball.shopmall.service.UpdateSupportTicketCommand
 import top.foxball.shopmall.service.UserService
 import top.foxball.shopmall.shared.ResponseBuilder
+import java.nio.file.Files
+import java.nio.file.Path
 import java.time.Instant
-import java.time.LocalDateTime
 import java.util.UUID
 
 class SupportTicketControllerTest {
+    @TempDir
+    lateinit var tempDir: Path
+
     private lateinit var supportTicketService: SupportTicketService
     private lateinit var userService: UserService
     private lateinit var mockMvc: MockMvc
@@ -107,9 +119,9 @@ class SupportTicketControllerTest {
         mockMvc.perform(
             post("/api/support-tickets")
                 .header("Idempotency-Key", IDEMPOTENCY_KEY)
-                .param("service_type", "PRE_SALES")
-                .param("subject", "Size advice")
-                .param("content", "Which size should I choose?"),
+                .queryParam("service_type", "PRE_SALES")
+                .queryParam("subject", "Size advice")
+                .queryParam("content", "Which size should I choose?"),
         )
             .andExpect(status().isCreated)
             .andExpect(jsonPath("$.data.customer_id").value(7))
@@ -170,11 +182,8 @@ class SupportTicketControllerTest {
         mockMvc.perform(
             post("/api/support-tickets")
                 .header("Idempotency-Key", IDEMPOTENCY_KEY)
-                .param("service_type", "AFTER_SALES")
-                .param("priority", "HIGH")
-                .param("order_no", "ORD-10")
-                .param("subject", "Damaged item")
-                .param("content", "The item arrived damaged."),
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .content("service_type=AFTER_SALES&priority=HIGH&order_no=ORD-10&subject=Damaged+item&content=The+item+arrived+damaged."),
         )
             .andExpect(status().isCreated)
             .andExpect(jsonPath("$.data.order_no").value("ORD-10"))
@@ -245,6 +254,7 @@ class SupportTicketControllerTest {
                 messages = listOf(messageView("Paged message")),
                 messageTotalPages = 4,
                 messageTotalElements = 31,
+                messageHasMore = true,
             ),
         )
 
@@ -257,10 +267,39 @@ class SupportTicketControllerTest {
             .andExpect(jsonPath("$.data.messages[0].content").value("Paged message"))
             .andExpect(jsonPath("$.data.message_pagination.count").value(4))
             .andExpect(jsonPath("$.data.message_pagination.total").value(31))
+            .andExpect(jsonPath("$.data.message_pagination.has_more").value(true))
             .andExpect(jsonPath("$.data.handled_by").doesNotExist())
             .andExpect(jsonPath("$.data.messages[0].sender_id").doesNotExist())
 
         verify(supportTicketService).getCustomer(7, 3, 1, 10)
+    }
+
+    @Test
+    fun `both details accept a message cursor and only admin detail exposes the version and sender`() {
+        val detail = ticket().copy(
+            version = 4,
+            messages = listOf(messageView("Retained staff message", senderId = 88, senderType = SupportTicketMessageSender.ADMIN)),
+        )
+        authenticate(7)
+        `when`(supportTicketService.getCustomer(7, 3, 0, 1, 22)).thenReturn(detail)
+        mockMvc.perform(get("/api/support-tickets/3").queryParam("message_size", "1").queryParam("before_message_id", "22"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.message_pagination.has_more").value(false))
+            .andExpect(jsonPath("$.data.version").doesNotExist())
+            .andExpect(jsonPath("$.data.messages[0].sender_id").doesNotExist())
+            .andExpect(jsonPath("$.data.messages[0].attachments[0].download_url")
+                .value("/api/support-tickets/3/attachments/31/download"))
+
+        authenticate(99)
+        `when`(supportTicketService.getAdmin(99, 3, 0, 1, 22)).thenReturn(detail)
+        mockMvc.perform(get("/admin/api/support-tickets/3").queryParam("message_size", "1").queryParam("before_message_id", "22"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.version").value(4))
+            .andExpect(jsonPath("$.data.messages[0].sender_id").value(88))
+            .andExpect(jsonPath("$.data.messages[0].sender_username").value("#88"))
+            .andExpect(jsonPath("$.data.messages[0].sender_type").value("ADMIN"))
+            .andExpect(jsonPath("$.data.messages[0].attachments[0].download_url")
+                .value("/admin/api/support-tickets/3/attachments/31/download"))
     }
 
     @Test
@@ -307,7 +346,8 @@ class SupportTicketControllerTest {
             .andExpect(jsonPath("$.data.sender_type").value("CUSTOMER"))
             .andExpect(jsonPath("$.data.content").value("Photo attached"))
             .andExpect(jsonPath("$.data.attachments[0].file_name").value("damage.jpg"))
-            .andExpect(jsonPath("$.data.attachments[0].download_url").value("https://files.example/download"))
+            .andExpect(jsonPath("$.data.attachments[0].download_url").value("/api/support-tickets/3/attachments/31/download"))
+            .andExpect(jsonPath("$.data.attachments[0].download_expires_at").doesNotExist())
             .andExpect(jsonPath("$.data.sender_id").doesNotExist())
     }
 
@@ -338,6 +378,41 @@ class SupportTicketControllerTest {
             .andExpect(jsonPath("$.data.sender_id").value(99))
             .andExpect(jsonPath("$.data.sender_username").value("admin"))
             .andExpect(jsonPath("$.data.sender_type").value("ADMIN"))
+            .andExpect(jsonPath("$.data.attachments[0].download_url").value("/admin/api/support-tickets/3/attachments/31/download"))
+    }
+
+    @Test
+    fun `attachment endpoints serve content as private downloads and return 404 for missing association`() {
+        val path = Files.writeString(tempDir.resolve("evidence.txt"), "evidence")
+        val file = DownloadableFile(path, "evidence.txt", "text/plain", 8)
+        authenticate(7)
+        `when`(supportTicketService.downloadCustomerAttachment(7, 3, 31)).thenReturn(file)
+        mockMvc.perform(get("/api/support-tickets/3/attachments/31/download"))
+            .andExpect(status().isOk)
+            .andExpect(content().string("evidence"))
+            .andExpect(header().string("Cache-Control", "private, no-store"))
+            .andExpect(header().string("Content-Disposition", org.hamcrest.Matchers.startsWith("attachment;")))
+
+        authenticate(99)
+        `when`(supportTicketService.downloadAdminAttachment(99, 3, 31)).thenReturn(file)
+        mockMvc.perform(get("/admin/api/support-tickets/3/attachments/31/download"))
+            .andExpect(status().isOk)
+            .andExpect(content().string("evidence"))
+            .andExpect(header().string("Cache-Control", "private, no-store"))
+            .andExpect(header().string("Content-Disposition", org.hamcrest.Matchers.startsWith("attachment;")))
+        mockMvc.perform(get("/admin/api/support-tickets/3/attachments/32/download"))
+            .andExpect(status().isNotFound)
+    }
+
+    @Test
+    fun `ineligible assignment exposes a stable error for refreshing the candidate list`() {
+        authenticate(99)
+        `when`(supportTicketService.updateAssignment(99, 3, 4, 7))
+            .thenThrow(SupportTicketAssigneeException("负责人当前不可分配"))
+        mockMvc.perform(put("/admin/api/support-tickets/3/assignment")
+            .param("version", "4").param("assignee_id", "7"))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.data.error").value("SUPPORT_TICKET_ASSIGNEE_INELIGIBLE"))
     }
 
     @Test
@@ -348,6 +423,7 @@ class SupportTicketControllerTest {
             priority = SupportTicketPriority.HIGH,
             reply = "Replacement arranged.",
             idempotencyKey = IDEMPOTENCY_KEY,
+            version = 4,
         )
         `when`(supportTicketService.updateByAdmin(99, 3, command)).thenReturn(
             ticket(
@@ -363,6 +439,7 @@ class SupportTicketControllerTest {
         mockMvc.perform(
             put("/admin/api/support-tickets/3")
                 .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                .queryParam("version", "4")
                 .param("status", "RESOLVED")
                 .param("priority", "HIGH")
                 .param("reply", "Replacement arranged."),
@@ -375,6 +452,75 @@ class SupportTicketControllerTest {
             .andExpect(jsonPath("$.data.handled_by_username").value("admin"))
 
         verify(supportTicketService).updateByAdmin(99, 3, command)
+    }
+
+    @Test
+    fun `legacy admin status or priority update missing version returns a clear 400`() {
+        authenticate(99)
+        for ((field, value) in mapOf("status" to "RESOLVED", "priority" to "HIGH", "reply" to "Legacy reply")) {
+            mockMvc.perform(
+                put("/admin/api/support-tickets/3")
+                    .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                    .queryParam(field, value),
+            )
+                .andExpect(status().isBadRequest)
+                .andExpect(jsonPath("$.message").value("Required parameter \"version\" is not provided!"))
+        }
+        verifyNoInteractions(supportTicketService)
+    }
+
+    @Test
+    fun `admin update and assignment with outdated versions return 409`() {
+        authenticate(99)
+        val conflict = ObjectOptimisticLockingFailureException("SupportTicket", 3L)
+        val command = UpdateSupportTicketCommand(
+            status = SupportTicketStatus.RESOLVED,
+            idempotencyKey = IDEMPOTENCY_KEY,
+            version = 0,
+        )
+        `when`(supportTicketService.updateByAdmin(99, 3, command)).thenThrow(conflict)
+        `when`(supportTicketService.updateAssignment(99, 3, 0, 77)).thenThrow(conflict)
+
+        mockMvc.perform(
+            put("/admin/api/support-tickets/3")
+                .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                .queryParam("version", "0")
+                .queryParam("status", "RESOLVED"),
+        )
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.message").value("数据已被其他操作更新，请刷新后重试"))
+        mockMvc.perform(
+            put("/admin/api/support-tickets/3/assignment")
+                .queryParam("version", "0")
+                .queryParam("assignee_id", "77"),
+        )
+            .andExpect(status().isConflict)
+    }
+
+    @Test
+    fun `admin work queue forwards filters and assignment operations use query parameters`() {
+        authenticate(99)
+        val query = AdminSupportTicketQuery(size = 25, activeOnly = true, assignment = SupportTicketAssignmentFilter.MINE)
+        `when`(supportTicketService.listAdmin(99, query)).thenReturn(Page.empty())
+        `when`(supportTicketService.listAssignees(99)).thenReturn(listOf(SupportTicketAssignee(99, "admin")))
+        `when`(supportTicketService.updateAssignment(99, 3, 4, 99)).thenReturn(ticket(handledBy = 99).copy(version = 5))
+
+        mockMvc.perform(get("/admin/api/support-tickets").queryParam("active_only", "true").queryParam("assignment", "MINE"))
+            .andExpect(status().isOk)
+        verify(supportTicketService).listAdmin(99, query)
+        mockMvc.perform(get("/admin/api/support-tickets/assignees"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.list[0].id").value(99))
+            .andExpect(jsonPath("$.data.list[0].username").value("admin"))
+        mockMvc.perform(
+            put("/admin/api/support-tickets/3/assignment")
+                .queryParam("version", "4")
+                .queryParam("assignee_id", "99"),
+        )
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.version").value(5))
+            .andExpect(jsonPath("$.data.handled_by").value(99))
+            .andExpect(jsonPath("$.data.handled_by_username").value("admin"))
     }
 
     private fun authenticate(userId: Long) {
@@ -403,8 +549,6 @@ class SupportTicketControllerTest {
                 fileName = "damage.jpg",
                 contentType = "image/jpeg",
                 sizeBytes = 3,
-                signedDownloadUrl = "https://files.example/download",
-                downloadExpiresAt = LocalDateTime.parse("2026-08-03T02:05:00"),
             ),
         ),
         createdAt = Instant.parse("2026-08-03T02:00:00Z"),
@@ -433,6 +577,7 @@ class SupportTicketControllerTest {
         closedAt = null,
         createdAt = Instant.parse("2026-08-03T02:00:00Z"),
         updatedAt = Instant.parse("2026-08-03T02:00:00Z"),
+        version = 0,
     )
 
     private companion object {

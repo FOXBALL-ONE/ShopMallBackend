@@ -602,28 +602,26 @@ class UserController(
         )
 
         if (id != currentUserId) return builder.forbidden().message("只能更新自己的用户信息").build()
-        val user = userService.getUserById(id) ?: return builder.notFound().build()
-        // 部分更新语义：仅覆盖本次请求显式提交的字段，未提交（null）的保持不变，
-        // 避免「只改一个字段却清空其余资料」的数据丢失（见 QA S2 #1）。
-        firstName?.let { user.firstName = it }
-        lastName?.let { user.lastName = it }
-        phone?.let { user.phone = it }
-        avatar?.let { user.avatar = it }
-        locale?.let { user.locale = it }
-        currency?.let { user.currency = it }
-        birthday?.let { user.birthday = it }
-        bust?.let { user.bust = it }
-        waist?.let { user.waist = it }
-        hip?.let { user.hip = it }
-        torso?.let { user.torso = it }
-        braSize?.let { user.braSize = it }
-        cupSize?.let { user.cupSize = it }
-        weight?.let { user.weight = it }
-        weightUnit?.let { user.weightUnit = it }
-        height?.let { user.height = it }
-        lengthUnit?.let { user.lengthUnit = it }
-        marketingConsent?.let { user.marketingConsent = it }
-        val updated = userService.updateUser(user)
+        val updated = userService.updateProfile(id) { user ->
+            firstName?.let { user.firstName = it }
+            lastName?.let { user.lastName = it }
+            phone?.let { user.phone = it }
+            avatar?.let { user.avatar = it }
+            locale?.let { user.locale = it }
+            currency?.let { user.currency = it }
+            birthday?.let { user.birthday = it }
+            bust?.let { user.bust = it }
+            waist?.let { user.waist = it }
+            hip?.let { user.hip = it }
+            torso?.let { user.torso = it }
+            braSize?.let { user.braSize = it }
+            cupSize?.let { user.cupSize = it }
+            weight?.let { user.weight = it }
+            weightUnit?.let { user.weightUnit = it }
+            height?.let { user.height = it }
+            lengthUnit?.let { user.lengthUnit = it }
+            marketingConsent?.let { user.marketingConsent = it }
+        } ?: return builder.notFound().build()
         val rs = Response(
             id = requireNotNull(updated.id),
             email = updated.email,
@@ -685,29 +683,31 @@ class UserController(
         if (ids.size != 1 || ids.singleOrNull() != currentUserId) {
             return builder.forbidden().message("批量更新仅支持当前用户的一条记录").build()
         }
-        val user = userService.getUserById(currentUserId) ?: return builder.notFound().build()
-        firstName?.let { user.firstName = it }
-        lastName?.let { user.lastName = it }
-        phone?.let { user.phone = it }
-        avatar?.let { user.avatar = it }
-        locale?.let { user.locale = it }
-        currency?.let { user.currency = it }
-        marketingConsent?.let { user.marketingConsent = it }
-        val list = userService.updateUsers(listOf(user)).map {
-            UserData(
-                requireNotNull(it.id),
-                it.email,
-                it.username,
-                it.firstName,
-                it.lastName,
-                it.phone,
-                it.avatar,
-                it.locale,
-                it.currency,
-                it.marketingConsent,
-            )
-        }
-        val rs = Response(list)
+        val user = userService.updateProfile(currentUserId) { user ->
+            firstName?.let { user.firstName = it }
+            lastName?.let { user.lastName = it }
+            phone?.let { user.phone = it }
+            avatar?.let { user.avatar = it }
+            locale?.let { user.locale = it }
+            currency?.let { user.currency = it }
+            marketingConsent?.let { user.marketingConsent = it }
+        } ?: return builder.notFound().build()
+        val rs = Response(
+            listOf(
+                UserData(
+                    requireNotNull(user.id),
+                    user.email,
+                    user.username,
+                    user.firstName,
+                    user.lastName,
+                    user.phone,
+                    user.avatar,
+                    user.locale,
+                    user.currency,
+                    user.marketingConsent,
+                ),
+            ),
+        )
         return builder.ok().data(rs).build()
     }
 

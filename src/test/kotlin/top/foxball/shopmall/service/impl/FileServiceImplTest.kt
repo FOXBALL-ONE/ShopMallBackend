@@ -22,7 +22,6 @@ import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.repository.StoredFileRepository
 import top.foxball.shopmall.service.FileLinkSigner
-import top.foxball.shopmall.service.SUPPORT_TICKET_DOWNLOAD_SCOPE
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Clock
@@ -109,7 +108,7 @@ class FileServiceImplTest {
     fun `lists owner files with repository pagination`() {
         val pageable = PageRequest.of(1, 20)
         val stored = storedFile()
-        Mockito.`when`(repository.findAllByOwnerIdOrderByCreatedAtDesc(42, pageable))
+        Mockito.`when`(repository.findAllDownloadableByOwnerId(42, pageable))
             .thenReturn(PageImpl(listOf(stored), pageable, 45))
 
         val result = service.list(42, pageable)
@@ -137,17 +136,6 @@ class FileServiceImplTest {
         )
 
         assertEquals(diskPath, result.path)
-
-        val supportTicketLink = signer.sign(stored.id, SUPPORT_TICKET_DOWNLOAD_SCOPE, 300)
-        val supportTicketResult = service.openSignedDownload(
-            stored.id,
-            supportTicketLink.scope,
-            supportTicketLink.expiresAt.epochSecond,
-            supportTicketLink.nonce,
-            supportTicketLink.signature,
-        )
-
-        assertEquals(diskPath, supportTicketResult.path)
 
         val wrongOwnerLink = signer.sign(stored.id, "user:43", 300)
         assertFailsWith<top.foxball.shopmall.handler.ResourceNotFoundException> {
@@ -233,31 +221,32 @@ class FileServiceImplTest {
     }
 
     @Test
-    fun `support ticket links omit owner identifiers and are not limited by api batch size`() {
-        val constrainedService = FileServiceImpl(
-            fileRepository = repository,
-            properties = FileProperties(
-                storagePath = storageRoot.toString(),
-                baseUrl = "https://files.example.test/",
-                signingSecret = "test-file-signing-secret-must-be-long-enough",
-                maxBatchSize = 1,
-            ),
-            linkSigner = signer,
-        )
-        val files = listOf(
-            StoredFile(id = UUID.randomUUID(), ownerId = 42, originalFilename = "one.txt"),
-            StoredFile(id = UUID.randomUUID(), ownerId = 43, originalFilename = "two.txt"),
-        )
+    fun `ticket attachment files require the authorized file path even when a previous file link is valid`() {
+        val stored = storedFile()
+        val diskPath = storageRoot.resolve(stored.relativePath)
+        Files.createDirectories(diskPath.parent)
+        Files.writeString(diskPath, "payload")
+        Mockito.`when`(repository.findById(stored.id)).thenReturn(Optional.of(stored))
+        Mockito.`when`(repository.findAllByIdInAndOwnerId(listOf(stored.id), 42)).thenReturn(listOf(stored))
+        Mockito.`when`(repository.findReferencedTicketAttachmentIds(listOf(stored.id))).thenReturn(setOf(stored.id))
 
-        val response = constrainedService.createSupportTicketDownloadLinks(files)
-
-        assertEquals(listOf(SUPPORT_TICKET_DOWNLOAD_SCOPE, SUPPORT_TICKET_DOWNLOAD_SCOPE), response.map { it.scope })
-        response.forEach { details ->
-            val query = UriComponentsBuilder.fromUriString(details.signedDownloadUrl).build().queryParams
-            assertEquals(SUPPORT_TICKET_DOWNLOAD_SCOPE, query.getFirst("scope"))
-            assertFalse(details.signedDownloadUrl.contains("user:"))
+        assertEquals(diskPath, service.openAuthorizedFile(stored).path)
+        assertFailsWith<ForbiddenException> { service.createDownloadLinks(42, listOf(stored.id)) }
+        assertFailsWith<ForbiddenException> { service.createDownloadLinks(42, listOf(stored.id), "public") }
+        for (scope in listOf("support-ticket", "user:42", "public", "role:admin")) {
+            val formerLink = signer.sign(stored.id, scope, 60)
+            assertFailsWith<ResourceNotFoundException> {
+                service.openSignedDownload(
+                    stored.id,
+                    formerLink.scope,
+                    formerLink.expiresAt.epochSecond,
+                    formerLink.nonce,
+                    formerLink.signature,
+                    authenticatedUserId = 42,
+                    authenticatedAdmin = true,
+                )
+            }
         }
-        Mockito.verifyNoInteractions(repository)
     }
 
     @Test
@@ -396,6 +385,26 @@ class FileServiceImplTest {
         Mockito.verify(repository).flush()
         assertFalse(Files.exists(storageRoot.resolve(ordinaryFile.relativePath)))
         assertTrue(Files.isRegularFile(storageRoot.resolve(productImageFile.relativePath)))
+    }
+
+    @Test
+    fun `owner cleanup keeps both the metadata and disk file of a retained ticket attachment`() {
+        val attachment = storedFile()
+        val unreferenced = storedFile()
+        for (file in listOf(attachment, unreferenced)) {
+            val path = storageRoot.resolve(file.relativePath)
+            Files.createDirectories(path.parent)
+            Files.writeString(path, "payload")
+        }
+        val ids = listOf(attachment.id, unreferenced.id)
+        Mockito.`when`(repository.findAllByOwnerIdForUpdate(listOf(42L))).thenReturn(listOf(attachment, unreferenced))
+        Mockito.`when`(repository.findReferencedTicketAttachmentIds(ids)).thenReturn(setOf(attachment.id))
+
+        service.deleteAllByOwnerIds(listOf(42L))
+
+        Mockito.verify(repository).deleteAll(listOf(unreferenced))
+        assertTrue(Files.isRegularFile(storageRoot.resolve(attachment.relativePath)))
+        assertFalse(Files.exists(storageRoot.resolve(unreferenced.relativePath)))
     }
 
     @Test

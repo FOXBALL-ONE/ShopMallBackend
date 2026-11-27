@@ -4,10 +4,12 @@ import jakarta.mail.Session
 import jakarta.mail.internet.MimeMessage
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.eq
+import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.ValueOperations
@@ -15,6 +17,7 @@ import org.springframework.mail.javamail.JavaMailSender
 import org.springframework.security.crypto.password.PasswordEncoder
 import top.foxball.shopmall.authentication.LoginTokenAuthentication
 import top.foxball.shopmall.config.PasswordResetProperties
+import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.PasswordResetTokenInvalidException
 import top.foxball.shopmall.repository.UserRepository
@@ -35,7 +38,9 @@ class PasswordResetServiceImplTest {
     private val redis = mock(StringRedisTemplate::class.java)
     @Suppress("UNCHECKED_CAST")
     private val values = mock(ValueOperations::class.java) as ValueOperations<String, String>
-    private val service = PasswordResetServiceImpl(
+    private val service = resetService(AdminAccessService(userRepository, "8:4e961a0a-1f09-4a32-8e2b-851f253dc270"))
+
+    private fun resetService(adminAccess: AdminAccessService) = PasswordResetServiceImpl(
         userRepository = userRepository,
         passwordEncoder = passwordEncoder,
         loginTokenAuthentication = loginTokenAuthentication,
@@ -46,6 +51,7 @@ class PasswordResetServiceImplTest {
             from = "no-reply\u0040pelissa.test",
         ),
         mailUsername = "smtp\u0040pelissa.test",
+        adminAccess = adminAccess,
     )
 
     init {
@@ -92,8 +98,8 @@ class PasswordResetServiceImplTest {
     fun `valid token updates its bound account and revokes sessions`() {
         val user = User(7, "customer\u0040pelissa.test", "customer", "old-hash")
         `when`(values.get(any())).thenReturn("7")
-        `when`(redis.execute<Long>(any(), any<List<String>>(), any())).thenReturn(7L)
-        `when`(userRepository.findById(7)).thenReturn(Optional.of(user))
+        `when`(redis.execute<Long>(any(), any<List<String>>(), any(), eq("7"))).thenReturn(1L)
+        `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
         `when`(passwordEncoder.encode("new-password-123")).thenReturn("new-password-hash")
 
         service.resetPassword("one-time-reset-token", "new-password-123")
@@ -119,14 +125,84 @@ class PasswordResetServiceImplTest {
     fun `disabled account cannot consume a valid reset token`() {
         val user = User(7, "customer\u0040pelissa.test", "customer", "old-hash", enabled = false)
         `when`(values.get(any())).thenReturn("7")
-        `when`(userRepository.findById(7)).thenReturn(Optional.of(user))
+        `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
 
         assertFailsWith<PasswordResetTokenInvalidException> {
             service.resetPassword("one-time-reset-token", "new-password-123")
         }
 
-        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any())
+        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any())
         verify(userRepository, never()).save(any(User::class.java))
         verify(loginTokenAuthentication, never()).revokeAll(any(Long::class.java))
+    }
+
+    @Test
+    fun `configured staff account cannot use storefront password recovery`() {
+        val user = User(id = 8, email = "staff@pelissa.test", username = "staff")
+        `when`(userRepository.findByEmail(user.email)).thenReturn(user)
+        `when`(userRepository.findByIdForUpdate(8)).thenReturn(user)
+        `when`(values.get(any())).thenReturn("8")
+
+        service.requestReset(user.email)
+        assertFailsWith<PasswordResetTokenInvalidException> {
+            service.resetPassword("one-time-reset-token", "new-password-123")
+        }
+
+        verify(mailSender, never()).send(any(MimeMessage::class.java))
+        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any())
+        verify(userRepository, never()).save(any(User::class.java))
+    }
+
+    @Test
+    fun `database reset ticket is versioned and a successful reset advances the locked version once`() {
+        val databaseRoles = mock(SupportRoleAuthorizationStore::class.java)
+        `when`(databaseRoles.databaseEnabled).thenReturn(true)
+        `when`(databaseRoles.currentVersion(7)).thenReturn(4L)
+        val service = resetService(AdminAccessService(userRepository, authorizationStore = databaseRoles))
+        val user = User(id = 7, email = "customer@pelissa.test", password = "old-hash")
+        `when`(userRepository.findByEmail(user.email)).thenReturn(user)
+        `when`(userRepository.findById(7)).thenReturn(Optional.of(user))
+        `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
+        `when`(mailSender.createMimeMessage()).thenReturn(MimeMessage(Session.getInstance(Properties())))
+        doReturn(true).`when`(values).setIfAbsent("auth:password-reset:lock:7", "1", Duration.ofSeconds(60))
+        service.requestReset(user.email)
+        verify(redis).execute<Long>(any(), any<List<String>>(), any(), eq("7:4"), any())
+
+        `when`(values.get(any())).thenReturn("7:4")
+        `when`(redis.execute<Long>(any(), any<List<String>>(), any(), eq("7:4"))).thenReturn(1L)
+        `when`(passwordEncoder.encode("new-password-123")).thenReturn("new-hash")
+        service.resetPassword("one-time-reset-token", "new-password-123")
+
+        assertEquals("new-hash", user.password)
+        val order = inOrder(userRepository, databaseRoles)
+        order.verify(userRepository).findByIdForUpdate(7)
+        order.verify(databaseRoles).currentVersion(7)
+        order.verify(userRepository).saveAndFlush(user)
+        order.verify(databaseRoles).advanceVersion(7)
+        verify(databaseRoles).advanceVersion(7)
+        verifyNoInteractions(loginTokenAuthentication)
+    }
+
+    @Test
+    fun `database reset rejects pre-cutover links and staff even with a current version`() {
+        val databaseRoles = mock(SupportRoleAuthorizationStore::class.java)
+        `when`(databaseRoles.databaseEnabled).thenReturn(true)
+        `when`(databaseRoles.currentVersion(7)).thenReturn(4L)
+        val service = resetService(AdminAccessService(userRepository, authorizationStore = databaseRoles))
+        val user = User(id = 7, email = "staff@pelissa.test", password = "old-hash")
+        `when`(userRepository.findByEmail(user.email)).thenReturn(user)
+        `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
+        `when`(values.get(any())).thenReturn("7", "7:3", "7:4")
+
+        assertFailsWith<PasswordResetTokenInvalidException> { service.resetPassword("legacy-token", "new-password-123") }
+        assertFailsWith<PasswordResetTokenInvalidException> { service.resetPassword("previous-token", "new-password-123") }
+        user.role = Role.SUPPORT
+        service.requestReset(user.email)
+        assertFailsWith<PasswordResetTokenInvalidException> { service.resetPassword("current-token", "new-password-123") }
+
+        assertEquals("old-hash", user.password)
+        verifyNoInteractions(mailSender, loginTokenAuthentication)
+        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any())
+        verify(databaseRoles, never()).advanceVersion(7)
     }
 }

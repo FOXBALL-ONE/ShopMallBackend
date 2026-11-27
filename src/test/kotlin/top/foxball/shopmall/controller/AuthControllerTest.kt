@@ -4,6 +4,8 @@ import jakarta.validation.Validation
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
@@ -155,8 +157,10 @@ class AuthControllerTest {
     @Test
     fun `valid email verification code marks current account verified`() {
         val user = User(id = 7, email = "customer@example.com", username = "customer", emailVerified = false)
-        `when`(userService.getUserById(7)).thenReturn(user)
-        `when`(userService.updateUser(user)).thenReturn(user)
+        `when`(userService.updateProfile(eq(7L), any<(User) -> Unit>() ?: {})).thenAnswer {
+            it.getArgument<(User) -> Unit>(1)(user)
+            user
+        }
 
         mockMvc.perform(
             post("/api/auth/email-verification")
@@ -167,7 +171,7 @@ class AuthControllerTest {
             .andExpect(jsonPath("$.data.email_verified").value(true))
 
         verify(mailService).verifyCode("customer@example.com", "123456", "Browser", 7)
-        verify(userService).updateUser(user)
+        verify(userService).updateProfile(eq(7L), any<(User) -> Unit>() ?: {})
         kotlin.test.assertTrue(user.emailVerified)
     }
 

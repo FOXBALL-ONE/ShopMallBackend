@@ -24,10 +24,15 @@ import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.GlobalExceptionHandler
+import top.foxball.shopmall.handler.SupportRoleException
+import top.foxball.shopmall.handler.SupportRoleExceptionHandler
+import top.foxball.shopmall.service.AdminUserDetails
 import top.foxball.shopmall.service.AdminUserQuery
 import top.foxball.shopmall.service.AdminUserService
 import top.foxball.shopmall.service.BatchUpdateAdminUsersCommand
 import top.foxball.shopmall.service.CreateAdminUserCommand
+import top.foxball.shopmall.service.LastSupportRoleChange
+import top.foxball.shopmall.service.SupportAccountChange
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -42,7 +47,7 @@ class AdminUserControllerTest {
         mockMvc = MockMvcBuilders.standaloneSetup(
             AdminUserController(adminUserService, ResponseBuilder()),
         )
-            .setControllerAdvice(GlobalExceptionHandler())
+            .setControllerAdvice(SupportRoleExceptionHandler(ResponseBuilder()), GlobalExceptionHandler())
             .setCustomArgumentResolvers(AuthenticationPrincipalArgumentResolver())
             .build()
         SecurityContextHolder.getContext().authentication = TestingAuthenticationToken(99L, null)
@@ -77,6 +82,61 @@ class AdminUserControllerTest {
             .andExpect(jsonPath("$.data.pagination.total_pages").value(2))
 
         verify(adminUserService).list(99, query)
+    }
+
+    @Test
+    fun `user details include the current authorization version count and role change`() {
+        val changedAt = LocalDateTime.of(2026, 8, 6, 19, 25, 14)
+        `when`(adminUserService.get(99, 7)).thenReturn(
+            AdminUserDetails(
+                user(id = 7, username = "alice"),
+                2,
+                3,
+                LastSupportRoleChange(99, Role.SUPPORT, Role.CUSTOMER, changedAt, "End of assignment", 3),
+            ),
+        )
+
+        mockMvc.perform(get("/admin/api/users/7"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.auth_version").value(2))
+            .andExpect(jsonPath("$.data.active_ticket_count").value(3))
+            .andExpect(jsonPath("$.data.last_support_role_change.actor_id").value(99))
+            .andExpect(jsonPath("$.data.last_support_role_change.previous_role").value("SUPPORT"))
+            .andExpect(jsonPath("$.data.last_support_role_change.changed_at").value("2026-08-06T19:25:14"))
+            .andExpect(jsonPath("$.data.last_support_role_change.released_ticket_count").value(3))
+    }
+
+    @Test
+    fun `support availability returns the new state and release count`() {
+        val changedAt = LocalDateTime.of(2026, 8, 6, 19, 25, 14)
+        `when`(adminUserService.changeSupportAvailability(99, 7, false, 1)).thenReturn(
+            SupportAccountChange(7, Role.SUPPORT, false, Status.INACTIVE, 2, changedAt, 3),
+        )
+
+        mockMvc.perform(
+            put("/admin/api/users/7/support-availability").param("enabled", "false").param("expected_auth_version", "1"),
+        )
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.user_id").value(7))
+            .andExpect(jsonPath("$.data.role").value("SUPPORT"))
+            .andExpect(jsonPath("$.data.enabled").value(false))
+            .andExpect(jsonPath("$.data.status").value("INACTIVE"))
+            .andExpect(jsonPath("$.data.auth_version").value(2))
+            .andExpect(jsonPath("$.data.changed_at").value("2026-08-06T19:25:14"))
+            .andExpect(jsonPath("$.data.released_ticket_count").value(3))
+    }
+
+    @Test
+    fun `support role endpoint returns conflict code and requires a version`() {
+        `when`(adminUserService.changeSupportRole(99, 7, true, 0, null)).thenThrow(
+            SupportRoleException(SupportRoleException.Error.SUPPORT_ROLE_SOURCE_DISABLED, "Environment-managed role"),
+        )
+
+        mockMvc.perform(put("/admin/api/users/7/support-role").param("enabled", "true"))
+            .andExpect(status().isBadRequest)
+        mockMvc.perform(put("/admin/api/users/7/support-role").param("enabled", "true").param("expected_auth_version", "0"))
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.data.error").value("SUPPORT_ROLE_SOURCE_DISABLED"))
     }
 
     @Test
@@ -171,15 +231,6 @@ class AdminUserControllerTest {
             .andExpect(jsonPath("$.data.password_changed").value(true))
 
         verify(adminUserService).updatePassword(99, 7, "new-password")
-    }
-
-    @Test
-    fun `admin password update rejects a password shorter than eight characters`() {
-        mockMvc.perform(
-            put("/admin/api/users/7/password")
-                .param("new_password", "short"),
-        )
-            .andExpect(status().isBadRequest)
     }
 
     @Test

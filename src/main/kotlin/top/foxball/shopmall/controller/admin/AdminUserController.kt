@@ -141,6 +141,19 @@ class AdminUserController(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("user_id") @Min(1) userId: Long,
     ): ResponseEntity<Response> {
+        data class LastSupportRoleChangeData(
+            @param:JsonProperty("actor_id")
+            val actorId: Long,
+            @param:JsonProperty("previous_role")
+            val previousRole: String,
+            val role: String,
+            @param:JsonProperty("changed_at")
+            val changedAt: LocalDateTime,
+            val reason: String?,
+            @param:JsonProperty("released_ticket_count")
+            val releasedTicketCount: Int,
+        )
+
         data class Response(
             val id: Long,
             val email: String,
@@ -161,6 +174,12 @@ class AdminUserController(
             val role: String,
             val enabled: Boolean,
             val status: String,
+            @param:JsonProperty("auth_version")
+            val authVersion: Long?,
+            @param:JsonProperty("active_ticket_count")
+            val activeTicketCount: Long,
+            @param:JsonProperty("last_support_role_change")
+            val lastSupportRoleChange: LastSupportRoleChangeData?,
             @param:JsonProperty("last_login_at")
             val lastLoginAt: LocalDateTime?,
             @param:JsonProperty("last_login_ip")
@@ -171,7 +190,8 @@ class AdminUserController(
             val updatedAt: LocalDateTime?,
         )
 
-        val user = adminUserService.get(adminId, userId) ?: return builder.notFound().message("用户不存在").build()
+        val detail = adminUserService.get(adminId, userId) ?: return builder.notFound().message("用户不存在").build()
+        val user = detail.user
         val rs = Response(
             id = requireNotNull(user.id),
             email = user.email,
@@ -188,10 +208,97 @@ class AdminUserController(
             role = user.role.name,
             enabled = user.enabled,
             status = user.status.name,
+            authVersion = detail.authVersion,
+            activeTicketCount = detail.activeTicketCount,
+            lastSupportRoleChange = detail.lastSupportRoleChange?.let {
+                LastSupportRoleChangeData(
+                    actorId = it.actorId,
+                    previousRole = it.previousRole.name,
+                    role = it.role.name,
+                    changedAt = it.changedAt,
+                    reason = it.reason,
+                    releasedTicketCount = it.releasedTicketCount,
+                )
+            },
             lastLoginAt = user.lastLoginAt,
             lastLoginIp = user.lastLoginIp,
             createdAt = user.createdAt,
             updatedAt = user.updatedAt,
+        )
+        return builder.ok().data(rs).build()
+    }
+
+    /**
+     * @api 授予或撤销平台客服角色
+     */
+    @PutMapping("/{user_id}/support-role")
+    fun changeSupportRole(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("user_id") @Min(1) userId: Long,
+        @RequestParam("enabled") enabled: Boolean,
+        @RequestParam("expected_auth_version") @Min(0) expectedAuthVersion: Long,
+        @RequestParam("reason", required = false) reason: String?,
+    ): ResponseEntity<Response> {
+        data class Response(
+            @param:JsonProperty("user_id")
+            val userId: Long,
+            val role: String,
+            val enabled: Boolean,
+            val status: String,
+            @param:JsonProperty("auth_version")
+            val authVersion: Long,
+            @param:JsonProperty("changed_at")
+            val changedAt: LocalDateTime?,
+            @param:JsonProperty("released_ticket_count")
+            val releasedTicketCount: Int,
+        )
+
+        val changed = adminUserService.changeSupportRole(adminId, userId, enabled, expectedAuthVersion, reason)
+        val rs = Response(
+            userId = changed.userId,
+            role = changed.role.name,
+            enabled = changed.enabled,
+            status = changed.status.name,
+            authVersion = changed.authVersion,
+            changedAt = changed.changedAt,
+            releasedTicketCount = changed.releasedTicketCount,
+        )
+        return builder.ok().data(rs).build()
+    }
+
+    /**
+     * @api 停用或恢复平台客服登录
+     */
+    @PutMapping("/{user_id}/support-availability")
+    fun changeSupportAvailability(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("user_id") @Min(1) userId: Long,
+        @RequestParam("enabled") enabled: Boolean,
+        @RequestParam("expected_auth_version") @Min(0) expectedAuthVersion: Long,
+    ): ResponseEntity<Response> {
+        data class Response(
+            @param:JsonProperty("user_id")
+            val userId: Long,
+            val role: String,
+            val enabled: Boolean,
+            val status: String,
+            @param:JsonProperty("auth_version")
+            val authVersion: Long,
+            @param:JsonProperty("changed_at")
+            val changedAt: LocalDateTime?,
+            @param:JsonProperty("released_ticket_count")
+            val releasedTicketCount: Int,
+        )
+
+        val changed = adminUserService.changeSupportAvailability(adminId, userId, enabled, expectedAuthVersion)
+        val rs = Response(
+            userId = changed.userId,
+            role = changed.role.name,
+            enabled = changed.enabled,
+            status = changed.status.name,
+            authVersion = changed.authVersion,
+            changedAt = changed.changedAt,
+            releasedTicketCount = changed.releasedTicketCount,
         )
         return builder.ok().data(rs).build()
     }

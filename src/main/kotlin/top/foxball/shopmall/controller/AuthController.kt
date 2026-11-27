@@ -187,12 +187,12 @@ class AuthController(
             val emailVerified: Boolean,
         )
 
-        val user = userService.getUserById(userId) ?: return builder.notFound().build()
-        if (!user.emailVerified) {
-            mailService.verifyCode(user.email, verificationCode, userAgent.orEmpty(), userId)
-            user.emailVerified = true
-            userService.updateUser(user)
-        }
+        userService.updateProfile(userId) { user ->
+            if (!user.emailVerified) {
+                mailService.verifyCode(user.email, verificationCode, userAgent.orEmpty(), userId)
+                user.emailVerified = true
+            }
+        } ?: return builder.notFound().build()
         val rs = Response(emailVerified = true)
         return builder.ok().message("邮箱验证成功").data(rs).build()
     }

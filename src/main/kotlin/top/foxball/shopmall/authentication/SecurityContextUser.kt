@@ -11,9 +11,8 @@ import top.foxball.shopmall.handler.UnauthorizedException
  * 从 [SecurityContextHolder] 读取当前请求的预设用户信息（userId + role）。
  *
  * 双 Token 模型下，[JwtAuthenticationFilter] 验证 access 令牌后，把令牌内嵌的 `userId` 作为 principal、
- * `role` claim 映射为 `GrantedAuthority`（`ROLE_<role>`）写入 SecurityContext。故「权限、ID 等预设值」
- * 在请求期间已就绪，本类无状态地从中读取，**无需查 DB**——角色取自令牌签发时冻结的 claim
- * （降级最长滞后一个 access TTL，敏感操作仍可在 service 层二次读 DB，见设计 §十）。
+ * 复核后的 `role` 映射为 `GrantedAuthority`（`ROLE_<role>`），并把 access 声明写入认证详情，供业务
+ * 服务在写事务中复核。本类读取已经建立的请求上下文。
  *
  * 控制器仍用 `@AuthenticationPrincipal userId: Long` 取 ID（设计 §5.2 约定不变）；需要角色/权限等
  * 预设信息时注入本类调用，避免散落的 `SecurityContextHolder` 直读与 authority 字符串解析。

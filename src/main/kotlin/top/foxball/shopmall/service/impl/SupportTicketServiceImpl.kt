@@ -1,19 +1,23 @@
 package top.foxball.shopmall.service.impl
 
+import org.slf4j.LoggerFactory
 import org.springframework.data.domain.Page
-import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
+import org.springframework.orm.ObjectOptimisticLockingFailureException
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.multipart.MultipartFile
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicket
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessage
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageAttachment
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
+import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
-import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.ForbiddenException
+import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.SupportTicketRequestInProgressException
@@ -25,9 +29,12 @@ import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminSupportTicketQuery
 import top.foxball.shopmall.service.CreateSupportTicketCommand
-import top.foxball.shopmall.service.FileDetails
+import top.foxball.shopmall.service.DownloadableFile
 import top.foxball.shopmall.service.FileService
 import top.foxball.shopmall.service.SendSupportTicketMessageCommand
+import top.foxball.shopmall.service.SupportTicketAssignee
+import top.foxball.shopmall.service.SupportTicketAssigneeException
+import top.foxball.shopmall.service.SupportTicketAssignmentFilter
 import top.foxball.shopmall.service.SupportTicketAttachmentView
 import top.foxball.shopmall.service.SupportTicketMessageView
 import top.foxball.shopmall.service.SupportTicketPageQuery
@@ -37,7 +44,6 @@ import top.foxball.shopmall.service.SupportTicketView
 import top.foxball.shopmall.service.UpdateSupportTicketCommand
 import java.time.Clock
 import java.time.Instant
-import java.util.UUID
 
 /** [SupportTicketService] 的事务实现。 */
 @Service
@@ -55,6 +61,7 @@ class SupportTicketServiceImpl(
     @Transactional
     override fun create(customerId: Long, command: CreateSupportTicketCommand): SupportTicketView {
         requireAuthenticatedAccountId(customerId)
+        adminAccessService.requireCustomerForWrite(customerId)
 
         val subject = normalizeRequiredText(command.subject, SUBJECT_MAX_LENGTH, "工单主题")
         val content = normalizeRequiredText(command.content, CONTENT_MAX_LENGTH, "工单内容")
@@ -130,11 +137,18 @@ class SupportTicketServiceImpl(
         ticketId: Long,
         messagePage: Int,
         messageSize: Int,
+        beforeMessageId: Long?,
     ): SupportTicketView? {
         requireAuthenticatedAccountId(customerId)
         val ticket = customerTicket(ticketId, customerId) ?: return null
-        val messages = messagesFor(ticketId, messagePage, messageSize)
-        return ticket.toView(messages.content, messages.totalPages, messages.totalElements)
+        return ticket.toView(messagesFor(ticketId, messagePage, messageSize, beforeMessageId))
+    }
+
+    override fun downloadCustomerAttachment(customerId: Long, ticketId: Long, attachmentId: Long): DownloadableFile? {
+        requireAuthenticatedAccountId(customerId)
+        adminAccessService.requireCustomer(customerId)
+        customerTicket(ticketId, customerId) ?: return null
+        return openAttachment(ticketId, attachmentId)
     }
 
     @Transactional
@@ -144,6 +158,7 @@ class SupportTicketServiceImpl(
         command: SendSupportTicketMessageCommand,
     ): SupportTicketMessageView? {
         requireAuthenticatedAccountId(customerId)
+        adminAccessService.requireCustomerForWrite(customerId)
         val ticket = customerTicket(ticketId, customerId) ?: return null
         return sendMessage(ticket, customerId, SupportTicketMessageSender.CUSTOMER, command)
     }
@@ -151,17 +166,20 @@ class SupportTicketServiceImpl(
     @Transactional
     override fun closeByCustomer(customerId: Long, ticketId: Long): SupportTicketView? {
         requireAuthenticatedAccountId(customerId)
+        adminAccessService.requireCustomerForWrite(customerId)
         val ticket = customerTicket(ticketId, customerId) ?: return null
         if (ticket.status != SupportTicketStatus.CLOSED) {
+            val previous = ticket.state()
             ticket.status = SupportTicketStatus.CLOSED
             ticket.closedAt = Instant.now(clock)
             supportTicketRepository.saveAndFlush(ticket)
+            ticket.auditChange(customerId, previous)
         }
         return ticket.toView()
     }
 
     override fun listAdmin(adminId: Long, query: AdminSupportTicketQuery): Page<SupportTicketView> {
-        adminAccessService.requireAdmin(adminId)
+        val support = adminAccessService.isSupportStaff(adminAccessService.requireTicketStaff(adminId))
         val pageable = pageRequest(query.page, query.size)
         val orderNo = normalizeOrderNo(query.orderNo)
         return supportTicketRepository.findAllForAdmin(
@@ -171,6 +189,16 @@ class SupportTicketServiceImpl(
             customerId = query.customerId,
             orderNo = orderNo,
             pageable = pageable,
+            activeOnly = query.activeOnly,
+            includeAll = !support && query.assignment == null,
+            includeUnassigned = query.assignment == SupportTicketAssignmentFilter.UNASSIGNED ||
+                query.assignment == SupportTicketAssignmentFilter.CLAIMABLE ||
+                (support && query.assignment == null),
+            assigneeId = adminId.takeIf {
+                query.assignment == SupportTicketAssignmentFilter.MINE || (support && query.assignment == null)
+            },
+            claimableOnly = support || query.assignment == SupportTicketAssignmentFilter.CLAIMABLE,
+            excludedCustomerId = adminId.takeIf { support },
         ).map { it.toView() }
     }
 
@@ -179,11 +207,31 @@ class SupportTicketServiceImpl(
         ticketId: Long,
         messagePage: Int,
         messageSize: Int,
+        beforeMessageId: Long?,
     ): SupportTicketView? {
-        adminAccessService.requireAdmin(adminId)
+        val ticket = staffTicket(ticketId, adminId) ?: return null
+        return ticket.toView(messagesFor(ticketId, messagePage, messageSize, beforeMessageId))
+    }
+
+    override fun downloadAdminAttachment(adminId: Long, ticketId: Long, attachmentId: Long): DownloadableFile? {
+        staffTicket(ticketId, adminId) ?: return null
+        return openAttachment(ticketId, attachmentId)
+    }
+
+    private fun staffTicket(ticketId: Long, staffId: Long): SupportTicket? {
+        val support = adminAccessService.isSupportStaff(adminAccessService.requireTicketStaff(staffId))
         val ticket = supportTicketRepository.findById(ticketId).orElse(null) ?: return null
-        val messages = messagesFor(ticketId, messagePage, messageSize)
-        return ticket.toView(messages.content, messages.totalPages, messages.totalElements)
+        if (support && (ticket.customerId == staffId || (ticket.handledBy != staffId && !ticket.isClaimable()))) {
+            throw ForbiddenException("只能查看可领取或自己负责的其他顾客的工单")
+        }
+        return ticket
+    }
+
+    private fun openAttachment(ticketId: Long, attachmentId: Long): DownloadableFile? {
+        // Both existing message types are public to readers of their ticket.
+        val attachment = supportTicketMessageAttachmentRepository.findWithFileByIdAndTicketId(attachmentId, ticketId)
+            ?: return null
+        return fileService.openAuthorizedFile(requireNotNull(attachment.file))
     }
 
     @Transactional
@@ -192,8 +240,9 @@ class SupportTicketServiceImpl(
         ticketId: Long,
         command: SendSupportTicketMessageCommand,
     ): SupportTicketMessageView? {
-        adminAccessService.requireAdmin(adminId)
+        val support = adminAccessService.isSupportStaff(adminAccessService.requireTicketStaff(adminId, forUpdate = true))
         val ticket = supportTicketRepository.findById(ticketId).orElse(null) ?: return null
+        if (support) requireAssignedTo(ticket, adminId)
         return sendMessage(ticket, adminId, SupportTicketMessageSender.ADMIN, command)
     }
 
@@ -203,15 +252,16 @@ class SupportTicketServiceImpl(
         ticketId: Long,
         command: UpdateSupportTicketCommand,
     ): SupportTicketView? {
-        adminAccessService.requireAdmin(adminId)
+        val support = adminAccessService.isSupportStaff(adminAccessService.requireTicketStaff(adminId, forUpdate = true))
         val reply = normalizeOptionalMessageContent(command.reply)
         if (command.status == null && command.priority == null && reply == null) {
             throw ParamErrorException("至少提供一个要更新的字段")
         }
         val ticket = supportTicketRepository.findById(ticketId).orElse(null) ?: return null
+        if (support) requireAssignedTo(ticket, adminId)
         val idempotencyKey = requestProtection.normalizeIdempotencyKey(command.idempotencyKey)
         val fingerprint = requestProtection.fingerprint(
-            listOf(ticketId.toString(), command.status?.name, command.priority?.name, reply),
+            listOf(ticketId.toString(), command.status?.name, command.priority?.name, reply, command.version.toString()),
         )
 
         return when (
@@ -226,14 +276,14 @@ class SupportTicketServiceImpl(
                 if (acquisition.resultId != ticketId) {
                     throw IdempotencyConflictException("工单幂等结果无效，请更换 Idempotency-Key")
                 }
-                supportTicketRepository.findById(ticketId).orElse(null)
-                    ?.toView()
-                    ?: throw IdempotencyConflictException("工单幂等结果不存在，请更换 Idempotency-Key")
+                ticket.toView()
             }
 
             SupportTicketRequestProtection.Acquisition.Pending -> throw SupportTicketRequestInProgressException()
             is SupportTicketRequestProtection.Acquisition.Acquired -> {
                 try {
+                    requireVersion(ticket, command.version)
+                    val previous = ticket.state()
                     if (ticket.status == SupportTicketStatus.CLOSED &&
                         command.status != null && command.status != SupportTicketStatus.CLOSED
                     ) {
@@ -277,9 +327,9 @@ class SupportTicketServiceImpl(
                             }
                         }
                     }
-                    ticket.handledBy = adminId
                     val saved = supportTicketRepository.saveAndFlush(ticket)
                     requestProtection.completeAfterCommit(acquisition.token, ticketId)
+                    saved.auditChange(adminId, previous)
                     saved.toView()
                 } catch (ex: Exception) {
                     releaseAfterFailure(acquisition.token, ex)
@@ -289,10 +339,106 @@ class SupportTicketServiceImpl(
         }
     }
 
+    override fun listAssignees(adminId: Long): List<SupportTicketAssignee> {
+        adminAccessService.requireAdmin(adminId)
+        return adminAccessService.listAssignableTicketStaff().map {
+            SupportTicketAssignee(requireNotNull(it.id), it.username)
+        }
+    }
+
+    @Transactional
+    override fun updateAssignment(
+        actorId: Long,
+        ticketId: Long,
+        version: Long,
+        assigneeId: Long,
+    ): SupportTicketView? {
+        if (assigneeId < 0) throw ParamErrorException("负责人 ID 必须为 0 或有效的后台人员 ID")
+        val assignedTo = assigneeId.takeIf { it > 0L }
+        val staffById = listOfNotNull(actorId, assignedTo).distinct().sorted().associateWith { userId ->
+            try {
+                adminAccessService.requireTicketStaff(userId, forUpdate = true)
+            } catch (ex: ForbiddenException) {
+                if (userId == actorId) throw ex
+                null
+            }
+        }
+        val actor = requireNotNull(staffById[actorId])
+        val support = adminAccessService.isSupportStaff(actor)
+        if (support && assigneeId != actorId) throw ForbiddenException("客服只能认领给自己")
+        val ticket = supportTicketRepository.findById(ticketId).orElse(null) ?: return null
+        if (support && ticket.customerId == actorId) throw ForbiddenException("客服不能认领自己创建的工单")
+        requireVersion(ticket, version)
+        if (support && !ticket.isClaimable()) throw ForbiddenException("客服只能认领未分配且未关闭的工单")
+        if (assignedTo != null) {
+            val assignee = staffById[assignedTo]
+                ?: throw SupportTicketAssigneeException("负责人必须是启用且状态正常的管理员或客服")
+            if (assignedTo == ticket.customerId && adminAccessService.isSupportStaff(assignee)) {
+                throw SupportTicketAssigneeException("客服不能负责自己创建的工单")
+            }
+        }
+        if (ticket.handledBy == assignedTo) return ticket.toView()
+
+        val previous = ticket.state()
+        ticket.handledBy = assignedTo
+        val saved = supportTicketRepository.saveAndFlush(ticket)
+        saved.auditChange(actorId, previous)
+        return saved.toView()
+    }
+
+    private fun requireAssignedTo(ticket: SupportTicket, actorId: Long) {
+        if (ticket.customerId == actorId || ticket.handledBy != actorId) {
+            throw ForbiddenException("客服只能处理自己负责的其他顾客的工单")
+        }
+    }
+
+    private fun SupportTicket.isClaimable(): Boolean = handledBy == null && status != SupportTicketStatus.CLOSED
+
+    private fun requireVersion(ticket: SupportTicket, version: Long) {
+        if (ticket.version != version) {
+            throw ObjectOptimisticLockingFailureException(SupportTicket::class.java, requireNotNull(ticket.id))
+        }
+    }
+
+    private data class TicketState(
+        val status: SupportTicketStatus,
+        val priority: SupportTicketPriority,
+        val handledBy: Long?,
+    )
+
+    private fun SupportTicket.state() = TicketState(status, priority, handledBy)
+
+    private fun SupportTicket.auditChange(actorId: Long, before: TicketState) {
+        val after = state()
+        if (before == after) return
+        val ticketId = requireNotNull(id)
+        val savedVersion = version
+        val logChange = {
+            logger.info(
+                "event=support_ticket_changed ticket_id={} actor_id={} version={} previous_assignee_id={} " +
+                    "assignee_id={} previous_status={} status={} previous_priority={} priority={}",
+                ticketId, actorId, savedVersion, before.handledBy, after.handledBy,
+                before.status, after.status, before.priority, after.priority,
+            )
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCommit() = logChange()
+            })
+        } else {
+            logChange()
+        }
+    }
+
+    private data class MessageHistory(
+        val messages: List<SupportTicketMessageView>,
+        val totalPages: Int,
+        val totalElements: Long,
+        val hasMore: Boolean,
+    )
+
     private fun SupportTicket.toView(
-        messages: List<SupportTicketMessageView> = emptyList(),
-        messageTotalPages: Int = 0,
-        messageTotalElements: Long = 0,
+        history: MessageHistory? = null,
     ): SupportTicketView = SupportTicketView(
         id = requireNotNull(id),
         customerId = customerId,
@@ -309,14 +455,29 @@ class SupportTicketServiceImpl(
         closedAt = closedAt,
         createdAt = createdAt,
         updatedAt = updatedAt,
-        messages = messages,
-        messageTotalPages = messageTotalPages,
-        messageTotalElements = messageTotalElements,
+        version = requireNotNull(version),
+        messages = history?.messages.orEmpty(),
+        messageTotalPages = history?.totalPages ?: 0,
+        messageTotalElements = history?.totalElements ?: 0,
+        messageHasMore = history?.hasMore ?: false,
     )
 
-    private fun messagesFor(ticketId: Long, page: Int, size: Int): Page<SupportTicketMessageView> {
+    private fun messagesFor(ticketId: Long, page: Int, size: Int, beforeMessageId: Long?): MessageHistory {
         val pageable = pageRequest(page, size)
-        val messages = supportTicketMessageRepository.findAllByTicket_IdOrderByCreatedAtDescIdDesc(ticketId, pageable)
+        val (messages, total) = if (beforeMessageId == null) {
+            val results = supportTicketMessageRepository.findAllByTicket_IdOrderByCreatedAtDescIdDesc(ticketId, pageable)
+            results to results.totalElements
+        } else {
+            val anchor = supportTicketMessageRepository.findByIdAndTicket_Id(beforeMessageId, ticketId)
+                ?: throw ParamErrorException("before_message_id 必须是当前工单的消息 ID")
+            val results = supportTicketMessageRepository.findOlderMessages(
+                ticketId,
+                requireNotNull(anchor.createdAt),
+                beforeMessageId,
+                PageRequest.of(0, size),
+            )
+            results to supportTicketMessageRepository.countByTicket_Id(ticketId)
+        }
         val messageIds = messages.content.map { requireNotNull(it.id) }
         val attachments = if (messageIds.isEmpty()) {
             emptyList()
@@ -324,11 +485,11 @@ class SupportTicketServiceImpl(
             supportTicketMessageAttachmentRepository.findAllWithFileByMessageIds(messageIds)
         }
         val attachmentsByMessageId = attachments.groupBy { requireNotNull(it.message?.id) }
-        val detailsById = downloadDetailsById(attachments)
         val content = messages.content.asReversed().map { message ->
-            message.toView(attachmentsByMessageId[message.id].orEmpty(), detailsById)
+            message.toView(attachmentsByMessageId[message.id].orEmpty())
         }
-        return PageImpl(content, pageable, messages.totalElements)
+        val totalPages = Math.ceilDiv(total, size.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return MessageHistory(content, totalPages, total, messages.hasNext())
     }
 
     private fun sendMessage(
@@ -364,7 +525,7 @@ class SupportTicketServiceImpl(
                 val attachments = supportTicketMessageAttachmentRepository.findAllWithFileByMessageIds(
                     listOf(requireNotNull(message.id)),
                 )
-                message.toView(attachments, downloadDetailsById(attachments))
+                message.toView(attachments)
             }
 
             SupportTicketRequestProtection.Acquisition.Pending -> throw SupportTicketRequestInProgressException()
@@ -373,9 +534,11 @@ class SupportTicketServiceImpl(
                     requireOpenForMessage(ticket)
                     requestProtection.requireMessageRateAllowed(senderId, senderType, ticketId)
                     requestProtection.requireAttachmentQuota(senderId, senderType, ticketId, command.files)
+                    val previous = ticket.state()
                     val saved = persistMessage(ticket, senderId, senderType, content, command.files)
                     supportTicketRepository.saveAndFlush(ticket)
                     requestProtection.completeAfterCommit(acquisition.token, saved.id)
+                    ticket.auditChange(senderId, previous)
                     saved
                 } catch (ex: Exception) {
                     releaseAfterFailure(acquisition.token, ex)
@@ -393,22 +556,23 @@ class SupportTicketServiceImpl(
         files: List<MultipartFile>,
     ): SupportTicketMessageView {
         requireOpenForMessage(ticket)
-        val uploaded = if (files.isEmpty()) emptyList() else fileService.upload(senderId, files)
+        val uploaded = if (files.isEmpty()) emptyList() else fileService.uploadTicketAttachments(senderId, files)
         val message = SupportTicketMessage(
             ticket = ticket,
             senderId = senderId,
             senderType = senderType,
             content = content,
         )
-        uploaded.forEach { details ->
+        uploaded.forEach { file ->
             message.attachments += SupportTicketMessageAttachment(
                 message = message,
-                file = details.file,
+                file = file,
             )
         }
         val saved = supportTicketMessageRepository.saveAndFlush(message)
         val now = Instant.now(clock)
-        ticket.updatedAt = now
+        // Even a follow-up with the same timestamp must invalidate an open detail's version.
+        ticket.updatedAt = if (ticket.updatedAt == now) now.plusNanos(1) else now
         when (senderType) {
             SupportTicketMessageSender.CUSTOMER -> {
                 if (ticket.status == SupportTicketStatus.RESOLVED) {
@@ -420,28 +584,15 @@ class SupportTicketServiceImpl(
             SupportTicketMessageSender.ADMIN -> {
                 content?.let { ticket.adminReply = it }
                 ticket.repliedAt = now
-                ticket.handledBy = senderId
+                if (ticket.handledBy == null) ticket.handledBy = senderId
                 if (ticket.status == SupportTicketStatus.OPEN) ticket.status = SupportTicketStatus.IN_PROGRESS
             }
         }
-        val attachments = saved.attachments.toList()
-        return saved.toView(attachments, downloadDetailsById(attachments))
-    }
-
-    private fun downloadDetailsById(
-        attachments: Collection<SupportTicketMessageAttachment>,
-    ): Map<UUID, FileDetails> {
-        val files = attachments.map { requireNotNull(it.file) }.distinctBy { it.id }
-        return if (files.isEmpty()) {
-            emptyMap()
-        } else {
-            fileService.createSupportTicketDownloadLinks(files).associateBy { it.file.id }
-        }
+        return saved.toView(saved.attachments)
     }
 
     private fun SupportTicketMessage.toView(
         attachments: List<SupportTicketMessageAttachment>,
-        detailsById: Map<UUID, FileDetails>,
     ): SupportTicketMessageView = SupportTicketMessageView(
         id = requireNotNull(id),
         senderId = senderId,
@@ -449,15 +600,12 @@ class SupportTicketServiceImpl(
         content = content,
         attachments = attachments.map { attachment ->
             val file = requireNotNull(attachment.file)
-            val details = requireNotNull(detailsById[file.id])
             SupportTicketAttachmentView(
                 id = requireNotNull(attachment.id),
                 fileId = file.id,
                 fileName = file.originalFilename,
                 contentType = file.contentType,
                 sizeBytes = file.sizeBytes,
-                signedDownloadUrl = details.signedDownloadUrl,
-                downloadExpiresAt = details.downloadExpiresAt,
             )
         },
         createdAt = createdAt,
@@ -523,6 +671,7 @@ class SupportTicketServiceImpl(
     }
 
     private companion object {
+        val logger = LoggerFactory.getLogger(SupportTicketServiceImpl::class.java)
         const val SUBJECT_MAX_LENGTH = 120
         const val CONTENT_MAX_LENGTH = 5_000
         const val ORDER_NO_MAX_LENGTH = 32

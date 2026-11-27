@@ -1,6 +1,11 @@
 package top.foxball.shopmall.repository
 
 import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.anyList
+import org.mockito.ArgumentMatchers.anyLong
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.data.domain.PageRequest
@@ -9,20 +14,36 @@ import org.springframework.test.context.ActiveProfiles
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
+import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.StoredFile
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicket
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessage
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageAttachment
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
+import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
+import top.foxball.shopmall.entity.jdbc.User
+import top.foxball.shopmall.service.AdminAccessService
+import top.foxball.shopmall.service.FileService
+import top.foxball.shopmall.service.SendSupportTicketMessageCommand
+import top.foxball.shopmall.service.SupportTicketRequestProtection
+import top.foxball.shopmall.service.UpdateSupportTicketCommand
+import top.foxball.shopmall.service.impl.SupportTicketServiceImpl
 import java.sql.Timestamp
+import java.time.Clock
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-@SpringBootTest
+@SpringBootTest(
+    properties = [
+        "spring.datasource.url=jdbc:h2:mem:support-ticket-repository;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE",
+    ],
+)
 @ActiveProfiles("test")
 @Transactional
 class SupportTicketRepositoryIntegrationTest {
@@ -34,6 +55,9 @@ class SupportTicketRepositoryIntegrationTest {
 
     @Autowired
     private lateinit var supportTicketMessageAttachmentRepository: SupportTicketMessageAttachmentRepository
+
+    @Autowired
+    private lateinit var storedFileRepository: StoredFileRepository
 
     @Autowired
     private lateinit var orderRepository: OrderRepository
@@ -96,6 +120,200 @@ class SupportTicketRepositoryIntegrationTest {
         assertEquals(2, all.content.size)
         assertEquals(1, linked.totalElements)
         assertEquals(SupportServiceType.AFTER_SALES, linked.content.single().serviceType)
+    }
+
+    @Test
+    fun `active queue and assignment predicates combine before pagination`() {
+        val tickets = supportTicketRepository.saveAllAndFlush(
+            listOf(
+                SupportTicket(customerId = 7, subject = "Unassigned", content = "Question"),
+                SupportTicket(customerId = 7, subject = "Mine", content = "Question", handledBy = 77, status = SupportTicketStatus.IN_PROGRESS),
+                SupportTicket(customerId = 7, subject = "Theirs", content = "Question", handledBy = 78),
+                SupportTicket(customerId = 7, subject = "Resolved", content = "Question", handledBy = 77, status = SupportTicketStatus.RESOLVED),
+            ),
+        )
+        val visible = supportTicketRepository.findAllForAdmin(
+            status = null,
+            serviceType = null,
+            priority = null,
+            customerId = 7,
+            orderNo = null,
+            pageable = PageRequest.of(0, 1),
+            activeOnly = true,
+            includeAll = false,
+            includeUnassigned = true,
+            assigneeId = 77,
+        )
+        val unassigned = supportTicketRepository.findAllForAdmin(
+            status = null,
+            serviceType = null,
+            priority = null,
+            customerId = 7,
+            orderNo = null,
+            pageable = PageRequest.of(0, 10),
+            activeOnly = true,
+            includeAll = false,
+            includeUnassigned = true,
+        )
+
+        assertEquals(2, visible.totalElements)
+        assertEquals(tickets[1].id, visible.content.single().id)
+        assertEquals(tickets[0].id, unassigned.content.single().id)
+    }
+
+    @Test
+    fun `claimable queue includes released resolved tickets and excludes own and closed tickets before pagination`() {
+        val tickets = supportTicketRepository.saveAllAndFlush(
+            listOf(
+                SupportTicket(customerId = 7, subject = "Open", content = "Question"),
+                SupportTicket(customerId = 7, subject = "Released", content = "Question", status = SupportTicketStatus.RESOLVED),
+                SupportTicket(customerId = 7, subject = "Closed", content = "Question", status = SupportTicketStatus.CLOSED),
+                SupportTicket(customerId = 77, subject = "Own", content = "Question"),
+                SupportTicket(customerId = 7, subject = "Assigned", content = "Question", handledBy = 78),
+            ),
+        )
+        val claimable = supportTicketRepository.findAllForAdmin(
+            status = null,
+            serviceType = null,
+            priority = null,
+            customerId = null,
+            orderNo = null,
+            pageable = PageRequest.of(0, 1),
+            includeAll = false,
+            includeUnassigned = true,
+            claimableOnly = true,
+            excludedCustomerId = 77,
+        )
+        assertEquals(2L, claimable.totalElements)
+        assertEquals(tickets[1].id, claimable.content.single().id)
+
+        val activeClaimable = supportTicketRepository.findAllForAdmin(
+            status = null,
+            serviceType = null,
+            priority = null,
+            customerId = null,
+            orderNo = null,
+            pageable = PageRequest.of(0, 1),
+            activeOnly = true,
+            includeAll = false,
+            includeUnassigned = true,
+            claimableOnly = true,
+            excludedCustomerId = 77,
+        )
+        assertEquals(1L, activeClaimable.totalElements)
+        assertEquals(tickets[0].id, activeClaimable.content.single().id)
+
+        val unassigned = supportTicketRepository.findAllForAdmin(
+            status = SupportTicketStatus.CLOSED,
+            serviceType = null,
+            priority = null,
+            customerId = null,
+            orderNo = null,
+            pageable = PageRequest.of(0, 1),
+            includeAll = false,
+            includeUnassigned = true,
+        )
+        assertEquals(tickets[2].id, unassigned.content.single().id)
+    }
+
+    @Test
+    fun `cursor uses message id to break timestamp ties and excludes newer arrivals`() {
+        val ticket = supportTicketRepository.saveAndFlush(
+            SupportTicket(customerId = 7, subject = "Conversation", content = "Question"),
+        )
+        val ticketId = requireNotNull(ticket.id)
+        val messages = supportTicketMessageRepository.saveAllAndFlush(
+            (1..5).map { SupportTicketMessage(ticket = ticket, senderId = 7, content = "Message $it") },
+        )
+        val timestamp = Instant.parse("2026-08-04T12:00:00Z")
+        entityManager.createQuery("update SupportTicketMessage m set m.createdAt = :createdAt where m.ticket.id = :ticketId")
+            .setParameter("createdAt", timestamp)
+            .setParameter("ticketId", ticketId)
+            .executeUpdate()
+        entityManager.clear()
+        val anchorId = requireNotNull(messages[3].id)
+
+        val older = supportTicketMessageRepository.findOlderMessages(ticketId, timestamp, anchorId, PageRequest.of(0, 2))
+        val oldest = supportTicketMessageRepository.findOlderMessages(
+            ticketId, timestamp, requireNotNull(messages[1].id), PageRequest.of(0, 2),
+        )
+
+        assertEquals(listOf(messages[2].id, messages[1].id), older.content.map { it.id })
+        assertTrue(older.hasNext())
+        assertEquals(listOf(messages[0].id), oldest.content.map { it.id })
+        assertEquals(false, oldest.hasNext())
+        assertEquals(5, supportTicketMessageRepository.countByTicket_Id(ticketId))
+    }
+
+    @Test
+    fun `bulk clearing an assignee invalidates existing ticket versions`() {
+        val ticket = supportTicketRepository.saveAndFlush(
+            SupportTicket(customerId = 7, subject = "Assigned", content = "Question", handledBy = 77),
+        )
+        val oldVersion = requireNotNull(ticket.version)
+        assertEquals(1, supportTicketRepository.clearHandledByIn(listOf(77)))
+        entityManager.clear()
+
+        val unassigned = supportTicketRepository.findById(requireNotNull(ticket.id)).orElseThrow()
+        assertEquals(null, unassigned.handledBy)
+        assertEquals(oldVersion + 1, unassigned.version)
+    }
+
+    @Test
+    fun `customer follow up advances the persisted version even when the status and clock are unchanged`() {
+        val ticket = supportTicketRepository.saveAndFlush(
+            SupportTicket(
+                customerId = 7,
+                subject = "Conversation",
+                content = "Question",
+                handledBy = 99,
+                status = SupportTicketStatus.IN_PROGRESS,
+            ),
+        )
+        val ticketId = requireNotNull(ticket.id)
+        val adminAccess = mock(AdminAccessService::class.java)
+        val admin = User(id = 99, role = Role.ADMIN)
+        `when`(adminAccess.requireTicketStaff(99, forUpdate = false)).thenReturn(admin)
+        `when`(adminAccess.requireTicketStaff(99, forUpdate = true)).thenReturn(admin)
+        val protection = mock(SupportTicketRequestProtection::class.java)
+        `when`(protection.normalizeIdempotencyKey(anyString())).thenAnswer { it.getArgument(0) }
+        `when`(protection.fingerprint(anyList(), anyList())).thenReturn("fingerprint")
+        `when`(protection.acquire(anyString(), anyLong(), anyString(), anyString())).thenReturn(
+            SupportTicketRequestProtection.Acquisition.Acquired(
+                SupportTicketRequestProtection.Token("key", "pending", "completed:"),
+            ),
+        )
+        val service = SupportTicketServiceImpl(
+            supportTicketRepository,
+            supportTicketMessageRepository,
+            supportTicketMessageAttachmentRepository,
+            orderRepository,
+            adminAccess,
+            mock(FileService::class.java),
+            protection,
+            Clock.fixed(requireNotNull(ticket.updatedAt), ZoneOffset.UTC),
+        )
+
+        val baseline = requireNotNull(service.getAdmin(99, ticketId)).version
+        service.sendCustomerMessage(7, ticketId, SendSupportTicketMessageCommand("More details", idempotencyKey = "follow-up"))
+        entityManager.clear()
+        val current = requireNotNull(service.getCustomer(7, ticketId))
+        assertEquals(baseline + 1, current.version)
+        assertEquals(SupportTicketStatus.IN_PROGRESS, current.status)
+        assertEquals("More details", current.messages.single().content)
+
+        assertFailsWith<ObjectOptimisticLockingFailureException> {
+            service.updateByAdmin(
+                99,
+                ticketId,
+                UpdateSupportTicketCommand(
+                    status = SupportTicketStatus.RESOLVED,
+                    idempotencyKey = "resolve-after-follow-up",
+                    version = baseline,
+                ),
+            )
+        }
+        assertEquals(SupportTicketStatus.IN_PROGRESS, supportTicketRepository.findById(ticketId).orElseThrow().status)
     }
 
     @Test
@@ -237,6 +455,16 @@ class SupportTicketRepositoryIntegrationTest {
         val persistedFirst = messages.content.single { it.id == firstMessage.id }
         assertEquals(1, persistedFirst.attachments.size)
         assertEquals("reference.png", persistedFirst.attachments.single().file?.originalFilename)
+
+        val attachmentId = requireNotNull(persistedFirst.attachments.single().id)
+        val ticketId = requireNotNull(ticket.id)
+        val unrelated = storedFile(ownerId = 7, name = "unattached.txt", sizeBytes = 10)
+        entityManager.persist(unrelated)
+        assertEquals(file.id, supportTicketMessageAttachmentRepository.findWithFileByIdAndTicketId(attachmentId, ticketId)?.file?.id)
+        assertNull(supportTicketMessageAttachmentRepository.findWithFileByIdAndTicketId(attachmentId, ticketId + 1))
+        val downloadable = storedFileRepository.findAllDownloadableByOwnerId(7, PageRequest.of(0, 1))
+        assertEquals(1L, downloadable.totalElements)
+        assertEquals(unrelated.id, downloadable.content.single().id)
     }
 
     @Test

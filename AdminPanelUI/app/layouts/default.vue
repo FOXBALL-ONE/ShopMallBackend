@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { Activity, Boxes, Cloud, ClipboardList, Gauge, LayoutDashboard, LifeBuoy, LogOut, Megaphone, Package, RefreshCw, RotateCcw, ScrollText, Sparkles, Truck, Users } from '@lucide/vue'
-import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Component } from 'vue'
 import type { MenuOption } from 'naive-ui'
+import { isSupportTicketPath, SUPPORT_TICKETS_PATH } from '~/composables/useHttp'
 import type { AdminSession } from '~/types/http'
 
 const route = useRoute()
+const router = useRouter()
 
 function renderMenuIcon(icon: Component) {
   return () => h(icon, { size: 20, strokeWidth: 1.8 })
@@ -35,7 +37,7 @@ const activeMenuKey = computed(() => {
   if (route.path.startsWith('/orders')) return 'orders'
   if (route.path.startsWith('/payment-tasks')) return 'payment-tasks'
   if (route.path.startsWith('/shipments')) return 'shipments'
-  if (route.path.startsWith('/support-tickets')) return 'support-tickets'
+  if (isSupportTicketPath(route.path)) return 'support-tickets'
   if (route.path.startsWith('/announcements')) return 'announcements'
   if (route.path.startsWith('/home-recommendations')) return 'home-recommendations'
   if (route.path.startsWith('/system-status')) return 'system-status'
@@ -61,7 +63,7 @@ function handleMenuSelect(key: string) {
   } else if (key === 'shipments') {
     navigateTo('/shipments')
   } else if (key === 'support-tickets') {
-    navigateTo('/support-tickets')
+    navigateTo(SUPPORT_TICKETS_PATH)
   } else if (key === 'announcements') {
     navigateTo('/announcements')
   } else if (key === 'home-recommendations') {
@@ -80,43 +82,79 @@ function handleMenuSelect(key: string) {
 const logoutLoading = ref(false)
 const runtimeConfig = useRuntimeConfig()
 const adminApiBase = (runtimeConfig.public.adminApiBase as string) || 'http://127.0.0.1:8080/admin/api'
-const { post, clearAuth } = useHttp()
-const { get: getAdmin, token, user, setAuth } = useHttp(adminApiBase)
+const { get: getAdmin, token, user, logout, clearAuth } = useHttp(adminApiBase)
+const isSupport = computed(() => user.value?.role === 'SUPPORT')
+const visibleMenuOptions = computed(() => isSupport.value
+  ? menuOptions.filter(option => option.key === 'support-tickets')
+  : menuOptions)
+const canShowPage = computed(() => !isSupport.value || isSupportTicketPath(route.path))
+const sessionReady = ref(false)
+const sessionLoading = ref(false)
+const sessionError = ref(false)
+const workspaceReady = computed(() => isSupport.value
+  ? sessionReady.value && Boolean(token.value)
+  : !runtimeConfig.public.loginAuthEnabled || Boolean(token.value && user.value?.role === 'ADMIN'))
 const administratorName = computed(() => {
   const fullName = [user.value?.first_name, user.value?.last_name].filter(Boolean).join(' ')
-  return fullName || user.value?.username || '管理员'
+  return fullName || user.value?.username || (isSupport.value ? '客服' : '管理员')
+})
+
+watch(canShowPage, (allowed) => {
+  if (!allowed) void router.replace(SUPPORT_TICKETS_PATH)
 })
 
 const siderCollapsed = ref(false)
 let narrowScreenQuery: MediaQueryList | undefined
+let mounted = false
+let sessionSequence = 0
 
 function handleNarrowScreenChange(event: MediaQueryListEvent) {
   if (event.matches) siderCollapsed.value = true
 }
 
-onMounted(async () => {
+async function verifySession() {
+  if (!token.value || !mounted) return
+  const sequence = ++sessionSequence
+  sessionLoading.value = true
+  sessionError.value = false
+  try {
+    const session = await getAdmin<AdminSession>('/session', undefined, { cache: 'no-store' })
+    if (sequence !== sessionSequence) return
+    sessionReady.value = session.id === user.value?.id && session.role === user.value?.role
+    if (!sessionReady.value) sessionError.value = true
+  } catch {
+    if (sequence === sessionSequence) sessionError.value = Boolean(token.value)
+  } finally {
+    if (sequence === sessionSequence) sessionLoading.value = false
+  }
+}
+
+watch([() => user.value?.id, () => user.value?.role], () => {
+  sessionSequence++
+  sessionReady.value = false
+  sessionLoading.value = false
+  sessionError.value = false
+  if (isSupport.value) void verifySession()
+}, { flush: 'sync' })
+
+onMounted(() => {
+  mounted = true
   narrowScreenQuery = window.matchMedia('(max-width: 900px)')
   siderCollapsed.value = narrowScreenQuery.matches
   narrowScreenQuery.addEventListener('change', handleNarrowScreenChange)
-
-  if (!token.value) return
-  try {
-    const session = await getAdmin<AdminSession>('/session')
-    const currentToken = token.value
-    if (currentToken) setAuth(currentToken, session)
-  } catch {
-    // 401 由 useHttp 统一清理并跳转；短暂网络故障保留当前本地会话。
-  }
+  return verifySession()
 })
 
 onBeforeUnmount(() => {
+  mounted = false
+  sessionSequence++
   narrowScreenQuery?.removeEventListener('change', handleNarrowScreenChange)
 })
 
 async function handleLogout() {
   logoutLoading.value = true
   try {
-    await post<Record<string, never>>('/auth/logout')
+    await logout()
   } catch {
     // 本地登录态仍需清除，后端刷新令牌会按自身有效期失效。
   } finally {
@@ -147,8 +185,9 @@ async function handleLogout() {
                 <span>{{ siderCollapsed ? 'SM' : 'ShopMall' }}</span>
               </div>
               <NMenu
+                v-if="workspaceReady"
                 :value="activeMenuKey"
-                :options="menuOptions"
+                :options="visibleMenuOptions"
                 :collapsed-width="64"
                 :collapsed-icon-size="22"
                 @update:value="handleMenuSelect"
@@ -157,7 +196,7 @@ async function handleLogout() {
 
             <NLayout>
               <NLayoutHeader bordered class="header">
-                <div class="header-title">管理后台</div>
+                <div class="header-title">{{ isSupport ? '客服后台' : '管理后台' }}</div>
                 <NSpace>
                   <NText depth="3" class="administrator-name">{{ administratorName }}</NText>
                   <NTooltip>
@@ -189,7 +228,12 @@ async function handleLogout() {
               </NLayoutHeader>
 
               <NLayoutContent class="content">
-                <slot />
+                <slot v-if="canShowPage && workspaceReady" />
+                <NAlert v-else-if="isSupport && sessionError" type="error">
+                  暂时无法核对后台会话。
+                  <NButton size="small" quaternary :loading="sessionLoading" @click="verifySession">重试</NButton>
+                </NAlert>
+                <NText v-else-if="isSupport && !workspaceReady" depth="3" role="status">正在恢复后台会话…</NText>
               </NLayoutContent>
             </NLayout>
           </NLayout>

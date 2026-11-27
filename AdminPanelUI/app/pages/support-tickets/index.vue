@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, onScopeDispose, reactive, ref, watch } from 'vue'
 import type { DataTableColumns, TagProps } from 'naive-ui'
 import { NButton, NTag, useMessage } from 'naive-ui'
 import {
@@ -9,20 +9,38 @@ import {
 } from '~/composables/useSupportTicketApi'
 import type {
   SupportServiceType,
+  SupportTicketAssignmentFilter,
   SupportTicketListItem,
   SupportTicketListQuery,
   SupportTicketPriority,
   SupportTicketStatus,
 } from '~/types/support-ticket'
+import { supportTicketErrorMessage } from '~/utils/support-ticket'
 
 definePageMeta({ layout: 'default' })
 
 const api = useSupportTicketApi()
+const route = useRoute()
+const router = useRouter()
 const message = useMessage()
 const loading = ref(false)
 const tickets = ref<SupportTicketListItem[]>([])
 const selectedTicketId = ref<number | null>(null)
 const detailOpen = ref(false)
+const isSupport = computed(() => api.actor.value?.role === 'SUPPORT')
+const supportQueue = ref<'CLAIMABLE' | 'MINE'>('CLAIMABLE')
+const activeOnly = computed(() => !isSupport.value && route.query.active_only === '1')
+const assignmentOptions = [
+  { label: '分配给我', value: 'MINE' },
+  { label: '未分配', value: 'UNASSIGNED' },
+]
+const statusOptions = computed(() => SUPPORT_TICKET_STATUS_OPTIONS.filter(option => {
+  if (activeOnly.value) return option.value === 'OPEN' || option.value === 'IN_PROGRESS'
+  if (isSupport.value && supportQueue.value === 'CLAIMABLE') return option.value !== 'CLOSED'
+  return true
+}))
+let requestSequence = 0
+let mounted = false
 
 const filters = reactive<{
   status: SupportTicketStatus | null
@@ -30,13 +48,16 @@ const filters = reactive<{
   priority: SupportTicketPriority | null
   customerUsername: string
   orderNo: string
+  assignment: SupportTicketAssignmentFilter | null
 }>({
   status: null,
   serviceType: null,
   priority: null,
   customerUsername: '',
   orderNo: '',
+  assignment: null,
 })
+const appliedFilters = reactive({ ...filters })
 
 const pagination = reactive({
   page: 1,
@@ -89,45 +110,47 @@ function formatDate(value: string | null): string {
   return date.toLocaleString('zh-CN', { hour12: false })
 }
 
-function errorMessage(error: unknown): string {
-  if (error && typeof error === 'object') {
-    const value = error as { statusMessage?: string; message?: string }
-    return value.statusMessage || value.message || '未知错误'
-  }
-  return '未知错误'
-}
-
 async function loadTickets() {
+  const actor = api.actor.value
+  if (!actor || !mounted) return
+
+  const sequence = ++requestSequence
+  const query: SupportTicketListQuery = {
+    page: pagination.page,
+    size: pagination.pageSize,
+    status: appliedFilters.status ?? undefined,
+    service_type: appliedFilters.serviceType ?? undefined,
+    priority: appliedFilters.priority ?? undefined,
+    customer_username: appliedFilters.customerUsername.trim() || undefined,
+    order_no: appliedFilters.orderNo.trim() || undefined,
+    assignment: isSupport.value ? supportQueue.value : appliedFilters.assignment ?? undefined,
+    active_only: activeOnly.value ? true : undefined,
+  }
   loading.value = true
   try {
-    const query: SupportTicketListQuery = {
-      page: pagination.page,
-      size: pagination.pageSize,
+    while (true) {
+      const data = await api.list(query, actor.id)
+      if (sequence !== requestSequence) return
+      const pageCount = Math.max(data.pagination.count, 1)
+      if (query.page > pageCount) {
+        query.page = pageCount
+        continue
+      }
+      tickets.value = data.list
+      pagination.page = query.page
+      pagination.pageCount = pageCount
+      break
     }
-    if (filters.status) query.status = filters.status
-    if (filters.serviceType) query.service_type = filters.serviceType
-    if (filters.priority) query.priority = filters.priority
-    if (filters.customerUsername.trim()) query.customer_username = filters.customerUsername.trim()
-    if (filters.orderNo.trim()) query.order_no = filters.orderNo.trim()
-
-    const data = await api.list(query)
-    const pageCount = Math.max(data.pagination.count, 1)
-    if (pagination.page > pageCount) {
-      pagination.page = pageCount
-      await loadTickets()
-      return
-    }
-    tickets.value = data.list ?? []
-    pagination.pageCount = pageCount
   } catch (error) {
-    tickets.value = []
-    message.error(`加载工单列表失败：${errorMessage(error)}`)
+    if (sequence !== requestSequence) return
+    message.error(`加载工单列表失败：${supportTicketErrorMessage(error)}`)
   } finally {
-    loading.value = false
+    if (sequence === requestSequence) loading.value = false
   }
 }
 
 async function searchTickets() {
+  Object.assign(appliedFilters, filters)
   pagination.page = 1
   await loadTickets()
 }
@@ -138,8 +161,22 @@ async function resetFilters() {
   filters.priority = null
   filters.customerUsername = ''
   filters.orderNo = ''
+  filters.assignment = null
+  await searchTickets()
+}
+
+function changeActiveOnly(value: boolean) {
+  void router.replace({ query: { ...route.query, active_only: value ? '1' : undefined } })
+}
+
+function changeSupportQueue(queue: 'CLAIMABLE' | 'MINE') {
+  if (supportQueue.value === queue) return
+  supportQueue.value = queue
+  if (!statusOptions.value.some(option => option.value === filters.status)) filters.status = null
+  if (!statusOptions.value.some(option => option.value === appliedFilters.status)) appliedFilters.status = null
   pagination.page = 1
-  await loadTickets()
+  tickets.value = []
+  void loadTickets()
 }
 
 async function changePage(page: number) {
@@ -156,6 +193,18 @@ async function changePageSize(pageSize: number) {
 function openDetail(ticketId: number) {
   selectedTicketId.value = ticketId
   detailOpen.value = true
+  if (route.query.ticket_id !== String(ticketId)) {
+    void router.replace({ query: { ...route.query, ticket_id: String(ticketId) } })
+  }
+}
+
+function changeDetailOpen(visible: boolean) {
+  detailOpen.value = visible
+  if (visible) return
+  selectedTicketId.value = null
+  if (route.query.ticket_id !== undefined) {
+    void router.replace({ query: { ...route.query, ticket_id: undefined } })
+  }
 }
 
 const columns: DataTableColumns<SupportTicketListItem> = [
@@ -233,13 +282,48 @@ const columns: DataTableColumns<SupportTicketListItem> = [
     render: row => h(
       NButton,
       { size: 'small', tertiary: true, type: 'primary', onClick: () => openDetail(row.id) },
-      { default: () => '查看处理' },
+      { default: () => isSupport.value ? '查看' : '查看处理' },
     ),
   },
 ]
 
 onMounted(() => {
+  mounted = true
   void loadTickets()
+})
+
+watch(() => route.query.ticket_id, (param) => {
+  const id = typeof param === 'string' && /^\d+$/.test(param) ? Number(param) : 0
+  selectedTicketId.value = Number.isSafeInteger(id) && id > 0 ? id : null
+  detailOpen.value = selectedTicketId.value !== null
+}, { immediate: true })
+
+watch([() => api.actor.value?.id, () => api.actor.value?.role], () => {
+  requestSequence++
+  loading.value = false
+  tickets.value = []
+  changeDetailOpen(false)
+  supportQueue.value = 'CLAIMABLE'
+  pagination.pageCount = 1
+  void resetFilters()
+}, { flush: 'sync' })
+
+watch(() => route.query.active_only, () => {
+  if (isSupport.value) return
+  if (filters.status && !statusOptions.value.some(option => option.value === filters.status)) {
+    filters.status = null
+  }
+  if (appliedFilters.status && !statusOptions.value.some(option => option.value === appliedFilters.status)) {
+    appliedFilters.status = null
+  }
+  pagination.page = 1
+  tickets.value = []
+  void loadTickets()
+}, { flush: 'sync' })
+
+onScopeDispose(() => {
+  mounted = false
+  requestSequence++
 })
 </script>
 
@@ -249,19 +333,34 @@ onMounted(() => {
       <div class="page-heading">
         <div>
           <h2>工单支持</h2>
-          <NText depth="3">筛选客户工单、更新处理状态并通过消息和附件回复客户。</NText>
         </div>
         <NButton :loading="loading" @click="loadTickets">
           刷新
         </NButton>
       </div>
 
+      <NTabs v-if="isSupport" type="segment" :value="supportQueue" @update:value="changeSupportQueue">
+        <NTab name="CLAIMABLE">待领取</NTab>
+        <NTab name="MINE">我的工单</NTab>
+      </NTabs>
+
       <NCard size="small" :bordered="false">
-        <NGrid cols="1 s:2 m:3 l:5" :x-gap="12" :y-gap="4" responsive="screen">
+        <NGrid cols="1 s:2 m:3 l:4" :x-gap="12" :y-gap="4" responsive="screen">
+          <NFormItemGi v-if="!isSupport" label="待办队列" feedback="仅包含待处理和处理中工单">
+            <NSwitch aria-label="待办队列" :value="activeOnly" @update:value="changeActiveOnly" />
+          </NFormItemGi>
+          <NFormItemGi v-if="!isSupport" label="分配范围">
+            <NSelect
+              v-model:value="filters.assignment"
+              :options="assignmentOptions"
+              clearable
+              placeholder="所有工单"
+            />
+          </NFormItemGi>
           <NFormItemGi label="状态">
             <NSelect
               v-model:value="filters.status"
-              :options="SUPPORT_TICKET_STATUS_OPTIONS"
+              :options="statusOptions"
               clearable
               placeholder="全部状态"
             />
@@ -282,7 +381,7 @@ onMounted(() => {
               placeholder="全部优先级"
             />
           </NFormItemGi>
-          <NFormItemGi label="客户用户名">
+          <NFormItemGi label="客户用户名" feedback="精确匹配，最多 50 个字符">
             <NInput
               v-model:value="filters.customerUsername"
               maxlength="50"
@@ -291,7 +390,7 @@ onMounted(() => {
               @keyup.enter="searchTickets"
             />
           </NFormItemGi>
-          <NFormItemGi label="订单号">
+          <NFormItemGi label="订单号" feedback="精确匹配，最多 32 个字符">
             <NInput
               v-model:value="filters.orderNo"
               maxlength="32"
@@ -302,8 +401,8 @@ onMounted(() => {
           </NFormItemGi>
         </NGrid>
         <NSpace justify="end">
-          <NButton :disabled="loading" @click="resetFilters">重置</NButton>
-          <NButton type="primary" :loading="loading" @click="searchTickets">
+          <NButton @click="resetFilters">重置筛选</NButton>
+          <NButton type="primary" @click="searchTickets">
             查询
           </NButton>
         </NSpace>
@@ -343,8 +442,9 @@ onMounted(() => {
     </NSpace>
 
     <SupportTicketDetailDrawer
-      v-model:open="detailOpen"
+      :open="detailOpen"
       :ticket-id="selectedTicketId"
+      @update:open="changeDetailOpen"
       @updated="loadTickets"
     />
   </div>

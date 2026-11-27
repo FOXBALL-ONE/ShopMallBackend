@@ -6,6 +6,8 @@ import type {
   AdminUserMutation,
   AdminUserPasswordMutation,
   AdminUserPage,
+  AdminUserSupportMutation,
+  AdminUserSupportResult,
 } from '~/types/user'
 
 export const useUserApi = () => {
@@ -15,11 +17,19 @@ export const useUserApi = () => {
 
   return {
     list(query: AdminUserListQuery) {
-      return get<AdminUserPage>('/users', { ...query })
+      return get<AdminUserPage>('/users', { ...query }, { cache: 'no-store' })
     },
 
     getOne(userId: number) {
-      return get<AdminUserDetail>(`/users/${userId}`)
+      return get<AdminUserDetail>(`/users/${userId}`, undefined, { cache: 'no-store' })
+    },
+
+    updateSupport(userId: number, resource: 'support-role' | 'support-availability', payload: AdminUserSupportMutation, adminId?: number) {
+      return put<AdminUserSupportResult, AdminUserSupportMutation>(`/users/${userId}/${resource}`, payload, {
+        payloadMode: 'query',
+        retry: 0,
+        expectedAdminUserId: adminId,
+      })
     },
 
     create(payload: AdminUserMutation) {

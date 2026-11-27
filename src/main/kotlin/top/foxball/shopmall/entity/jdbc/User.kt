@@ -29,6 +29,7 @@ import jakarta.validation.constraints.Pattern
 import jakarta.validation.constraints.Size
 import lombok.Data
 import org.hibernate.annotations.CreationTimestamp
+import org.hibernate.annotations.DynamicUpdate
 import org.hibernate.annotations.UpdateTimestamp
 import java.math.BigDecimal
 import java.time.LocalDate
@@ -47,6 +48,7 @@ import java.util.UUID
  */
 @Data
 @Entity
+@DynamicUpdate
 @Table(name = "users")
 class User(
     /** 用户的数据库自增主键。 */
@@ -159,7 +161,7 @@ class User(
     @Column(nullable = false)
     var marketingConsent: Boolean = false,
 
-    /** 账号角色，区分消费者与管理员。 */
+    /** 单一业务角色，区分顾客、平台客服和管理员。 */
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     var role: Role = Role.CUSTOMER,
@@ -377,7 +379,7 @@ enum class Status {
 
 /** 账号角色。 */
 enum class Role {
-    CUSTOMER, ADMIN;
+    CUSTOMER, SUPPORT, ADMIN;
 
     companion object {
         /**

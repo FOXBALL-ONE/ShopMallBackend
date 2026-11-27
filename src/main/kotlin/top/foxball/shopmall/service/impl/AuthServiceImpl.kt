@@ -9,6 +9,7 @@ import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.handler.UserDisabledException
 import top.foxball.shopmall.handler.UsernameOrPasswordErrorException
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AuthService
 import top.foxball.shopmall.service.MailService
 
@@ -19,19 +20,22 @@ class AuthServiceImpl(
     private val passwordEncoder: PasswordEncoder,
     private val loginTokenAuthentication: LoginTokenAuthentication,
     private val mailService: MailService,
+    private val adminAccess: AdminAccessService,
 ) : AuthService {
 
+    @Transactional
     override fun login(
         identifier: String,
         password: String,
         userAgent: String,
         clientIp: String,
+        adminSession: Boolean,
     ): LoginTokenAuthentication.LoginResult {
         // 含 @ 视为邮箱登录，否则按用户名登录
         val isEmail = identifier.contains('@')
         // 标识不存在与密码错误统一回相同消息，避免账号枚举
-        val user = (if (isEmail) userRepository.findByEmail(identifier)
-                    else userRepository.findByUsername(identifier))
+        val user = (if (isEmail) userRepository.findByEmailForUpdate(identifier)
+                    else userRepository.findByUsernameForUpdate(identifier))
             ?: throw UsernameOrPasswordErrorException()
         // 邮箱登录要求邮箱已验证；未验证同样回统一消息，避免泄露"邮箱已注册但未验证"
         if (isEmail && !user.emailVerified) throw UsernameOrPasswordErrorException()
@@ -40,11 +44,13 @@ class AuthServiceImpl(
             throw UsernameOrPasswordErrorException()
         }
         if (!user.enabled || user.status != Status.ACTIVE) throw UserDisabledException()
+        val role = adminAccess.sessionRole(user) ?: throw UsernameOrPasswordErrorException()
+        if (!adminAccess.canStartSession(role, adminSession)) throw UsernameOrPasswordErrorException()
         // 登录成功：先落库最近登录时间/IP，再签发令牌，避免签发后落库失败产生孤立令牌
         user.lastLoginAt = LocalDateTime.now()
         user.lastLoginIp = clientIp
-        userRepository.save(user)
-        return loginTokenAuthentication.login(user, userAgent)
+        userRepository.saveAndFlush(user)
+        return loginTokenAuthentication.login(user, userAgent, adminSession)
     }
 
     @Transactional
@@ -55,8 +61,9 @@ class AuthServiceImpl(
         verificationCode: String,
         userAgent: String,
     ) {
-        val user = userRepository.findById(userId).orElse(null)
+        val user = userRepository.findByIdForUpdate(userId)
             ?: throw UsernameOrPasswordErrorException()
+        adminAccess.requireCurrentSessionForUpdate(user)
         // 先校验验证码：未通过即拒绝，避免后续密码比对成为"密码是否正确"的探测口
         mailService.verifyCode(user.email, verificationCode, userAgent, userId)
         if (!passwordEncoder.matches(currentPassword, user.password)) {
@@ -65,7 +72,12 @@ class AuthServiceImpl(
         if (!user.enabled || user.status != Status.ACTIVE) throw UserDisabledException()
 
         user.password = requireNotNull(passwordEncoder.encode(newPassword)) { "密码编码失败" }
-        userRepository.save(user)
-        loginTokenAuthentication.revokeAll(userId)
+        if (adminAccess.databaseEnabled) {
+            userRepository.saveAndFlush(user)
+            adminAccess.advanceAuthorizationVersion(userId)
+        } else {
+            userRepository.save(user)
+            loginTokenAuthentication.revokeAll(userId)
+        }
     }
 }

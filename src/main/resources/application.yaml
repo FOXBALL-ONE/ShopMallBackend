@@ -62,6 +62,8 @@ redis:
   clear-on-startup: "${REDIS_CLEAR_ON_STARTUP:false}"
 
 shopmall:
+  support:
+    role-source: "${SUPPORT_ROLE_SOURCE:environment}"
   announcement:
     time-zone: "${ANNOUNCEMENT_TIME_ZONE:Asia/Shanghai}"
   home-recommendation:

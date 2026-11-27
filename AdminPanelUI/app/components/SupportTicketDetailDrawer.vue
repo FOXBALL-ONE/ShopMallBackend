@@ -1,53 +1,30 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import type { TagProps, UploadFileInfo } from 'naive-ui'
-import { useDialog, useMessage } from 'naive-ui'
+import { computed, toRef } from 'vue'
+import type { TagProps } from 'naive-ui'
 import { RefreshCw } from '@lucide/vue'
 import {
   SUPPORT_TICKET_PRIORITY_OPTIONS,
   SUPPORT_TICKET_STATUS_OPTIONS,
 } from '~/composables/useSupportTicketApi'
-import type {
-  SupportServiceType,
-  SupportTicketDetail,
-  SupportTicketPriority,
-  SupportTicketStatus,
-  UpdateSupportTicketPayload,
-} from '~/types/support-ticket'
+import { useSupportTicketDetail } from '~/composables/useSupportTicketDetail'
+import type { SupportServiceType, SupportTicketPriority, SupportTicketStatus } from '~/types/support-ticket'
+import { SUPPORT_TICKET_ATTACHMENT_ACCEPT, SUPPORT_TICKET_ATTACHMENT_HINT } from '~/utils/support-ticket'
 
-const props = defineProps<{
-  ticketId: number | null
-}>()
-
-const emit = defineEmits<{
-  updated: []
-}>()
-
+const props = defineProps<{ ticketId: number | null }>()
+const emit = defineEmits<{ updated: [] }>()
 const open = defineModel<boolean>('open', { default: false })
-const api = useSupportTicketApi()
-const message = useMessage()
-const dialog = useDialog()
+const {
+  draft, detail, loading, detailError, messages, hasOlder, historyLoading, loadOlder,
+  conflict, needsBaseline, confirmConflict, busy, writeDisabled, refreshDetail,
+  isAdmin, canClaim, assigneesLoading, assigneesError, assigneeOptions, loadAssignees,
+  managementStatus, managementPriority, managementAssignee, saveManagement, saveAssignment,
+  updateReplyFiles, canHandle, canSendMessage, sendReply, openAttachment, downloadingAttachments,
+} = useSupportTicketDetail(toRef(props, 'ticketId'), open, () => emit('updated'))
 
-const detail = ref<SupportTicketDetail | null>(null)
-const loading = ref(false)
-const saving = ref(false)
-const sending = ref(false)
-const messagePage = ref(1)
-const managementStatus = ref<SupportTicketStatus | null>(null)
-const managementPriority = ref<SupportTicketPriority | null>(null)
-const replyContent = ref('')
-const replyFileList = ref<UploadFileInfo[]>([])
-let requestSequence = 0
-
-const messagePageCount = computed(() => Math.max(detail.value?.message_pagination.count ?? 0, 1))
-const showInitialMessage = computed(() => messagePage.value === messagePageCount.value)
-const canSendMessage = computed(() => detail.value?.status !== 'CLOSED')
-const selectableStatusOptions = computed(() => {
-  if (detail.value?.status === 'CLOSED') {
-    return SUPPORT_TICKET_STATUS_OPTIONS.filter(option => option.value === 'CLOSED')
-  }
-  return SUPPORT_TICKET_STATUS_OPTIONS
-})
+const selectableStatusOptions = computed(() => detail.value?.status === 'CLOSED'
+  ? SUPPORT_TICKET_STATUS_OPTIONS.filter(option => option.value === 'CLOSED')
+  : SUPPORT_TICKET_STATUS_OPTIONS)
+const senderLabels = { ADMIN: '管理员', SUPPORT: '客服', CUSTOMER: '客户' }
 
 function statusLabel(status: SupportTicketStatus): string {
   return SUPPORT_TICKET_STATUS_OPTIONS.find(option => option.value === status)?.label ?? status
@@ -93,144 +70,26 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-function errorMessage(error: unknown): string {
-  if (error && typeof error === 'object') {
-    const value = error as { statusMessage?: string; message?: string }
-    return value.statusMessage || value.message || '未知错误'
-  }
-  return '未知错误'
-}
-
-async function loadDetail(page = messagePage.value) {
-  if (!props.ticketId) return
-
-  const sequence = ++requestSequence
-  loading.value = true
-  try {
-    const data = await api.getOne(props.ticketId, page, 50)
-    if (sequence !== requestSequence || !open.value) return
-    detail.value = data
-    messagePage.value = page
-    managementStatus.value = data.status
-    managementPriority.value = data.priority
-  } catch (error) {
-    if (sequence === requestSequence) {
-      message.error(`加载工单详情失败：${errorMessage(error)}`)
-    }
-  } finally {
-    if (sequence === requestSequence) {
-      loading.value = false
-    }
-  }
-}
-
-async function persistManagement(payload: UpdateSupportTicketPayload) {
-  if (!props.ticketId || saving.value) return
-
-  saving.value = true
-  try {
-    await api.update(props.ticketId, payload)
-    message.success('工单处理信息已更新')
-    emit('updated')
-    await loadDetail(messagePage.value)
-  } catch (error) {
-    message.error(`更新工单失败：${errorMessage(error)}`)
-  } finally {
-    saving.value = false
-  }
-}
-
-async function saveManagement() {
-  if (!detail.value || !managementStatus.value || !managementPriority.value) return
-
-  const payload: UpdateSupportTicketPayload = {}
-  if (managementStatus.value !== detail.value.status) {
-    payload.status = managementStatus.value
-  }
-  if (managementPriority.value !== detail.value.priority) {
-    payload.priority = managementPriority.value
-  }
-
-  if (Object.keys(payload).length === 0) {
-    message.info('工单状态和优先级没有变化')
-    return
-  }
-
-  if (payload.status === 'CLOSED') {
-    dialog.warning({
-      title: '确认关闭工单',
-      content: '工单关闭后不能重新打开，也不能继续发送消息。确定要关闭吗？',
-      positiveText: '确认关闭',
-      negativeText: '取消',
-      onPositiveClick: () => persistManagement(payload),
-    })
-    return
-  }
-
-  await persistManagement(payload)
-}
-
-async function sendReply() {
-  if (!detail.value || !props.ticketId || !canSendMessage.value || sending.value) return
-
-  const content = replyContent.value.trim()
-  const files = replyFileList.value
-    .map(item => item.file)
-    .filter((file): file is File => file instanceof File)
-
-  if (!content && files.length === 0) {
-    message.warning('请输入回复内容或选择附件')
-    return
-  }
-  if (files.length > 10) {
-    message.warning('单条消息最多上传 10 个附件')
-    return
-  }
-  if (files.reduce((total, file) => total + file.size, 0) > 50 * 1024 * 1024) {
-    message.warning('单条消息附件总大小不能超过 50 MB')
-    return
-  }
-
-  sending.value = true
-  try {
-    await api.sendMessage(props.ticketId, content || null, files)
-    replyContent.value = ''
-    replyFileList.value = []
-    message.success('回复已发送')
-    emit('updated')
-    await loadDetail(1)
-  } catch (error) {
-    message.error(`发送回复失败：${errorMessage(error)}`)
-  } finally {
-    sending.value = false
-  }
-}
-
-async function changeMessagePage(page: number) {
-  messagePage.value = page
-  await loadDetail(page)
-}
-
-watch([open, () => props.ticketId], ([visible, ticketId]) => {
-  if (visible && ticketId) {
-    detail.value = null
-    messagePage.value = 1
-    replyContent.value = ''
-    replyFileList.value = []
-    void loadDetail(1)
-  } else if (!visible) {
-    requestSequence++
-    detail.value = null
-  }
-})
 </script>
 
 <template>
   <NDrawer v-model:show="open" placement="right" width="min(880px, 96vw)">
     <NDrawerContent :title="detail ? `工单 #${detail.id}` : '工单详情'" closable :native-scrollbar="false">
       <NSpin :show="loading">
-        <template v-if="detail">
+        <NAlert v-if="detailError" type="error" :bordered="false" class="detail-alert">
+          {{ detailError }}
+          <NButton size="small" quaternary :disabled="busy" @click="refreshDetail">重新加载</NButton>
+        </NAlert>
+        <template v-if="detail && draft">
           <NSpace vertical :size="16">
+            <NAlert v-if="conflict" type="warning" title="工单操作冲突" :bordered="false">
+              <div>{{ conflict.reason }}。你的草稿已保留。</div>
+              <div v-if="needsBaseline">请先刷新，获取最新工单信息。</div>
+              <div v-else>请核对最新状态、处理人和沟通记录，然后确认继续。</div>
+              <NButton size="small" quaternary :disabled="busy || loading" @click="needsBaseline ? refreshDetail() : confirmConflict()">
+                {{ needsBaseline ? '刷新工单' : '确认已核对' }}
+              </NButton>
+            </NAlert>
             <NCard size="small" title="基本信息">
               <template #header-extra>
                 <NSpace size="small">
@@ -238,9 +97,9 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
                     size="small"
                     quaternary
                     :loading="loading"
-                    :disabled="saving || sending"
+                    :disabled="busy"
                     aria-label="刷新当前工单详情"
-                    @click="loadDetail(messagePage)"
+                    @click="refreshDetail"
                   >
                     <template #icon><RefreshCw :size="16" /></template>
                     刷新
@@ -268,7 +127,7 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
                   {{ detail.order_no || '-' }}
                 </NDescriptionsItem>
                 <NDescriptionsItem label="处理人">
-                  {{ detail.handled_by_username ?? '-' }}
+                  {{ detail.handled_by_username ?? (detail.handled_by ? `用户 #${detail.handled_by}` : '未分配') }}
                 </NDescriptionsItem>
                 <NDescriptionsItem label="创建时间">
                   {{ formatDate(detail.created_at) }}
@@ -288,25 +147,64 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
               </NDescriptions>
             </NCard>
 
-            <NCard size="small" title="处理设置">
+            <NCard v-if="isAdmin || canClaim" size="small" title="工单分配">
+              <template v-if="isAdmin">
+                <NFormItem label="处理人">
+                  <NSelect
+                    v-model:value="managementAssignee"
+                    :options="assigneeOptions"
+                    :loading="assigneesLoading"
+                    :disabled="assigneesLoading || assigneesError || draft.pending === 'assignment'"
+                    filterable
+                  />
+                </NFormItem>
+                <NSpace justify="end">
+                  <NButton v-if="assigneesError" @click="loadAssignees">重试加载处理人</NButton>
+                  <NButton
+                    v-else
+                    type="primary"
+                    secondary
+                    :loading="draft.pending === 'assignment'"
+                    :disabled="writeDisabled || assigneesLoading || managementAssignee === (detail.handled_by ?? 0)"
+                    @click="saveAssignment"
+                  >
+                    {{ managementAssignee === 0 ? '取消分配' : detail.handled_by ? '确认转派' : '确认分配' }}
+                  </NButton>
+                </NSpace>
+              </template>
+              <NSpace v-else align="center" justify="space-between">
+                <NText depth="3">认领后可以更新工单并回复客户。</NText>
+                <NButton
+                  type="primary"
+                  secondary
+                  :loading="draft.pending === 'assignment'"
+                  :disabled="writeDisabled"
+                  @click="saveAssignment"
+                >
+                  认领工单
+                </NButton>
+              </NSpace>
+            </NCard>
+
+            <NCard v-if="canHandle" size="small" title="处理设置">
               <NGrid cols="1 s:2" :x-gap="16" responsive="screen">
                 <NFormItemGi label="工单状态">
                   <NSelect
                     v-model:value="managementStatus"
                     :options="selectableStatusOptions"
-                    :disabled="saving"
+                    :disabled="detail.status === 'CLOSED' || draft.pending === 'update'"
                   />
                 </NFormItemGi>
                 <NFormItemGi label="优先级">
                   <NSelect
                     v-model:value="managementPriority"
                     :options="SUPPORT_TICKET_PRIORITY_OPTIONS"
-                    :disabled="saving"
+                    :disabled="draft.pending === 'update'"
                   />
                 </NFormItemGi>
               </NGrid>
               <NSpace justify="end">
-                <NButton type="primary" :loading="saving" @click="saveManagement">
+                <NButton type="primary" :loading="draft.pending === 'update'" :disabled="writeDisabled" @click="saveManagement">
                   保存处理信息
                 </NButton>
               </NSpace>
@@ -320,7 +218,13 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
               </template>
 
               <NSpace vertical :size="12">
-                <div v-if="showInitialMessage" class="message-row customer-message">
+                <NSpace v-if="hasOlder" justify="center">
+                  <NButton size="small" secondary :loading="historyLoading" :disabled="loading" @click="loadOlder">
+                    加载更早的消息
+                  </NButton>
+                </NSpace>
+
+                <div v-else class="message-row customer-message">
                   <div class="message-meta">
                     <span>客户 {{ detail.customer_username }} · 初始问题</span>
                     <span>{{ formatDate(detail.created_at) }}</span>
@@ -331,14 +235,14 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
                 </div>
 
                 <div
-                  v-for="item in detail.messages"
+                  v-for="item in messages"
                   :key="item.id"
                   class="message-row"
-                  :class="item.sender_type === 'ADMIN' ? 'admin-message' : 'customer-message'"
+                  :class="item.sender_type === 'CUSTOMER' ? 'customer-message' : 'admin-message'"
                 >
                   <div class="message-meta">
                     <span>
-                      {{ item.sender_type === 'ADMIN' ? '管理员' : '客户' }} {{ item.sender_username }}
+                      {{ senderLabels[item.sender_type] }} {{ item.sender_username }}
                     </span>
                     <span>{{ formatDate(item.created_at) }}</span>
                   </div>
@@ -347,88 +251,88 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
                       {{ item.content }}
                     </div>
                     <div v-if="item.attachments.length" class="attachment-list">
-                      <a
+                      <button
                         v-for="attachment in item.attachments"
                         :key="attachment.id"
                         class="attachment-link"
-                        :href="attachment.download_url"
-                        target="_blank"
-                        rel="noopener noreferrer"
+                        type="button"
+                        :disabled="downloadingAttachments.has(attachment.id)"
+                        :aria-busy="downloadingAttachments.has(attachment.id)"
+                        @click="openAttachment(attachment)"
                       >
                         <span>{{ attachment.file_name }}</span>
                         <small>{{ formatFileSize(attachment.size_bytes) }}</small>
-                      </a>
+                      </button>
                     </div>
                   </div>
                 </div>
 
-                <NEmpty
-                  v-if="!showInitialMessage && detail.messages.length === 0"
-                  description="当前消息页没有记录"
-                  size="small"
-                />
-
-                <NSpace v-if="messagePageCount > 1" justify="center">
-                  <NPagination
-                    :page="messagePage"
-                    :page-count="messagePageCount"
-                    :disabled="loading"
-                    @update:page="changeMessagePage"
-                  />
-                </NSpace>
               </NSpace>
             </NCard>
 
-            <NCard size="small" title="回复客户">
+            <NCard v-if="canHandle" size="small" title="公开回复">
               <NAlert v-if="!canSendMessage" type="warning" :bordered="false" style="margin-bottom: 12px">
                 已关闭的工单不能继续发送消息。
               </NAlert>
               <NInput
-                v-model:value="replyContent"
+                v-model:value="draft.content"
                 type="textarea"
                 :rows="5"
                 maxlength="5000"
                 show-count
-                placeholder="输入回复内容；也可以只发送附件"
-                :disabled="!canSendMessage || sending"
+                placeholder="输入回复内容，或只发送附件"
+                :disabled="!canSendMessage || draft.pending === 'message'"
               />
+              <NText depth="3" class="upload-tip">客户可见，正文最多 5000 个字符。正文和附件至少填写一项。</NText>
+              <NText v-if="isAdmin && detail.handled_by === null && canSendMessage" depth="3" class="upload-tip">
+                公开回复未分配的工单后，你将成为处理人。
+              </NText>
               <div class="upload-block">
                 <NUpload
-                  v-model:file-list="replyFileList"
+                  :key="detail.id"
+                  :file-list="draft.uploads"
+                  :accept="SUPPORT_TICKET_ATTACHMENT_ACCEPT"
                   multiple
-                  :max="10"
                   :default-upload="false"
-                  :disabled="!canSendMessage || sending"
+                  :disabled="!canSendMessage || draft.pending === 'message'"
+                  @update:file-list="updateReplyFiles"
                 >
-                  <NButton :disabled="!canSendMessage || sending">
+                  <NButton :disabled="!canSendMessage || draft.pending === 'message'">
                     选择附件
                   </NButton>
                 </NUpload>
                 <NText depth="3" class="upload-tip">
-                  最多 10 个附件，单条消息附件总大小不超过 50 MB。
+                  {{ SUPPORT_TICKET_ATTACHMENT_HINT }}
+                </NText>
+                <NText v-if="draft.uploadError" type="error" class="upload-tip" role="alert">
+                  {{ draft.uploadError }}
                 </NText>
               </div>
               <NSpace justify="end">
                 <NButton
                   type="primary"
-                  :loading="sending"
-                  :disabled="!canSendMessage"
+                  :loading="draft.pending === 'message'"
+                  :disabled="writeDisabled || !canSendMessage"
                   @click="sendReply"
                 >
-                  发送回复
+                  发送公开回复
                 </NButton>
               </NSpace>
             </NCard>
           </NSpace>
         </template>
 
-        <NEmpty v-else-if="!loading" description="未找到工单详情" />
+        <NEmpty v-else-if="!loading && !detailError" description="未找到工单详情" />
       </NSpin>
     </NDrawerContent>
   </NDrawer>
 </template>
 
 <style scoped>
+.detail-alert {
+  margin-bottom: 12px;
+}
+
 .message-row {
   display: flex;
   flex-direction: column;
@@ -494,6 +398,8 @@ watch([open, () => props.ticketId], ([visible, ticketId]) => {
   padding: 7px 9px;
   color: inherit;
   text-decoration: none;
+  font: inherit;
+  cursor: pointer;
   background: rgb(255 255 255 / 70%);
   border: 1px solid rgb(0 0 0 / 8%);
   border-radius: 6px;

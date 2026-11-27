@@ -3,6 +3,7 @@ package top.foxball.shopmall.service.impl
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
@@ -12,10 +13,15 @@ import top.foxball.shopmall.handler.UserStatusException
 import top.foxball.shopmall.handler.UserAlreadyExistsException
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.AdminAccessService
+import top.foxball.shopmall.service.AdminUserDetails
 import top.foxball.shopmall.service.AdminUserQuery
 import top.foxball.shopmall.service.AdminUserService
 import top.foxball.shopmall.service.BatchUpdateAdminUsersCommand
 import top.foxball.shopmall.service.CreateAdminUserCommand
+import top.foxball.shopmall.service.SupportAccountChange
+import top.foxball.shopmall.service.SupportRoleAuthorizationService
+import top.foxball.shopmall.service.SupportRoleAuthorizationStore
+import top.foxball.shopmall.service.SupportRoleOperation
 import top.foxball.shopmall.service.UpdateAdminUserCommand
 import top.foxball.shopmall.service.UserService
 
@@ -24,6 +30,8 @@ class AdminUserServiceImpl(
     private val userRepository: UserRepository,
     private val userService: UserService,
     private val adminAccessService: AdminAccessService,
+    private val supportRoles: SupportRoleAuthorizationStore,
+    private val supportAuthorization: SupportRoleAuthorizationService,
 ) : AdminUserService {
     override fun list(adminId: Long, query: AdminUserQuery): Page<User> {
         adminAccessService.requireAdmin(adminId)
@@ -37,13 +45,47 @@ class AdminUserServiceImpl(
         )
     }
 
-    override fun get(adminId: Long, userId: Long): User? {
-        adminAccessService.requireAdmin(adminId)
-        return userRepository.findById(userId).orElse(null)
+    @Transactional
+    override fun get(adminId: Long, userId: Long): AdminUserDetails? {
+        if (!supportRoles.databaseEnabled) {
+            adminAccessService.requireAdmin(adminId)
+            val user = userRepository.findById(userId).orElse(null) ?: return null
+            return AdminUserDetails(user = user, activeTicketCount = supportRoles.countActiveTickets(userId))
+        }
+        val user = supportAuthorization.lockAdminAndUsers(adminId, listOf(userId))[userId] ?: return null
+        return AdminUserDetails(
+            user = user,
+            authVersion = checkNotNull(supportRoles.currentVersion(userId)) { "用户认证版本不能为空" },
+            activeTicketCount = supportRoles.countActiveTickets(userId),
+            lastSupportRoleChange = supportRoles.lastRoleChange(userId),
+        )
     }
 
+    override fun changeSupportRole(
+        adminId: Long,
+        userId: Long,
+        enabled: Boolean,
+        expectedAuthVersion: Long,
+        reason: String?,
+    ): SupportAccountChange = supportAuthorization.change(
+        adminId, userId, if (enabled) SupportRoleOperation.GRANT else SupportRoleOperation.REVOKE, expectedAuthVersion, reason,
+    )
+
+    override fun changeSupportAvailability(
+        adminId: Long,
+        userId: Long,
+        enabled: Boolean,
+        expectedAuthVersion: Long,
+    ): SupportAccountChange = supportAuthorization.change(
+        adminId, userId, if (enabled) SupportRoleOperation.RESTORE else SupportRoleOperation.DISABLE, expectedAuthVersion,
+    )
+
+    @Transactional
     override fun create(adminId: Long, command: CreateAdminUserCommand): User {
-        adminAccessService.requireAdmin(adminId)
+        requireAdminForWrite(adminId, emptyList())
+        if (command.role == Role.SUPPORT) {
+            throw ParamErrorException("请先创建普通顾客，再通过客服授权接口授予客服角色")
+        }
         val email = command.email.trim().lowercase()
         val username = command.username.trim()
         ensureUnique(email, username)
@@ -72,93 +114,91 @@ class AdminUserServiceImpl(
         )
     }
 
+    @Transactional
     override fun update(adminId: Long, userId: Long, command: UpdateAdminUserCommand): User? {
-        adminAccessService.requireAdmin(adminId)
-        val user = userRepository.findById(userId).orElse(null) ?: return null
-        ensureSelfRemainsUsable(adminId, userId, command.role, command.enabled, command.status)
+        requireAdminForWrite(adminId, listOf(userId))
         val email = command.email.trim().lowercase()
         val username = command.username.trim()
-        ensureUnique(email, username, userId)
-        ensureStatusTransitionAllowed(user.status, command.status)
-        ensureStatusAllowsLogin(command.status, command.enabled)
-        user.email = email
-        user.username = username
-        user.firstName = command.firstName.trim()
-        user.lastName = command.lastName.trim()
-        user.phone = command.phone?.trim()?.takeIf(String::isNotEmpty)
-        user.avatar = command.avatar?.trim()?.takeIf(String::isNotEmpty)
-        user.locale = command.locale?.trim()?.takeIf(String::isNotEmpty)
-        user.currency = command.currency?.trim()?.uppercase()?.takeIf(String::isNotEmpty)
-        user.birthday = command.birthday
-        user.emailVerified = command.emailVerified
-        user.marketingConsent = command.marketingConsent
-        user.role = command.role
-        user.enabled = command.enabled
-        user.status = command.status
-        return userService.updateUser(user)
+        return userService.updateUsers(listOf(userId)) { user ->
+            validateUpdate(adminId, user, command.role, command.enabled, command.status)
+            ensureUnique(email, username, userId)
+            user.email = email
+            user.username = username
+            user.firstName = command.firstName.trim()
+            user.lastName = command.lastName.trim()
+            user.phone = command.phone?.trim()?.takeIf(String::isNotEmpty)
+            user.avatar = command.avatar?.trim()?.takeIf(String::isNotEmpty)
+            user.locale = command.locale?.trim()?.takeIf(String::isNotEmpty)
+            user.currency = command.currency?.trim()?.uppercase()?.takeIf(String::isNotEmpty)
+            user.birthday = command.birthday
+            user.emailVerified = command.emailVerified
+            user.marketingConsent = command.marketingConsent
+            user.role = command.role
+            user.enabled = command.enabled
+            user.status = command.status
+        }?.single()
     }
 
+    @Transactional
     override fun updatePassword(adminId: Long, userId: Long, newPassword: String): Boolean {
-        adminAccessService.requireAdmin(adminId)
+        requireAdminForWrite(adminId, listOf(userId))
         return userService.updatePassword(userId, newPassword)
     }
 
+    @Transactional
     override fun updateBatch(
         adminId: Long,
         userIds: List<Long>,
         command: BatchUpdateAdminUsersCommand,
     ): List<User>? {
-        adminAccessService.requireAdmin(adminId)
+        val distinctIds = userIds.distinct()
+        requireAdminForWrite(adminId, distinctIds)
         if (
             command.role == null && command.enabled == null && command.status == null &&
             command.emailVerified == null && command.marketingConsent == null
         ) {
             throw ParamErrorException("至少提供一个批量更新字段")
         }
-        val distinctIds = userIds.distinct()
-        val usersById = userRepository.findAllById(distinctIds).associateBy { requireNotNull(it.id) }
-        if (usersById.size != distinctIds.size) return null
-        val users = distinctIds.map(usersById::getValue)
-        users.forEach { user ->
-            val userId = requireNotNull(user.id)
+        return userService.updateUsers(distinctIds) { user ->
             val nextRole = command.role ?: user.role
             val nextStatus = command.status ?: user.status
             val nextEnabled = command.enabled ?: user.enabled
-            ensureSelfRemainsUsable(adminId, userId, nextRole, nextEnabled, nextStatus)
-            ensureStatusTransitionAllowed(user.status, nextStatus)
-            ensureStatusAllowsLogin(nextStatus, nextEnabled)
+            validateUpdate(adminId, user, nextRole, nextEnabled, nextStatus)
             user.role = nextRole
             user.status = nextStatus
             user.enabled = nextEnabled
             command.emailVerified?.let { user.emailVerified = it }
             command.marketingConsent?.let { user.marketingConsent = it }
         }
-        return userService.updateUsers(users)
     }
 
+    @Transactional
     override fun delete(adminId: Long, userId: Long): Long? {
-        adminAccessService.requireAdmin(adminId)
+        requireAdminForWrite(adminId, listOf(userId))
         if (adminId == userId) throw ForbiddenException("不能删除当前登录的管理员")
         return userId.takeIf(userService::deleteUserById)
     }
 
+    @Transactional
     override fun deleteBatch(adminId: Long, userIds: List<Long>): List<Long>? {
-        adminAccessService.requireAdmin(adminId)
         val distinctIds = userIds.distinct()
+        requireAdminForWrite(adminId, distinctIds)
         if (adminId in distinctIds) throw ForbiddenException("不能删除当前登录的管理员")
         if (!userService.deleteUsersByIds(distinctIds)) return null
         return distinctIds
     }
 
+    @Transactional
     override fun purge(adminId: Long, userId: Long): Long? {
-        adminAccessService.requireAdmin(adminId)
+        requireAdminForWrite(adminId, listOf(userId))
         if (adminId == userId) throw ForbiddenException("不能删除当前登录的管理员")
         return userId.takeIf(userService::purgeUserById)
     }
 
+    @Transactional
     override fun purgeBatch(adminId: Long, userIds: List<Long>): List<Long>? {
-        adminAccessService.requireAdmin(adminId)
         val distinctIds = userIds.distinct()
+        requireAdminForWrite(adminId, distinctIds)
         if (adminId in distinctIds) throw ForbiddenException("不能删除当前登录的管理员")
         if (!userService.purgeUsersByIds(distinctIds)) return null
         return distinctIds
@@ -187,21 +227,19 @@ class AdminUserServiceImpl(
         }
     }
 
-    private fun ensureStatusTransitionAllowed(current: Status, next: Status) {
-        if (next == Status.DELETED && current != Status.DELETED) {
-            throw UserStatusException("不能通过通用更新接口直接设置 DELETED（已删除）状态，请先执行逻辑删除操作")
-        }
+    private fun requireAdminForWrite(adminId: Long, userIds: Collection<Long>) {
+        if (supportRoles.databaseEnabled) supportAuthorization.lockAdminAndUsers(adminId, userIds)
+        else adminAccessService.requireAdmin(adminId)
     }
 
-    private fun ensureSelfRemainsUsable(
-        adminId: Long,
-        userId: Long,
-        role: Role,
-        enabled: Boolean,
-        status: Status,
-    ) {
-        if (adminId == userId && (role != Role.ADMIN || !enabled || status != Status.ACTIVE)) {
+    private fun validateUpdate(adminId: Long, user: User, role: Role, enabled: Boolean, status: Status) {
+        if (adminId == user.id && (role != Role.ADMIN || !enabled || status != Status.ACTIVE)) {
             throw ForbiddenException("不能禁用、删除或降级当前登录的管理员")
         }
+        if (user.role == Role.SUPPORT && role == user.role && enabled == user.enabled && status == user.status) return
+        if (status == Status.DELETED && user.status != Status.DELETED) {
+            throw UserStatusException("不能通过通用更新接口直接设置 DELETED（已删除）状态，请先执行逻辑删除操作")
+        }
+        ensureStatusAllowsLogin(status, enabled)
     }
 }

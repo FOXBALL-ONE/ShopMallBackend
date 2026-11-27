@@ -8,8 +8,10 @@ import org.springframework.http.HttpMethod
 import org.springframework.security.config.Customizer
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.http.SessionCreationPolicy
+import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter
+import org.springframework.security.web.util.matcher.RequestMatcher
 import org.springframework.web.cors.CorsConfiguration
 import org.springframework.web.cors.CorsConfigurationSource
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource
@@ -23,6 +25,8 @@ import top.foxball.shopmall.ratelimit.RateLimitMetrics
 import top.foxball.shopmall.ratelimit.RateLimitProperties
 import top.foxball.shopmall.ratelimit.RateLimitSettingsService
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.AdminAccessService
+import top.foxball.shopmall.shared.RefreshTokenStore
 import tools.jackson.databind.ObjectMapper
 
 /**
@@ -52,16 +56,43 @@ class SecurityConfig(
     private val objectMapper: ObjectMapper,
     private val rateLimitMetrics: RateLimitMetrics,
     private val userRepository: UserRepository,
+    private val adminAccess: AdminAccessService,
+    private val refreshTokenStore: RefreshTokenStore,
 ) {
 
     @Bean
     fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
-        val jwtAuthenticationFilter = JwtAuthenticationFilter(jwtService, devTokenManager, userRepository)
+        val jwtAuthenticationFilter = JwtAuthenticationFilter(
+            jwtService, userRepository, adminAccess, refreshTokenStore, devTokenManager,
+        )
         http
             .csrf { it.disable() }   // 无状态 JWT，CSRF 关闭；refresh cookie 靠 SameSite 防 CSRF（§6.3）
             .cors(Customizer.withDefaults())
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
+                it.requestMatchers(
+                    HttpMethod.POST,
+                    "/admin/api/session/login", "/admin/api/session/refresh", "/admin/api/session/logout",
+                ).permitAll()
+                it.requestMatchers(HttpMethod.GET, "/admin/api/session").hasAnyRole("ADMIN", "SUPPORT")
+                it.requestMatchers(
+                    HttpMethod.GET,
+                    "/admin/api/support-tickets",
+                    "/admin/api/support-tickets/{ticket_id:[0-9]+}",
+                    "/admin/api/support-tickets/{ticket_id:[0-9]+}/attachments/{attachment_id}/download",
+                ).hasAnyRole("ADMIN", "SUPPORT")
+                it.requestMatchers(HttpMethod.POST, "/admin/api/support-tickets/{ticket_id:[0-9]+}/messages")
+                    .hasAnyRole("ADMIN", "SUPPORT")
+                it.requestMatchers(
+                    HttpMethod.PUT,
+                    "/admin/api/support-tickets/{ticket_id:[0-9]+}",
+                    "/admin/api/support-tickets/{ticket_id:[0-9]+}/assignment",
+                ).hasAnyRole("ADMIN", "SUPPORT")
+                // 客服权限采用显式允许列表，其余路径在后续公开与认证规则之前拒绝。
+                it.requestMatchers(RequestMatcher {
+                    SecurityContextHolder.getContext().authentication?.authorities
+                        ?.any { authority -> authority.authority == "ROLE_SUPPORT" } == true
+                }).denyAll()
                 // 登录 / 续期 / 登出 / 注册 / 邮箱验证码 / 找回密码 / 邮箱验证登录：不要求 JWT
                 // （refresh 走 HttpOnly Cookie，续期/登出为匿名流程，access 过期也要能调用）
                 it.requestMatchers(
@@ -108,8 +139,8 @@ class SecurityConfig(
                 it.requestMatchers(HttpMethod.GET, "/api/orders/*/shipments/**").authenticated()
                 // 其余管理端：凭角色（access 的 role claim 映射为 ROLE_ADMIN）
                 it.requestMatchers("/admin/api/**").hasRole("ADMIN")
-                // 客户端工单入口允许任意已登录账号，工单数据仍按当前用户 ID 隔离。
-                it.requestMatchers("/api/support-tickets/**").authenticated()
+                it.requestMatchers(HttpMethod.GET, "/api/support-tickets/options").hasAnyRole("CUSTOMER", "ADMIN")
+                it.requestMatchers("/api/support-tickets", "/api/support-tickets/**").hasRole("CUSTOMER")
                 // 仅带签名的下载 URL 可匿名访问，其余文件接口均要求 JWT。
                 it.requestMatchers(HttpMethod.GET, "/api/files/*/download").permitAll()
                 it.requestMatchers("/api/files/**").authenticated()

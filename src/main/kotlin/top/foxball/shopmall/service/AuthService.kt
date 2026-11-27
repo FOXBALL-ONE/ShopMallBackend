@@ -15,7 +15,13 @@ interface AuthService {
      * [identifier] 含 `@` 视为邮箱登录（要求该邮箱已通过验证），否则按用户名登录。
      * [clientIp] 用于记录最近登录 IP，应取反代/CDN 透传的真实客户端地址。
      */
-    fun login(identifier: String, password: String, userAgent: String, clientIp: String): LoginTokenAuthentication.LoginResult
+    fun login(
+        identifier: String,
+        password: String,
+        userAgent: String,
+        clientIp: String,
+        adminSession: Boolean = false,
+    ): LoginTokenAuthentication.LoginResult
 
     /**
      * 校验当前密码并更新为新密码；成功后撤销该用户的全部登录会话。

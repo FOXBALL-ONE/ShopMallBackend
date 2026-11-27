@@ -1,13 +1,14 @@
 package top.foxball.shopmall.service
 
 import org.springframework.data.domain.Page
+import org.springframework.http.HttpStatus
 import org.springframework.web.multipart.MultipartFile
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
+import top.foxball.shopmall.handler.BusinessException
 import java.time.Instant
-import java.time.LocalDateTime
 import java.util.UUID
 
 data class CreateSupportTicketCommand(
@@ -35,13 +36,30 @@ data class AdminSupportTicketQuery(
     val priority: SupportTicketPriority? = null,
     val customerId: Long? = null,
     val orderNo: String? = null,
+    val activeOnly: Boolean = false,
+    val assignment: SupportTicketAssignmentFilter? = null,
 )
+
+enum class SupportTicketAssignmentFilter {
+    MINE,
+    UNASSIGNED,
+    CLAIMABLE,
+}
+
+data class SupportTicketAssignee(val id: Long, val username: String)
+
+class SupportTicketAssigneeException(message: String) : BusinessException(HttpStatus.BAD_REQUEST, message) {
+    companion object {
+        const val ERROR = "SUPPORT_TICKET_ASSIGNEE_INELIGIBLE"
+    }
+}
 
 data class UpdateSupportTicketCommand(
     val status: SupportTicketStatus? = null,
     val priority: SupportTicketPriority? = null,
     val reply: String? = null,
     val idempotencyKey: String,
+    val version: Long,
 )
 
 data class SendSupportTicketMessageCommand(
@@ -56,8 +74,6 @@ data class SupportTicketAttachmentView(
     val fileName: String,
     val contentType: String?,
     val sizeBytes: Long,
-    val signedDownloadUrl: String,
-    val downloadExpiresAt: LocalDateTime,
 )
 
 data class SupportTicketMessageView(
@@ -85,9 +101,11 @@ data class SupportTicketView(
     val closedAt: Instant?,
     val createdAt: Instant?,
     val updatedAt: Instant?,
+    val version: Long,
     val messages: List<SupportTicketMessageView> = emptyList(),
     val messageTotalPages: Int = 0,
     val messageTotalElements: Long = 0,
+    val messageHasMore: Boolean = false,
 )
 
 /** 客户支持工单服务，负责工单创建、归属校验、查询和管理端处理。 */
@@ -104,6 +122,7 @@ interface SupportTicketService {
         ticketId: Long,
         messagePage: Int = 0,
         messageSize: Int = 50,
+        beforeMessageId: Long? = null,
     ): SupportTicketView?
 
     /** 客户向自己的工单发送正文或附件消息。 */
@@ -113,10 +132,12 @@ interface SupportTicketService {
         command: SendSupportTicketMessageCommand,
     ): SupportTicketMessageView?
 
+    fun downloadCustomerAttachment(customerId: Long, ticketId: Long, attachmentId: Long): DownloadableFile?
+
     /** 由客户关闭自己的工单；不存在时返回 `null`，属于其他客户时拒绝访问。 */
     fun closeByCustomer(customerId: Long, ticketId: Long): SupportTicketView?
 
-    /** 管理员按条件分页查询全部工单。 */
+    /** 后台按角色的可见范围分页查询工单。 */
     fun listAdmin(adminId: Long, query: AdminSupportTicketQuery): Page<SupportTicketView>
 
     /** 管理员查询指定工单；不存在时返回 `null`。 */
@@ -125,6 +146,7 @@ interface SupportTicketService {
         ticketId: Long,
         messagePage: Int = 0,
         messageSize: Int = 50,
+        beforeMessageId: Long? = null,
     ): SupportTicketView?
 
     /** 管理员向指定工单发送正文或附件消息。 */
@@ -134,11 +156,22 @@ interface SupportTicketService {
         command: SendSupportTicketMessageCommand,
     ): SupportTicketMessageView?
 
+    fun downloadAdminAttachment(adminId: Long, ticketId: Long, attachmentId: Long): DownloadableFile?
+
     /** 管理员更新工单状态、优先级或公开回复；不存在时返回 `null`。 */
     fun updateByAdmin(
         adminId: Long,
         ticketId: Long,
         command: UpdateSupportTicketCommand,
+    ): SupportTicketView?
+
+    fun listAssignees(adminId: Long): List<SupportTicketAssignee>
+
+    fun updateAssignment(
+        actorId: Long,
+        ticketId: Long,
+        version: Long,
+        assigneeId: Long,
     ): SupportTicketView?
 }
 

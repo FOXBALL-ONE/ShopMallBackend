@@ -14,6 +14,8 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import top.foxball.shopmall.authentication.LoginTokenAuthentication
+import top.foxball.shopmall.authentication.RefreshCookieService
 import top.foxball.shopmall.controller.admin.AdminDashboardController
 import top.foxball.shopmall.controller.admin.AdminSessionController
 import top.foxball.shopmall.entity.jdbc.Role
@@ -25,24 +27,28 @@ import top.foxball.shopmall.service.AdminDailyOperations
 import top.foxball.shopmall.service.AdminOperationsPeriod
 import top.foxball.shopmall.service.AdminOperationsReport
 import top.foxball.shopmall.service.AdminRevenueAmount
-import top.foxball.shopmall.service.UserService
+import top.foxball.shopmall.service.AuthService
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.math.BigDecimal
 import java.time.LocalDate
 
 class AdminOverviewControllerTest {
-    private lateinit var userService: UserService
     private lateinit var adminAccessService: AdminAccessService
     private lateinit var dashboardService: AdminDashboardService
     private lateinit var mockMvc: MockMvc
 
     @BeforeEach
     fun setUp() {
-        userService = mock(UserService::class.java)
         adminAccessService = mock(AdminAccessService::class.java)
         dashboardService = mock(AdminDashboardService::class.java)
         mockMvc = MockMvcBuilders.standaloneSetup(
-            AdminSessionController(userService, adminAccessService, ResponseBuilder()),
+            AdminSessionController(
+                adminAccessService,
+                ResponseBuilder(),
+                mock(AuthService::class.java),
+                mock(LoginTokenAuthentication::class.java),
+                mock(RefreshCookieService::class.java),
+            ),
             AdminDashboardController(dashboardService, ResponseBuilder()),
         )
             .setCustomArgumentResolvers(AuthenticationPrincipalArgumentResolver())
@@ -57,16 +63,16 @@ class AdminOverviewControllerTest {
 
     @Test
     fun `session returns current administrator profile with snake case names`() {
-        `when`(userService.getUserById(99L)).thenReturn(
-            User(
-                id = 99L,
-                username = "operator",
-                email = "operator@example.test",
-                firstName = "Shop",
-                lastName = "Admin",
-                role = Role.ADMIN,
-            ),
+        val admin = User(
+            id = 99L,
+            username = "operator",
+            email = "operator@example.test",
+            firstName = "Shop",
+            lastName = "Admin",
+            role = Role.ADMIN,
         )
+        `when`(adminAccessService.requireTicketStaff(99L)).thenReturn(admin)
+        `when`(adminAccessService.sessionRole(admin)).thenReturn("ADMIN")
 
         mockMvc.perform(get("/admin/api/session"))
             .andExpect(status().isOk)
@@ -75,7 +81,7 @@ class AdminOverviewControllerTest {
             .andExpect(jsonPath("$.data.last_name").value("Admin"))
             .andExpect(jsonPath("$.data.role").value("ADMIN"))
 
-        verify(adminAccessService).requireAdmin(99L)
+        verify(adminAccessService).requireTicketStaff(99L)
     }
 
     @Test

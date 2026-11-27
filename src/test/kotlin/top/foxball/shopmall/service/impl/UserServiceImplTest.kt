@@ -23,7 +23,9 @@ import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
 import top.foxball.shopmall.repository.SupportTicketMessageRepository
 import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.FileService
+import top.foxball.shopmall.service.SupportRoleAuthorizationStore
 import org.springframework.security.crypto.password.PasswordEncoder
 import java.util.UUID
 import kotlin.test.Test
@@ -45,9 +47,9 @@ class UserServiceImplTest {
     private val announcementUserStateRepository = mock(AnnouncementUserStateRepository::class.java)
     private val supportTicketRepository = mock(SupportTicketRepository::class.java)
     private val supportTicketMessageRepository = mock(SupportTicketMessageRepository::class.java)
-    private val supportTicketMessageAttachmentRepository =
-        mock(SupportTicketMessageAttachmentRepository::class.java)
+    private val supportTicketMessageAttachmentRepository = mock(SupportTicketMessageAttachmentRepository::class.java)
     private val fileService = mock(FileService::class.java)
+    private val supportRoles = mock(SupportRoleAuthorizationStore::class.java)
     private val service = UserServiceImpl(
         userRepository,
         loginTokenAuthentication,
@@ -62,6 +64,8 @@ class UserServiceImplTest {
         supportTicketMessageRepository,
         supportTicketMessageAttachmentRepository,
         fileService,
+        supportRoles,
+        mock(AdminAccessService::class.java),
     )
 
     @Test
@@ -123,35 +127,18 @@ class UserServiceImplTest {
     }
 
     @Test
-    fun `purging a logically deleted user without orders removes related data after the locked precheck`() {
+    fun `purging a user with support history retains related records and the deleted user`() {
         val user = User(id = 42, status = Status.DELETED, enabled = false)
         `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
         `when`(orderRepository.findIdsByCustomerIdIn(listOf(42))).thenReturn(emptyList())
-        `when`(supportTicketRepository.findIdsByCustomerIdIn(listOf(42))).thenReturn(listOf(300))
-        `when`(supportTicketMessageRepository.findIdsByTicketIdIn(listOf(300))).thenReturn(listOf(400))
-        `when`(supportTicketMessageRepository.findIdsBySenderIdIn(listOf(42))).thenReturn(listOf(401, 400))
+        `when`(supportRoles.hasSupportHistory(listOf(42))).thenReturn(true)
 
-        assertTrue(service.purgeUserById(42))
+        assertFailsWith<UserStatusException> { service.purgeUserById(42) }
 
-        verify(supportTicketMessageAttachmentRepository).deleteAllByMessageIdIn(listOf(400, 401))
-        verify(supportTicketMessageRepository).deleteAllByIdIn(listOf(400, 401))
-        verify(supportTicketRepository).deleteAllByIdIn(listOf(300))
-        verify(supportTicketRepository).clearHandledByIn(listOf(42))
-        verify(logisticsIdempotencyRepository).deleteAllByActorIdIn(listOf(42))
-        verify(orderIdempotencyRepository).deleteAllByCustomerIdIn(listOf(42))
-        verify(customerReviewRepository).deleteAllByCustomerIdIn(listOf(42))
-        verify(announcementUserStateRepository).deleteAllByUserIdIn(listOf(42))
-        verify(shoppingCartRepository).deleteAllByCustomerIdIn(listOf(42))
-        verify(fileService).deleteAllByOwnerIds(listOf(42L))
-        verify(userRepository).delete(user)
-        verify(loginTokenAuthentication).revokeAll(42)
-        val sequence = inOrder(userRepository, orderRepository, supportTicketRepository, fileService)
-        sequence.verify(userRepository).findByIdForUpdate(42)
-        sequence.verify(orderRepository).findIdsByCustomerIdIn(listOf(42))
-        sequence.verify(supportTicketRepository).findIdsByCustomerIdIn(listOf(42))
-        sequence.verify(fileService).deleteAllByOwnerIds(listOf(42L))
-        sequence.verify(userRepository).delete(user)
-        verifyNoMoreInteractions(orderRepository)
+        verify(userRepository).findByIdForUpdate(42)
+        verify(supportRoles).hasSupportHistory(listOf(42))
+        verifyNoMoreInteractions(userRepository)
+        assertNoRelatedDataAccess()
     }
 
     @Test
@@ -215,11 +202,9 @@ class UserServiceImplTest {
     @Test
     fun `changing a user role revokes existing sessions`() {
         val previous = User(id = 42, role = Role.ADMIN)
-        val updated = User(id = 42, role = Role.CUSTOMER)
-        `when`(userRepository.findById(42)).thenReturn(java.util.Optional.of(previous))
-        `when`(userRepository.save(updated)).thenReturn(updated)
+        `when`(userRepository.findAllByIdInForUpdate(listOf(42))).thenReturn(listOf(previous))
 
-        service.updateUser(updated)
+        service.updateUsers(listOf(42)) { it.role = Role.CUSTOMER }
 
         verify(loginTokenAuthentication).revokeAll(42)
     }
@@ -227,11 +212,12 @@ class UserServiceImplTest {
     @Test
     fun `deactivating a user revokes existing sessions`() {
         val previous = User(id = 42, role = Role.CUSTOMER, enabled = true, status = Status.ACTIVE)
-        val updated = User(id = 42, role = Role.CUSTOMER, enabled = false, status = Status.INACTIVE)
-        `when`(userRepository.findById(42)).thenReturn(java.util.Optional.of(previous))
-        `when`(userRepository.save(updated)).thenReturn(updated)
+        `when`(userRepository.findAllByIdInForUpdate(listOf(42))).thenReturn(listOf(previous))
 
-        service.updateUser(updated)
+        service.updateUsers(listOf(42)) {
+            it.enabled = false
+            it.status = Status.INACTIVE
+        }
 
         verify(loginTokenAuthentication).revokeAll(42)
     }

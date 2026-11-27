@@ -4,6 +4,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
@@ -18,7 +19,6 @@ import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.UserStatusException
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.AdminUserServiceImpl
-import java.util.Optional
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
@@ -35,7 +35,10 @@ class AdminUserServiceImplTest {
         userRepository = mock(UserRepository::class.java)
         userService = mock(UserService::class.java)
         adminAccessService = mock(AdminAccessService::class.java)
-        service = AdminUserServiceImpl(userRepository, userService, adminAccessService)
+        service = AdminUserServiceImpl(
+            userRepository, userService, adminAccessService,
+            mock(SupportRoleAuthorizationStore::class.java), mock(SupportRoleAuthorizationService::class.java),
+        )
     }
 
     @Test
@@ -83,7 +86,7 @@ class AdminUserServiceImplTest {
     @Test
     fun `current administrator cannot be disabled or demoted`() {
         val admin = User(id = 99, email = "admin@example.test", username = "admin", role = Role.ADMIN)
-        `when`(userRepository.findById(99)).thenReturn(Optional.of(admin))
+        stubLockedUsers(listOf(99L), listOf(admin))
 
         assertThrows<ForbiddenException> {
             service.update(
@@ -99,15 +102,14 @@ class AdminUserServiceImplTest {
             )
         }
 
-        verifyNoInteractions(userService)
+        assertEquals(Role.ADMIN, admin.role)
     }
 
     @Test
     fun `batch update changes requested fields in stable request order`() {
         val alice = User(id = 7, username = "alice", role = Role.CUSTOMER)
         val bob = User(id = 8, username = "bob", role = Role.CUSTOMER)
-        `when`(userRepository.findAllById(listOf(8L, 7L))).thenReturn(listOf(alice, bob))
-        `when`(userService.updateUsers(anyUsers())).thenAnswer { it.getArgument<List<User>>(0) }
+        stubLockedUsers(listOf(8L, 7L), listOf(bob, alice))
 
         val updated = service.updateBatch(
             adminId = 99,
@@ -139,8 +141,8 @@ class AdminUserServiceImplTest {
 
     @Test
     fun `batch update returns null without writing when any user is missing`() {
-        val alice = User(id = 7, username = "alice")
-        `when`(userRepository.findAllById(listOf(7L, 8L))).thenReturn(listOf(alice))
+        val existing = User(id = 7, username = "alice")
+        stubLockedUsers(listOf(7L, 8L), listOf(existing))
 
         val updated = service.updateBatch(
             99,
@@ -149,13 +151,14 @@ class AdminUserServiceImplTest {
         )
 
         assertNull(updated)
-        verifyNoInteractions(userService)
+        assertTrue(existing.enabled)
+        verifyNoInteractions(userRepository)
     }
 
     @Test
     fun `regular update cannot directly mark an active user as deleted`() {
         val customer = User(id = 7, email = "[REDACTED]", username = "alice", status = Status.ACTIVE)
-        `when`(userRepository.findById(7)).thenReturn(Optional.of(customer))
+        stubLockedUsers(listOf(7L), listOf(customer))
 
         assertThrows<UserStatusException> {
             service.update(
@@ -171,19 +174,19 @@ class AdminUserServiceImplTest {
             )
         }
 
-        verifyNoInteractions(userService)
+        assertEquals(Status.ACTIVE, customer.status)
     }
 
     @Test
     fun `batch update cannot directly mark an active user as deleted`() {
         val customer = User(id = 7, username = "alice", status = Status.ACTIVE)
-        `when`(userRepository.findAllById(listOf(7L))).thenReturn(listOf(customer))
+        stubLockedUsers(listOf(7L), listOf(customer))
 
         assertThrows<UserStatusException> {
             service.updateBatch(99, listOf(7), BatchUpdateAdminUsersCommand(status = Status.DELETED))
         }
 
-        verifyNoInteractions(userService)
+        assertEquals(Status.ACTIVE, customer.status)
     }
 
     @Test
@@ -250,5 +253,9 @@ class AdminUserServiceImplTest {
 
     private fun anyUser(): User = any(User::class.java) ?: User()
 
-    private fun anyUsers(): List<User> = org.mockito.ArgumentMatchers.anyList<User>() ?: emptyList()
+    private fun stubLockedUsers(ids: List<Long>, users: List<User>) {
+        `when`(userService.updateUsers(eq(ids) ?: ids, any<(User) -> Unit>() ?: {})).thenAnswer { invocation ->
+            if (users.size == ids.size) users.onEach(invocation.getArgument<(User) -> Unit>(1)) else null
+        }
+    }
 }

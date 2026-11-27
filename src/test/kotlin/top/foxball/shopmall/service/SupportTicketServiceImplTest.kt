@@ -4,6 +4,7 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyList
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.times
@@ -14,7 +15,9 @@ import org.junit.jupiter.api.BeforeEach
 import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
 import org.springframework.mock.web.MockMultipartFile
+import org.springframework.orm.ObjectOptimisticLockingFailureException
 import top.foxball.shopmall.entity.jdbc.OrderEntity
+import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.StoredFile
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicket
@@ -23,6 +26,7 @@ import top.foxball.shopmall.entity.jdbc.SupportTicketMessageAttachment
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
+import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.ParamErrorException
@@ -34,7 +38,7 @@ import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.service.impl.SupportTicketServiceImpl
 import java.time.Clock
 import java.time.Instant
-import java.time.LocalDateTime
+import java.nio.file.Path
 import java.time.ZoneOffset
 import java.util.Optional
 import java.util.UUID
@@ -67,6 +71,8 @@ class SupportTicketServiceImplTest {
 
     @BeforeEach
     fun setUpRequestProtection() {
+        `when`(adminAccessService.requireTicketStaff(99, forUpdate = true))
+            .thenReturn(User(id = 99, role = Role.ADMIN))
         `when`(requestProtection.normalizeIdempotencyKey(anyString())).thenAnswer { it.getArgument(0) }
         `when`(requestProtection.fingerprint(anyList(), anyList())).thenReturn("fingerprint")
         `when`(
@@ -78,6 +84,7 @@ class SupportTicketServiceImplTest {
         `when`(supportTicketRepository.saveAndFlush(any(SupportTicket::class.java))).thenAnswer { invocation ->
             invocation.getArgument<SupportTicket>(0).apply {
                 id = 1
+                version = 0
                 createdAt = now
                 updatedAt = now
             }
@@ -99,7 +106,7 @@ class SupportTicketServiceImplTest {
         assertEquals("Size advice", result.subject)
         assertEquals("Which size should I choose?", result.content)
         assertNull(result.orderNo)
-        verifyNoInteractions(adminAccessService)
+        verify(adminAccessService).requireCustomerForWrite(7)
         verifyNoInteractions(orderRepository)
     }
 
@@ -125,7 +132,10 @@ class SupportTicketServiceImplTest {
         val order = OrderEntity(id = 10, orderNo = "ORD-10", customerId = 7)
         `when`(orderRepository.findByOrderNoAndCustomerId("ORD-10", 7)).thenReturn(order)
         `when`(supportTicketRepository.saveAndFlush(any(SupportTicket::class.java))).thenAnswer { invocation ->
-            invocation.getArgument<SupportTicket>(0).apply { id = 2 }
+            invocation.getArgument<SupportTicket>(0).apply {
+                id = 2
+                version = 0
+            }
         }
 
         val result = service.create(
@@ -197,7 +207,7 @@ class SupportTicketServiceImplTest {
 
         assertEquals(SupportTicketStatus.CLOSED, result?.status)
         assertEquals(now, result?.closedAt)
-        verifyNoInteractions(adminAccessService)
+        verify(adminAccessService).requireCustomerForWrite(7)
         verify(supportTicketRepository).findByIdAndCustomerId(3, 7)
         verify(supportTicketRepository).saveAndFlush(ticket)
     }
@@ -244,10 +254,11 @@ class SupportTicketServiceImplTest {
                 priority = SupportTicketPriority.HIGH,
                 reply = "  A replacement has been arranged.  ",
                 idempotencyKey = IDEMPOTENCY_KEY,
+                version = 4,
             ),
         )
 
-        verify(adminAccessService).requireAdmin(99)
+        verify(adminAccessService).requireTicketStaff(99, forUpdate = true)
         assertEquals(SupportTicketStatus.RESOLVED, result?.status)
         assertEquals(SupportTicketPriority.HIGH, result?.priority)
         assertEquals("A replacement has been arranged.", result?.adminReply)
@@ -270,6 +281,7 @@ class SupportTicketServiceImplTest {
                 command = UpdateSupportTicketCommand(
                     status = SupportTicketStatus.IN_PROGRESS,
                     idempotencyKey = IDEMPOTENCY_KEY,
+                    version = 4,
                 ),
             )
         }
@@ -289,6 +301,7 @@ class SupportTicketServiceImplTest {
                 command = UpdateSupportTicketCommand(
                     reply = "This reply is too late.",
                     idempotencyKey = IDEMPOTENCY_KEY,
+                    version = 4,
                 ),
             )
         }
@@ -310,16 +323,9 @@ class SupportTicketServiceImplTest {
             sizeBytes = 123L,
             sha256 = "a".repeat(64),
         )
-        val fileDetails = FileDetails(
-            file = file,
-            signedDownloadUrl = "https://files.example/api/files/${file.id}/download",
-            downloadExpiresAt = LocalDateTime.ofInstant(now.plusSeconds(300), ZoneOffset.UTC),
-            scope = SUPPORT_TICKET_DOWNLOAD_SCOPE,
-        )
         val multipart = MockMultipartFile("files", "damage.jpg", "image/jpeg", byteArrayOf(1, 2, 3))
         `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
-        `when`(fileService.upload(7, listOf(multipart))).thenReturn(listOf(fileDetails))
-        `when`(fileService.createSupportTicketDownloadLinks(listOf(file))).thenReturn(listOf(fileDetails))
+        `when`(fileService.uploadTicketAttachments(7, listOf(multipart))).thenReturn(listOf(file))
         `when`(supportTicketMessageRepository.saveAndFlush(any(SupportTicketMessage::class.java))).thenAnswer {
             it.getArgument<SupportTicketMessage>(0).apply {
                 id = 17
@@ -343,11 +349,11 @@ class SupportTicketServiceImplTest {
         assertNull(result?.content)
         assertEquals(1, result?.attachments?.size)
         assertEquals(file.id, result?.attachments?.single()?.fileId)
-        assertEquals(fileDetails.signedDownloadUrl, result?.attachments?.single()?.signedDownloadUrl)
+        assertEquals(23L, result?.attachments?.single()?.id)
         verify(requestProtection).requireMessageRateAllowed(7, SupportTicketMessageSender.CUSTOMER, 3)
         verify(requestProtection).requireAttachmentQuota(7, SupportTicketMessageSender.CUSTOMER, 3, listOf(multipart))
-        verifyNoInteractions(adminAccessService)
-        verify(fileService).upload(7, listOf(multipart))
+        verify(adminAccessService).requireCustomerForWrite(7)
+        verify(fileService).uploadTicketAttachments(7, listOf(multipart))
         verify(supportTicketMessageRepository).saveAndFlush(any(SupportTicketMessage::class.java))
     }
 
@@ -379,7 +385,7 @@ class SupportTicketServiceImplTest {
             3,
             listOf(multipart),
         )
-        verify(adminAccessService, never()).requireCustomerForUpdate(7)
+        verify(adminAccessService).requireCustomerForWrite(7)
         verifyNoInteractions(fileService)
     }
 
@@ -425,14 +431,15 @@ class SupportTicketServiceImplTest {
         assertEquals(SupportTicketStatus.IN_PROGRESS, ticket.status)
         assertEquals(99, ticket.handledBy)
         assertEquals("We are checking this for you.", ticket.adminReply)
-        verify(adminAccessService).requireAdmin(99)
+        verify(adminAccessService).requireTicketStaff(99, forUpdate = true)
         verifyNoInteractions(fileService)
     }
 
     @Test
-    fun `administrator attachment message preserves the latest textual reply`() {
+    fun `administrator attachment message preserves the latest textual reply and existing owner`() {
         val ticket = ticket(status = SupportTicketStatus.IN_PROGRESS).apply {
             adminReply = "The replacement is ready."
+            handledBy = 77
         }
         val file = StoredFile(
             id = UUID.fromString("00000000-0000-0000-0000-000000000124"),
@@ -444,16 +451,9 @@ class SupportTicketServiceImplTest {
             sizeBytes = 456L,
             sha256 = "c".repeat(64),
         )
-        val fileDetails = FileDetails(
-            file = file,
-            signedDownloadUrl = "https://files.example/api/files/${file.id}/download",
-            downloadExpiresAt = LocalDateTime.ofInstant(now.plusSeconds(300), ZoneOffset.UTC),
-            scope = SUPPORT_TICKET_DOWNLOAD_SCOPE,
-        )
         val multipart = MockMultipartFile("files", "replacement.pdf", "application/pdf", byteArrayOf(1, 2, 3))
         `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
-        `when`(fileService.upload(99, listOf(multipart))).thenReturn(listOf(fileDetails))
-        `when`(fileService.createSupportTicketDownloadLinks(listOf(file))).thenReturn(listOf(fileDetails))
+        `when`(fileService.uploadTicketAttachments(99, listOf(multipart))).thenReturn(listOf(file))
         `when`(supportTicketMessageRepository.saveAndFlush(any(SupportTicketMessage::class.java))).thenAnswer {
             it.getArgument<SupportTicketMessage>(0).apply {
                 id = 20
@@ -463,7 +463,7 @@ class SupportTicketServiceImplTest {
         }
         `when`(supportTicketRepository.saveAndFlush(ticket)).thenReturn(ticket)
 
-        service.sendAdminMessage(
+        val message = service.sendAdminMessage(
             adminId = 99,
             ticketId = 3,
             command = SendSupportTicketMessageCommand(
@@ -474,10 +474,13 @@ class SupportTicketServiceImplTest {
 
         assertEquals("The replacement is ready.", ticket.adminReply)
         assertEquals(now, ticket.repliedAt)
+        assertEquals(77, ticket.handledBy)
+        assertEquals(99, message?.senderId)
+        assertEquals(SupportTicketMessageSender.ADMIN, message?.senderType)
     }
 
     @Test
-    fun `ticket detail pages messages and signs all page attachments in one batch`() {
+    fun `ticket detail pages messages and returns attachment metadata without opening files`() {
         val ticket = ticket(status = SupportTicketStatus.OPEN)
         val message = SupportTicketMessage(
             id = 21,
@@ -498,12 +501,6 @@ class SupportTicketServiceImplTest {
             sha256 = "d".repeat(64),
         )
         val attachment = SupportTicketMessageAttachment(id = 25, message = message, file = file)
-        val fileDetails = FileDetails(
-            file = file,
-            signedDownloadUrl = "https://files.example/api/files/${file.id}/download",
-            downloadExpiresAt = LocalDateTime.ofInstant(now.plusSeconds(300), ZoneOffset.UTC),
-            scope = SUPPORT_TICKET_DOWNLOAD_SCOPE,
-        )
         val pageable = PageRequest.of(1, 2)
         `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
         `when`(
@@ -511,14 +508,13 @@ class SupportTicketServiceImplTest {
         ).thenReturn(PageImpl(listOf(message), pageable, 5))
         `when`(supportTicketMessageAttachmentRepository.findAllWithFileByMessageIds(listOf(21)))
             .thenReturn(listOf(attachment))
-        `when`(fileService.createSupportTicketDownloadLinks(listOf(file))).thenReturn(listOf(fileDetails))
 
         val result = service.getCustomer(7, 3, messagePage = 1, messageSize = 2)
 
         assertEquals(3, result?.messageTotalPages)
         assertEquals(5, result?.messageTotalElements)
         assertEquals("evidence.txt", result?.messages?.single()?.attachments?.single()?.fileName)
-        verify(fileService).createSupportTicketDownloadLinks(listOf(file))
+        verifyNoInteractions(fileService)
     }
 
     @Test
@@ -544,7 +540,134 @@ class SupportTicketServiceImplTest {
 
         assertEquals(SupportTicketStatus.OPEN, ticket.status)
         assertNull(ticket.resolvedAt)
-        verify(adminAccessService, never()).requireCustomerForUpdate(7)
+        verify(adminAccessService).requireCustomerForWrite(7)
+    }
+
+    @Test
+    fun `stale detail cannot resolve a ticket or add a reply after customer activity`() {
+        val ticket = ticket(SupportTicketStatus.IN_PROGRESS)
+        `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
+
+        assertFailsWith<ObjectOptimisticLockingFailureException> {
+            service.updateByAdmin(
+                99,
+                3,
+                UpdateSupportTicketCommand(
+                    status = SupportTicketStatus.RESOLVED,
+                    reply = "Old resolution",
+                    idempotencyKey = IDEMPOTENCY_KEY,
+                    version = 3,
+                ),
+            )
+        }
+
+        assertEquals(SupportTicketStatus.IN_PROGRESS, ticket.status)
+        verify(requestProtection).release(idempotencyToken)
+        verifyNoInteractions(supportTicketMessageRepository, fileService)
+        verify(supportTicketRepository, never()).saveAndFlush(ticket)
+    }
+
+    @Test
+    fun `support must claim before replying and cannot assign another staff member`() {
+        val agent = User(id = 77)
+        val ticket = ticket(SupportTicketStatus.OPEN)
+        `when`(adminAccessService.requireTicketStaff(77, forUpdate = true)).thenReturn(agent)
+        `when`(adminAccessService.requireTicketStaff(77, forUpdate = false)).thenReturn(agent)
+        `when`(adminAccessService.isSupportStaff(agent)).thenReturn(true)
+        `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
+        `when`(supportTicketRepository.saveAndFlush(ticket)).thenAnswer { ticket.apply { version = 5 } }
+
+        assertFailsWith<ForbiddenException> {
+            service.sendAdminMessage(77, 3, SendSupportTicketMessageCommand("Reply", idempotencyKey = IDEMPOTENCY_KEY))
+        }
+        assertFailsWith<ForbiddenException> {
+            service.updateByAdmin(
+                77,
+                3,
+                UpdateSupportTicketCommand(priority = SupportTicketPriority.HIGH, idempotencyKey = IDEMPOTENCY_KEY, version = 4),
+            )
+        }
+        assertFailsWith<ForbiddenException> { service.updateAssignment(77, 3, 4, 99) }
+        assertEquals(77, service.updateAssignment(77, 3, 4, 77)?.handledBy)
+        assertFailsWith<ObjectOptimisticLockingFailureException> { service.updateAssignment(77, 3, 4, 77) }
+        assertFailsWith<ForbiddenException> { service.updateAssignment(77, 3, 5, 0) }
+        verifyNoInteractions(supportTicketMessageRepository, fileService)
+        verify(supportTicketRepository).saveAndFlush(ticket)
+    }
+
+    @Test
+    fun `admin validates assignment targets and can clear a reassigned ticket`() {
+        val ticket = ticket(SupportTicketStatus.OPEN).apply { handledBy = 77 }
+        `when`(adminAccessService.requireTicketStaff(78, forUpdate = true)).thenThrow(ForbiddenException("disabled"))
+        `when`(adminAccessService.requireTicketStaff(79, forUpdate = true)).thenReturn(User(id = 79))
+        `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
+        `when`(supportTicketRepository.saveAndFlush(ticket)).thenAnswer { ticket.apply { version = version!! + 1 } }
+
+        assertFailsWith<SupportTicketAssigneeException> { service.updateAssignment(99, 3, 4, 78) }
+        assertEquals(77, ticket.handledBy)
+        assertEquals(79, service.updateAssignment(99, 3, 4, 79)?.handledBy)
+        assertNull(service.updateAssignment(99, 3, 5, 0)?.handledBy)
+        assertEquals(6, ticket.version)
+    }
+
+    @Test
+    fun `support cannot read claim or handle its own historical ticket and admin cannot assign it to that support`() {
+        val agent = User(id = 7)
+        val ticket = ticket(SupportTicketStatus.OPEN)
+        `when`(adminAccessService.requireTicketStaff(7, forUpdate = false)).thenReturn(agent)
+        `when`(adminAccessService.requireTicketStaff(7, forUpdate = true)).thenReturn(agent)
+        `when`(adminAccessService.isSupportStaff(agent)).thenReturn(true)
+        `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
+
+        assertFailsWith<SupportTicketAssigneeException> { service.updateAssignment(99, 3, 4, 7) }
+        inOrder(adminAccessService, supportTicketRepository).apply {
+            verify(adminAccessService).requireTicketStaff(7, forUpdate = true)
+            verify(adminAccessService).requireTicketStaff(99, forUpdate = true)
+            verify(supportTicketRepository).findById(3)
+        }
+
+        assertFailsWith<ForbiddenException> { service.getAdmin(7, 3) }
+        assertFailsWith<ForbiddenException> { service.downloadAdminAttachment(7, 3, 25) }
+        assertFailsWith<ForbiddenException> { service.updateAssignment(7, 3, 4, 7) }
+        ticket.handledBy = 7
+        assertFailsWith<ForbiddenException> {
+            service.sendAdminMessage(7, 3, SendSupportTicketMessageCommand("Reply", idempotencyKey = IDEMPOTENCY_KEY))
+        }
+        verifyNoInteractions(supportTicketMessageRepository, supportTicketMessageAttachmentRepository, fileService)
+        verify(supportTicketRepository, never()).saveAndFlush(ticket)
+    }
+
+    @Test
+    fun `attachment download follows current ticket scope and message association`() {
+        val agent = User(id = 77)
+        val admin = User(id = 99, role = Role.ADMIN)
+        val ticket = ticket(SupportTicketStatus.RESOLVED)
+        val file = StoredFile(originalFilename = "evidence.txt")
+        val attachment = SupportTicketMessageAttachment(id = 25, file = file)
+        val downloadable = DownloadableFile(Path.of("evidence.txt"), "evidence.txt", "text/plain", 12)
+        `when`(adminAccessService.requireTicketStaff(77, forUpdate = false)).thenReturn(agent)
+        `when`(adminAccessService.requireTicketStaff(99, forUpdate = false)).thenReturn(admin)
+        `when`(adminAccessService.requireTicketStaff(77, forUpdate = true)).thenReturn(agent)
+        `when`(adminAccessService.isSupportStaff(agent)).thenReturn(true)
+        `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
+        `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
+        `when`(supportTicketRepository.findWithOrderById(3)).thenReturn(ticket)
+        `when`(supportTicketMessageAttachmentRepository.findWithFileByIdAndTicketId(25, 3)).thenReturn(attachment)
+        `when`(fileService.openAuthorizedFile(file)).thenReturn(downloadable)
+
+        assertEquals(downloadable, service.downloadAdminAttachment(77, 3, 25))
+        assertNull(service.downloadCustomerAttachment(7, 3, 26))
+        assertFailsWith<ForbiddenException> { service.downloadCustomerAttachment(8, 3, 25) }
+        ticket.handledBy = 78
+        assertFailsWith<ForbiddenException> { service.downloadAdminAttachment(77, 3, 25) }
+        ticket.handledBy = null
+        ticket.status = SupportTicketStatus.CLOSED
+        assertFailsWith<ForbiddenException> { service.downloadAdminAttachment(77, 3, 25) }
+        assertFailsWith<ForbiddenException> { service.updateAssignment(77, 3, 4, 77) }
+        assertEquals(downloadable, service.downloadAdminAttachment(99, 3, 25))
+        assertEquals(downloadable, service.downloadCustomerAttachment(7, 3, 25))
+        ticket.handledBy = 77
+        assertEquals(downloadable, service.downloadAdminAttachment(77, 3, 25))
     }
 
     private companion object {
@@ -553,6 +676,7 @@ class SupportTicketServiceImplTest {
 
     private fun ticket(status: SupportTicketStatus) = SupportTicket(
         id = 3,
+        version = 4,
         customerId = 7,
         serviceType = SupportServiceType.AFTER_SALES,
         priority = SupportTicketPriority.MEDIUM,

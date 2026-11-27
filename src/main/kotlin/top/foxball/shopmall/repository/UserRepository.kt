@@ -15,7 +15,7 @@ import java.util.UUID
 
 /** 用户持久化查询；带 `EntityGraph` 的方法用于一次加载配送地址集合。 */
 interface UserRepository : JpaRepository<User, Long> {
-    fun existsByIdAndEnabledTrueAndStatus(id: Long, status: Status): Boolean
+    fun findAllByEnabledTrueAndStatusAndRole(status: Status, role: Role): List<User>
 
     fun existsByUsername(username: String): Boolean
     fun existsByEmail(email: String): Boolean
@@ -24,6 +24,14 @@ interface UserRepository : JpaRepository<User, Long> {
     fun findByUsername(username: String): User?
 
     fun findByEmail(email: String): User?
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from User u where u.username = :username")
+    fun findByUsernameForUpdate(@Param("username") username: String): User?
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from User u where u.email = :email")
+    fun findByEmailForUpdate(@Param("email") email: String): User?
 
     @Query(
         "select u from User u where " +

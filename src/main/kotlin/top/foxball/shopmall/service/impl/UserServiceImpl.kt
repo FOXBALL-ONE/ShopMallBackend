@@ -1,14 +1,18 @@
 ﻿package top.foxball.shopmall.service.impl
 
+import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.authentication.LoginTokenAuthentication
 import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
+import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.ParamErrorException
+import top.foxball.shopmall.handler.SupportRoleException
+import top.foxball.shopmall.handler.SupportRoleException.Error.SUPPORT_ACCOUNT_STATE_CONFLICT
 import top.foxball.shopmall.handler.UserStatusException
 import top.foxball.shopmall.repository.AnnouncementUserStateRepository
 import top.foxball.shopmall.repository.CustomerReviewRepository
@@ -20,7 +24,10 @@ import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
 import top.foxball.shopmall.repository.SupportTicketMessageRepository
 import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.FileService
+import top.foxball.shopmall.service.SupportAccountState
+import top.foxball.shopmall.service.SupportRoleAuthorizationStore
 import top.foxball.shopmall.service.UserService
 import java.time.LocalDateTime
 import java.util.UUID
@@ -42,10 +49,15 @@ class UserServiceImpl(
     private val supportTicketMessageRepository: SupportTicketMessageRepository,
     private val supportTicketMessageAttachmentRepository: SupportTicketMessageAttachmentRepository,
     private val fileService: FileService,
+    private val supportRoles: SupportRoleAuthorizationStore,
+    private val adminAccess: AdminAccessService,
 ) : UserService {
 
     @Transactional
     override fun createUser(user: User): User {
+        if (user.role == Role.SUPPORT) {
+            throw ParamErrorException("请先创建普通顾客，再通过客服授权接口授予客服角色")
+        }
         user.password = requireNotNull(passwordEncoder.encode(user.password)) { "密码编码失败" }
         return userRepository.save(user)
     }
@@ -67,36 +79,55 @@ class UserServiceImpl(
         usersWithDeliveryAddressInRequestedOrder(ids)
 
     @Transactional
-    override fun updateUser(user: User): User {
-        val previousUser = user.id?.let { userRepository.findById(it).orElse(null) }
-        val revokeSessions = previousUser != null && shouldRevokeSessions(previousUser, user)
-        val savedUser = userRepository.save(user.apply { updatedAt = LocalDateTime.now() })
-        if (revokeSessions) {
-            loginTokenAuthentication.revokeAll(savedUser.id!!)
-        }
-        return savedUser
+    override fun updateProfile(userId: Long, change: (User) -> Unit): User? {
+        return updateUsers(listOf(userId)) { user ->
+            if (supportRoles.databaseEnabled) {
+                adminAccess.requireCurrentSessionForUpdate(user)
+                if (user.role == Role.SUPPORT) throw ForbiddenException("平台客服不能更新顾客资料")
+            }
+            change(user)
+        }?.single()
     }
 
     @Transactional
-    override fun updateUsers(users: List<User>): List<User> {
-        val previousUsers = userRepository.findAllById(users.mapNotNull(User::id))
-            .associateBy { it.id }
-        val userIdsToRevoke = users.mapNotNull { user ->
-            val previousUser = user.id?.let(previousUsers::get)
-            user.id?.takeIf { previousUser != null && shouldRevokeSessions(previousUser, user) }
-        }.distinct()
-        val savedUsers = userRepository.saveAll(users.onEach { it.updatedAt = LocalDateTime.now() }).toList()
-        userIdsToRevoke.forEach(loginTokenAuthentication::revokeAll)
+    override fun updateUsers(userIds: List<Long>, change: (User) -> Unit): List<User>? {
+        val distinctIds = userIds.distinct()
+        if (distinctIds.isEmpty()) return emptyList()
+        val users = lockedUsersInRequestedOrder(distinctIds)
+        if (users.size != distinctIds.size) return null
+        val changedSecurityIds = users.mapNotNull { user ->
+            val previous = SupportAccountState(user.role, user.enabled, user.status)
+            val previousPassword = user.password
+            val previousEmail = user.email
+            val previousUsername = user.username
+            val wasEmailVerified = user.emailVerified
+            change(user)
+            val next = SupportAccountState(user.role, user.enabled, user.status)
+            if (previous != next && (previous.role == Role.SUPPORT || next.role == Role.SUPPORT)) {
+                throw SupportRoleException(SUPPORT_ACCOUNT_STATE_CONFLICT, "请使用客服授权或客服登录状态接口变更账号")
+            }
+            val changed = if (supportRoles.databaseEnabled) {
+                previous != next || previousEmail != user.email || previousUsername != user.username ||
+                    (wasEmailVerified && !user.emailVerified)
+            } else {
+                previous.role != next.role || !next.canSignIn
+            }
+            user.updatedAt = LocalDateTime.now()
+            user.id.takeIf { changed || previousPassword != user.password }
+        }
+        val savedUsers = userRepository.saveAll(users)
+        changedSecurityIds.forEach(::invalidateSessions)
         return savedUsers
     }
 
     @Transactional
     override fun updatePassword(userId: Long, newPassword: String): Boolean {
         val user = userRepository.findByIdForUpdate(userId) ?: return false
+        requireCurrentOwnSession(user)
         user.password = requireNotNull(passwordEncoder.encode(newPassword)) { "密码编码失败" }
         user.updatedAt = LocalDateTime.now()
         userRepository.save(user)
-        loginTokenAuthentication.revokeAll(userId)
+        invalidateSessions(userId)
         return true
     }
 
@@ -199,12 +230,9 @@ class UserServiceImpl(
     @Transactional
     override fun deleteUserById(id: Long): Boolean {
         val user = userRepository.findByIdForUpdate(id) ?: return false
-        if (user.status != Status.DELETED) {
-            user.status = Status.DELETED
-            user.enabled = false
-            userRepository.save(user)
-        }
-        loginTokenAuthentication.revokeAll(id)
+        val changed = markDeleted(user)
+        if (changed) userRepository.save(user)
+        if (changed || !supportRoles.databaseEnabled) invalidateSessions(id)
         return true
     }
 
@@ -220,24 +248,24 @@ class UserServiceImpl(
         val users = lockedUsersInRequestedOrder(distinctIds)
         if (users.size != distinctIds.size) return false
 
-        users.forEach {
-            it.status = Status.DELETED
-            it.enabled = false
-        }
-        userRepository.saveAll(users)
-        distinctIds.forEach(loginTokenAuthentication::revokeAll)
+        val changed = users.filter(::markDeleted)
+        userRepository.saveAll(changed)
+        if (supportRoles.databaseEnabled) changed.forEach { invalidateSessions(requireNotNull(it.id)) }
+        else distinctIds.forEach(::invalidateSessions)
         return true
     }
 
     @Transactional
     override fun purgeUserById(id: Long): Boolean {
         val user = userRepository.findByIdForUpdate(id) ?: return false
+        requireCurrentOwnSession(user)
+        requireSupportRevoked(user)
         if (user.status != Status.DELETED) {
             throw UserStatusException("只有状态为 DELETED（已删除）的用户才能彻底删除")
         }
         deleteRelatedData(listOf(id))
         userRepository.delete(user)
-        loginTokenAuthentication.revokeAll(id)
+        if (!supportRoles.databaseEnabled) loginTokenAuthentication.revokeAll(id)
         return true
     }
 
@@ -248,13 +276,17 @@ class UserServiceImpl(
 
         val users = lockedUsersInRequestedOrder(distinctIds)
         if (users.size != distinctIds.size) return false
+        users.forEach {
+            requireCurrentOwnSession(it)
+            requireSupportRevoked(it)
+        }
         if (users.any { it.status != Status.DELETED }) {
             throw UserStatusException("只有状态为 DELETED（已删除）的用户才能彻底删除")
         }
 
         deleteRelatedData(distinctIds)
         userRepository.deleteAll(users)
-        distinctIds.forEach(loginTokenAuthentication::revokeAll)
+        if (!supportRoles.databaseEnabled) distinctIds.forEach(loginTokenAuthentication::revokeAll)
         return true
     }
 
@@ -267,19 +299,19 @@ class UserServiceImpl(
             throw UserStatusException("用户存在历史订单，只能保留已删除状态，不能彻底删除")
         }
 
-        val ticketIds = supportTicketRepository.findIdsByCustomerIdIn(userIds).distinct()
-        val messageIds = (
-            if (ticketIds.isEmpty()) emptyList() else supportTicketMessageRepository.findIdsByTicketIdIn(ticketIds)
-            ) + supportTicketMessageRepository.findIdsBySenderIdIn(userIds)
-        val distinctMessageIds = messageIds.distinct()
-        if (distinctMessageIds.isNotEmpty()) {
-            supportTicketMessageAttachmentRepository.deleteAllByMessageIdIn(distinctMessageIds)
-            supportTicketMessageRepository.deleteAllByIdIn(distinctMessageIds)
+        if (userIds.any { it in adminAccess.supportAccounts } || supportRoles.hasSupportHistory(userIds)) {
+            throw UserStatusException("用户关联客服授权或工单处理历史，只能保留已删除状态")
         }
+
+        val ticketIds = supportTicketRepository.findIdsByCustomerIdIn(userIds).distinct()
         if (ticketIds.isNotEmpty()) {
+            val messageIds = supportTicketMessageRepository.findIdsByTicketIdIn(ticketIds).distinct()
+            if (messageIds.isNotEmpty()) {
+                supportTicketMessageAttachmentRepository.deleteAllByMessageIdIn(messageIds)
+                supportTicketMessageRepository.deleteAllByIdIn(messageIds)
+            }
             supportTicketRepository.deleteAllByIdIn(ticketIds)
         }
-        supportTicketRepository.clearHandledByIn(userIds)
 
         logisticsIdempotencyRepository.deleteAllByActorIdIn(userIds)
 
@@ -309,12 +341,31 @@ class UserServiceImpl(
         }
     }
 
-    /** 密码、登录准入或账号状态变化后，旧会话均不得继续使用。 */
-    private fun shouldRevokeSessions(previousUser: User, updatedUser: User): Boolean =
-        previousUser.password != updatedUser.password ||
-            previousUser.role != updatedUser.role ||
-            !updatedUser.enabled ||
-            updatedUser.status != Status.ACTIVE
+    private fun markDeleted(user: User): Boolean {
+        requireCurrentOwnSession(user)
+        requireSupportRevoked(user)
+        val changed = user.status != Status.DELETED || user.enabled
+        user.status = Status.DELETED
+        user.enabled = false
+        return changed
+    }
+
+    private fun requireSupportRevoked(user: User) {
+        if (user.role == Role.SUPPORT) {
+            throw SupportRoleException(SUPPORT_ACCOUNT_STATE_CONFLICT, "请先撤销客服权限，再删除账号")
+        }
+    }
+
+    private fun requireCurrentOwnSession(user: User) {
+        if (supportRoles.databaseEnabled && SecurityContextHolder.getContext().authentication?.principal == user.id) {
+            adminAccess.requireCurrentSessionForUpdate(user)
+        }
+    }
+
+    private fun invalidateSessions(userId: Long) {
+        if (supportRoles.databaseEnabled) supportRoles.advanceVersion(userId)
+        else loginTokenAuthentication.revokeAll(userId)
+    }
 
     private companion object {
         const val MAX_DELIVERY_ADDRESSES = 20

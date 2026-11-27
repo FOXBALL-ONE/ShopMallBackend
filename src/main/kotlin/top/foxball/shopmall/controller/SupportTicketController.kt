@@ -5,6 +5,10 @@ import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
+import org.springframework.core.io.FileSystemResource
+import org.springframework.core.io.Resource
+import org.springframework.http.ContentDisposition
+import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
@@ -20,14 +24,15 @@ import org.springframework.web.multipart.MultipartFile
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
+import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.service.CreateSupportTicketCommand
 import top.foxball.shopmall.service.SendSupportTicketMessageCommand
 import top.foxball.shopmall.service.SupportTicketPageQuery
 import top.foxball.shopmall.service.SupportTicketService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
+import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.time.LocalDateTime
 import java.util.UUID
 
 /**
@@ -186,6 +191,7 @@ class SupportTicketController(
         @PathVariable("ticket_id") @Min(1) ticketId: Long,
         @RequestParam("message_page", defaultValue = "1") @Min(1) messagePage: Int,
         @RequestParam("message_size", defaultValue = "50") @Min(1) @Max(100) messageSize: Int,
+        @RequestParam("before_message_id", required = false) @Min(1) beforeMessageId: Long?,
     ): ResponseEntity<Response> {
         data class AttachmentData(
             val id: Long,
@@ -199,8 +205,6 @@ class SupportTicketController(
             val sizeBytes: Long,
             @param:JsonProperty("download_url")
             val downloadUrl: String,
-            @param:JsonProperty("download_expires_at")
-            val downloadExpiresAt: LocalDateTime,
         )
 
         data class MessageData(
@@ -217,6 +221,8 @@ class SupportTicketController(
         data class MessagePagination(
             val count: Int,
             val total: Long,
+            @param:JsonProperty("has_more")
+            val hasMore: Boolean,
         )
 
         data class Response(
@@ -249,7 +255,7 @@ class SupportTicketController(
             val messagePagination: MessagePagination,
         )
 
-        val ticket = supportTicketService.getCustomer(userId, ticketId, messagePage - 1, messageSize)
+        val ticket = supportTicketService.getCustomer(userId, ticketId, messagePage - 1, messageSize, beforeMessageId)
             ?: return builder.notFound().message("工单不存在").build()
         val rs = Response(
             id = ticket.id,
@@ -278,14 +284,17 @@ class SupportTicketController(
                             fileName = attachment.fileName,
                             contentType = attachment.contentType,
                             sizeBytes = attachment.sizeBytes,
-                            downloadUrl = attachment.signedDownloadUrl,
-                            downloadExpiresAt = attachment.downloadExpiresAt,
+                            downloadUrl = "/api/support-tickets/${ticket.id}/attachments/${attachment.id}/download",
                         )
                     },
                     createdAt = message.createdAt,
                 )
             },
-            messagePagination = MessagePagination(ticket.messageTotalPages, ticket.messageTotalElements),
+            messagePagination = MessagePagination(
+                ticket.messageTotalPages,
+                ticket.messageTotalElements,
+                ticket.messageHasMore,
+            ),
         )
         return builder.ok().data(rs).build()
     }
@@ -296,6 +305,29 @@ class SupportTicketController(
      * @param content 消息正文，可与附件二选一
      * @param files 消息附件
      */
+    @GetMapping("/api/support-tickets/{ticket_id}/attachments/{attachment_id}/download")
+    fun downloadAttachment(
+        @AuthenticationPrincipal userId: Long,
+        @PathVariable("ticket_id") @Min(1) ticketId: Long,
+        @PathVariable("attachment_id") @Min(1) attachmentId: Long,
+    ): ResponseEntity<Resource> {
+        val file = supportTicketService.downloadCustomerAttachment(userId, ticketId, attachmentId)
+            ?: throw ResourceNotFoundException("工单附件不存在")
+        val contentType = file.contentType
+            ?.let { runCatching { MediaType.parseMediaType(it) }.getOrNull() }
+            ?: MediaType.APPLICATION_OCTET_STREAM
+        val disposition = ContentDisposition.attachment()
+            .filename(file.originalFilename, StandardCharsets.UTF_8)
+            .build()
+        return ResponseEntity.ok()
+            .contentType(contentType)
+            .contentLength(file.sizeBytes)
+            .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
+            .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
+            .header("X-Content-Type-Options", "nosniff")
+            .body(FileSystemResource(file.path))
+    }
+
     @PostMapping(
         "/api/support-tickets/{ticket_id}/messages",
         consumes = [MediaType.MULTIPART_FORM_DATA_VALUE],
@@ -319,8 +351,6 @@ class SupportTicketController(
             val sizeBytes: Long,
             @param:JsonProperty("download_url")
             val downloadUrl: String,
-            @param:JsonProperty("download_expires_at")
-            val downloadExpiresAt: LocalDateTime,
         )
 
         data class Response(
@@ -353,8 +383,7 @@ class SupportTicketController(
                     fileName = attachment.fileName,
                     contentType = attachment.contentType,
                     sizeBytes = attachment.sizeBytes,
-                    downloadUrl = attachment.signedDownloadUrl,
-                    downloadExpiresAt = attachment.downloadExpiresAt,
+                    downloadUrl = "/api/support-tickets/$ticketId/attachments/${attachment.id}/download",
                 )
             },
             createdAt = message.createdAt,

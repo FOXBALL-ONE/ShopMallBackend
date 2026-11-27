@@ -8,7 +8,6 @@ import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
-import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
@@ -16,6 +15,7 @@ import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
 import org.springframework.mock.web.MockMultipartFile
 import top.foxball.shopmall.entity.jdbc.StoredFile
+import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicket
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessage
@@ -23,8 +23,10 @@ import top.foxball.shopmall.entity.jdbc.SupportTicketMessageAttachment
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
+import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.SupportTicketRequestInProgressException
+import top.foxball.shopmall.handler.TokenInvalidException
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
 import top.foxball.shopmall.repository.SupportTicketMessageRepository
@@ -32,13 +34,13 @@ import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.service.impl.SupportTicketServiceImpl
 import java.time.Clock
 import java.time.Instant
-import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.util.Optional
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 
 class SupportTicketServiceRequestSafetyTest {
     private val supportTicketRepository = mock(SupportTicketRepository::class.java)
@@ -63,6 +65,8 @@ class SupportTicketServiceRequestSafetyTest {
 
     @BeforeEach
     fun setUpRequestProtection() {
+        `when`(adminAccessService.requireTicketStaff(99, forUpdate = true))
+            .thenReturn(User(id = 99, role = Role.ADMIN))
         `when`(requestProtection.normalizeIdempotencyKey(anyString())).thenAnswer { it.getArgument(0) }
         `when`(requestProtection.fingerprint(anyList(), anyList())).thenReturn("fingerprint")
         `when`(
@@ -99,6 +103,9 @@ class SupportTicketServiceRequestSafetyTest {
         assertFailsWith<ParamErrorException> {
             service.closeByCustomer(0, 3)
         }
+        assertFailsWith<ParamErrorException> {
+            service.downloadCustomerAttachment(0, 3, 25)
+        }
 
         verifyNoInteractions(
             supportTicketRepository,
@@ -125,9 +132,38 @@ class SupportTicketServiceRequestSafetyTest {
             )
         }
 
-        verifyNoInteractions(adminAccessService)
+        verify(adminAccessService).requireCustomerForWrite(7)
         verify(requestProtection, never()).normalizeIdempotencyKey(anyString())
         verifyNoInteractions(supportTicketRepository, orderRepository)
+    }
+
+    @Test
+    fun `stale customer session is rejected before ticket write or idempotency work`() {
+        doThrow(TokenInvalidException()).`when`(adminAccessService).requireCustomerForWrite(7)
+
+        assertFailsWith<TokenInvalidException> {
+            service.create(
+                7,
+                CreateSupportTicketCommand(
+                    serviceType = SupportServiceType.PRE_SALES,
+                    subject = "Question",
+                    content = "Please help.",
+                    idempotencyKey = IDEMPOTENCY_KEY,
+                ),
+            )
+        }
+        assertFailsWith<TokenInvalidException> {
+            service.sendCustomerMessage(7, 3, SendSupportTicketMessageCommand("Question", idempotencyKey = IDEMPOTENCY_KEY))
+        }
+        assertFailsWith<TokenInvalidException> { service.closeByCustomer(7, 3) }
+        verifyNoInteractions(
+            supportTicketRepository,
+            supportTicketMessageRepository,
+            supportTicketMessageAttachmentRepository,
+            orderRepository,
+            fileService,
+            requestProtection,
+        )
     }
 
     @Test
@@ -144,13 +180,14 @@ class SupportTicketServiceRequestSafetyTest {
                 priority = SupportTicketPriority.HIGH,
                 reply = "   ",
                 idempotencyKey = IDEMPOTENCY_KEY,
+                version = 4,
             ),
         )
 
         assertEquals(SupportTicketStatus.RESOLVED, result?.status)
         assertEquals(SupportTicketPriority.HIGH, result?.priority)
         assertEquals("Existing reply", result?.adminReply)
-        assertEquals(99, result?.handledBy)
+        assertNull(result?.handledBy)
         verify(supportTicketMessageRepository, never()).saveAndFlush(any(SupportTicketMessage::class.java))
         verify(requestProtection, never()).requireMessageRateAllowed(
             99,
@@ -168,11 +205,12 @@ class SupportTicketServiceRequestSafetyTest {
                 command = UpdateSupportTicketCommand(
                     reply = "   ",
                     idempotencyKey = IDEMPOTENCY_KEY,
+                    version = 4,
                 ),
             )
         }
 
-        verify(adminAccessService).requireAdmin(99)
+        verify(adminAccessService).requireTicketStaff(99, forUpdate = true)
         verifyNoInteractions(supportTicketRepository, supportTicketMessageRepository)
         verify(requestProtection, never()).normalizeIdempotencyKey(anyString())
     }
@@ -181,6 +219,7 @@ class SupportTicketServiceRequestSafetyTest {
     fun `completed create request replays stored ticket without rate limit or duplicate save`() {
         val ticket = SupportTicket(
             id = 12,
+            version = 0,
             customerId = 7,
             serviceType = SupportServiceType.PRE_SALES,
             subject = "Question",
@@ -233,7 +272,7 @@ class SupportTicketServiceRequestSafetyTest {
     }
 
     @Test
-    fun `completed message request reissues attachment link without upload or duplicate save`() {
+    fun `completed message request returns stable attachment metadata without upload or duplicate save`() {
         val ticket = ticket(SupportTicketStatus.CLOSED)
         val multipart = MockMultipartFile("files", "evidence.txt", "text/plain", "evidence".toByteArray())
         val file = StoredFile(
@@ -255,12 +294,6 @@ class SupportTicketServiceRequestSafetyTest {
             createdAt = now,
         )
         val attachment = SupportTicketMessageAttachment(id = 26, message = message, file = file)
-        val details = FileDetails(
-            file = file,
-            signedDownloadUrl = "https://files.example/api/files/${file.id}/download?renewed=true",
-            downloadExpiresAt = LocalDateTime.ofInstant(now.plusSeconds(300), ZoneOffset.UTC),
-            scope = SUPPORT_TICKET_DOWNLOAD_SCOPE,
-        )
         `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
         `when`(
             requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
@@ -268,7 +301,6 @@ class SupportTicketServiceRequestSafetyTest {
         `when`(supportTicketMessageRepository.findByIdAndTicket_Id(20, 3)).thenReturn(message)
         `when`(supportTicketMessageAttachmentRepository.findAllWithFileByMessageIds(listOf(20)))
             .thenReturn(listOf(attachment))
-        `when`(fileService.createSupportTicketDownloadLinks(listOf(file))).thenReturn(listOf(details))
 
         val result = service.sendCustomerMessage(
             customerId = 7,
@@ -280,9 +312,8 @@ class SupportTicketServiceRequestSafetyTest {
         )
 
         assertEquals(20, result?.id)
-        assertEquals(details.signedDownloadUrl, result?.attachments?.single()?.signedDownloadUrl)
-        verify(fileService).createSupportTicketDownloadLinks(listOf(file))
-        verify(fileService, never()).upload(anyLong(), anyList())
+        assertEquals(26L, result?.attachments?.single()?.id)
+        verifyNoInteractions(fileService)
         verify(requestProtection, never()).requireMessageRateAllowed(
             7,
             SupportTicketMessageSender.CUSTOMER,
@@ -294,7 +325,7 @@ class SupportTicketServiceRequestSafetyTest {
             3,
             listOf(multipart),
         )
-        verify(adminAccessService, never()).requireCustomerForUpdate(7)
+        verify(adminAccessService).requireCustomerForWrite(7)
         verify(requestProtection, never()).completeAfterCommit(idempotencyToken, 20)
         verify(supportTicketMessageRepository, never()).saveAndFlush(any(SupportTicketMessage::class.java))
         verify(supportTicketRepository, never()).saveAndFlush(ticket)
@@ -317,11 +348,13 @@ class SupportTicketServiceRequestSafetyTest {
             command = UpdateSupportTicketCommand(
                 reply = "Already saved",
                 idempotencyKey = IDEMPOTENCY_KEY,
+                version = 3,
             ),
         )
 
         assertEquals("Already saved", result?.adminReply)
-        verify(supportTicketRepository, times(2)).findById(3)
+        assertEquals(4, result?.version)
+        verify(supportTicketRepository).findById(3)
         verify(supportTicketMessageRepository, never()).saveAndFlush(any(SupportTicketMessage::class.java))
         verify(supportTicketRepository, never()).saveAndFlush(ticket)
         verify(requestProtection, never()).requireMessageRateAllowed(
@@ -338,7 +371,7 @@ class SupportTicketServiceRequestSafetyTest {
         val multipart = MockMultipartFile("files", "evidence.txt", "text/plain", "evidence".toByteArray())
         `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
         doThrow(IllegalStateException("upload failed"))
-            .`when`(fileService).upload(7, listOf(multipart))
+            .`when`(fileService).uploadTicketAttachments(7, listOf(multipart))
 
         assertFailsWith<IllegalStateException> {
             service.sendCustomerMessage(
@@ -389,6 +422,7 @@ class SupportTicketServiceRequestSafetyTest {
 
     private fun ticket(status: SupportTicketStatus) = SupportTicket(
         id = 3,
+        version = 4,
         customerId = 7,
         serviceType = SupportServiceType.PRE_SALES,
         priority = SupportTicketPriority.MEDIUM,

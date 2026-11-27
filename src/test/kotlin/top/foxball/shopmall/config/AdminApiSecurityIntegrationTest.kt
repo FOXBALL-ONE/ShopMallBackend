@@ -1,8 +1,15 @@
 package top.foxball.shopmall.config
 
+import jakarta.servlet.http.Cookie
 import org.hamcrest.Matchers.containsString
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
+import org.mockito.ArgumentMatchers.anyLong
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
+import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
@@ -10,14 +17,18 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.context.annotation.Import
 import org.springframework.data.redis.listener.RedisMessageListenerContainer
 import org.springframework.http.HttpHeaders
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.security.core.context.SecurityContextHolder
+import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
@@ -30,9 +41,17 @@ import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
+import top.foxball.shopmall.shared.RefreshTokenStore
+import tools.jackson.databind.ObjectMapper
 import java.util.UUID
 
-@SpringBootTest
+private const val SUPPORT_USER_ID = 1000101L
+private const val SUPPORT_GRANT = "4e961a0a-1f09-4a32-8e2b-851f253dc270"
+
+@SpringBootTest(properties = [
+    "SUPPORT_STAFF_ACCOUNTS=$SUPPORT_USER_ID:$SUPPORT_GRANT",
+    "shopmall.cors.allowed-origin-patterns=http://localhost:8088",
+])
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @Import(AdminApiSecurityIntegrationTest.AdminApiSecurityProbe::class)
@@ -42,7 +61,12 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
     private val jwtService: JwtService,
     private val productTypeRepository: ProductTypeRepository,
     private val userRepository: UserRepository,
+    private val jdbc: JdbcTemplate,
+    private val passwordEncoder: PasswordEncoder,
+    private val mapper: ObjectMapper,
 ) {
+    @MockitoBean
+    private lateinit var refreshStore: RefreshTokenStore
 
     @AfterEach
     fun clearSecurityContext() {
@@ -188,13 +212,13 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
         mockMvc.perform(
             get("/api/support-tickets/options")
                 .header("Authorization", bearerToken(userId = createUser(Role.CUSTOMER), role = "CUSTOMER"))
-                .header(HttpHeaders.ORIGIN, "https://frontend.example.test"),
+                .header(HttpHeaders.ORIGIN, "http://localhost:8088"),
         )
             .andExpect(status().isOk)
             .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_EXPOSE_HEADERS, containsString("Retry-After")))
     }
     @Test
-    fun `admin access token can use customer support ticket entry points`() {
+    fun `admin can read ticket options and customer tickets require the customer role`() {
         val adminId = createUser(Role.ADMIN)
         mockMvc.perform(
             get("/api/support-tickets/options")
@@ -207,14 +231,112 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
             get("/api/support-tickets")
                 .header("Authorization", bearerToken(userId = adminId, role = "ADMIN")),
         )
-            .andExpect(status().isOk)
-            .andExpect(jsonPath("$.data.list").isArray)
+            .andExpect(status().isForbidden)
     }
 
-    private fun createUser(role: Role): Long {
+    @Test
+    fun `admin and support use the backstage session with isolated refresh and logout cookies`() {
+        val password = "test-session-password"
+        val admin = userRepository.findById(createUser(Role.ADMIN, password)).orElseThrow()
+        val customer = userRepository.findById(createUser(Role.CUSTOMER, password)).orElseThrow()
+        val support = userRepository.findById(createUser(Role.CUSTOMER, password)).orElseThrow()
+        jdbc.update("update users set id = ? where id = ?", SUPPORT_USER_ID, support.id)
+        `when`(refreshStore.decideRotation(anyString(), anyString(), anyLong()))
+            .thenReturn(RefreshTokenStore.RotationVerdict.Rotate(60_000))
+
+        mockMvc.perform(post("/admin/api/session/login").param("identifier", customer.username).param("password", password))
+            .andExpect(status().isUnauthorized)
+        mockMvc.perform(post("/api/auth/login").param("identifier", support.username).param("password", password))
+            .andExpect(status().isUnauthorized)
+
+        val customerLogin = mockMvc.perform(
+            post("/api/auth/login").param("identifier", customer.username).param("password", password),
+        ).andExpect(status().isOk)
+            .andExpect(header().string(HttpHeaders.SET_COOKIE, containsString("Path=/api/auth")))
+            .andReturn().response
+        val customerRefresh = requireNotNull(customerLogin.getCookie("refresh_token")).value
+        mockMvc.perform(post("/admin/api/session/refresh").cookie(Cookie("admin_refresh_token", customerRefresh)))
+            .andExpect(status().isUnauthorized)
+        mockMvc.perform(post("/api/auth/refresh").cookie(Cookie("refresh_token", customerRefresh)))
+            .andExpect(status().isOk)
+
+        for ((user, role) in listOf(admin to "ADMIN", support to "SUPPORT")) {
+            val response = mockMvc.perform(
+                post("/admin/api/session/login").param("identifier", user.username).param("password", password),
+            ).andExpect(status().isOk)
+                .andExpect(jsonPath("$.data.user_info.role").value(role))
+                .andExpect(header().string(HttpHeaders.SET_COOKIE, containsString("Path=/admin/api/session")))
+                .andExpect(header().string(HttpHeaders.SET_COOKIE, containsString("HttpOnly")))
+                .andReturn().response
+            val cookie = requireNotNull(response.getCookie("admin_refresh_token"))
+            val access = mapper.readTree(response.contentAsString).path("data").path("access_token").stringValue()
+
+            mockMvc.perform(get("/admin/api/session").header(HttpHeaders.AUTHORIZATION, "Bearer $access"))
+                .andExpect(status().isOk)
+                .andExpect(jsonPath("$.data.role").value(role))
+            mockMvc.perform(post("/api/auth/refresh").cookie(Cookie("refresh_token", cookie.value)))
+                .andExpect(status().isUnauthorized)
+            mockMvc.perform(post("/admin/api/session/refresh").cookie(cookie))
+                .andExpect(status().isOk)
+                .andExpect(header().string(HttpHeaders.SET_COOKIE, containsString("admin_refresh_token=")))
+            mockMvc.perform(post("/admin/api/session/logout").cookie(cookie))
+                .andExpect(status().isOk)
+                .andExpect(header().string(HttpHeaders.SET_COOKIE, containsString("admin_refresh_token=; Path=/admin/api/session")))
+                .andExpect(header().string(HttpHeaders.SET_COOKIE, containsString("Max-Age=0")))
+
+            if (role == "SUPPORT") {
+                for (path in listOf(
+                    "/api/support-tickets/options", "/api/support-tickets", "/api/cart", "/admin/api/security-probe",
+                    "/admin/api/support-tickets/assignees", "/admin/api/support-tickets/1/internal",
+                )) {
+                    mockMvc.perform(get(path).header(HttpHeaders.AUTHORIZATION, "Bearer $access"))
+                        .andExpect(status().isForbidden)
+                }
+                mockMvc.perform(patch("/admin/api/support-tickets/1/assignment").header(HttpHeaders.AUTHORIZATION, "Bearer $access"))
+                    .andExpect(status().isForbidden)
+                mockMvc.perform(get("/admin/api/support-tickets/9000001").header(HttpHeaders.AUTHORIZATION, "Bearer $access"))
+                    .andExpect(status().isNotFound)
+            } else {
+                mockMvc.perform(get("/admin/api/support-tickets/assignees").header(HttpHeaders.AUTHORIZATION, "Bearer $access"))
+                    .andExpect(status().isOk)
+            }
+        }
+    }
+
+    @Test
+    fun `administrator reset invalidates the target account access token`() {
+        val operator = createUser(Role.ADMIN)
+        val target = createUser(Role.ADMIN)
+        val operatorAccess = bearerToken(operator, "ADMIN")
+        val targetAccess = bearerToken(target, "ADMIN")
+        mockMvc.perform(get("/admin/api/session").header(HttpHeaders.AUTHORIZATION, targetAccess))
+            .andExpect(status().isOk)
+        doAnswer {
+            `when`(refreshStore.sessionVersion(target)).thenReturn(UUID.randomUUID())
+            1
+        }.`when`(refreshStore).revokeAll(target)
+
+        mockMvc.perform(
+            put("/admin/api/users/$target/password")
+                .header(HttpHeaders.AUTHORIZATION, operatorAccess)
+                .param("new_password", "short"),
+        ).andExpect(status().isBadRequest)
+        verify(refreshStore, never()).revokeAll(target)
+
+        mockMvc.perform(
+            put("/admin/api/users/$target/password")
+                .header(HttpHeaders.AUTHORIZATION, operatorAccess)
+                .param("new_password", "A-new-test-password"),
+        ).andExpect(status().isOk)
+
+        mockMvc.perform(get("/admin/api/session").header(HttpHeaders.AUTHORIZATION, targetAccess))
+            .andExpect(status().isUnauthorized)
+    }
+
+    private fun createUser(role: Role, password: String? = null): Long {
         val username = "security-${UUID.randomUUID()}"
         return requireNotNull(userRepository.saveAndFlush(
-            User(username = username, email = "$username@example.test", password = "test-password", role = role),
+            User(username = username, email = "$username@example.test", password = password?.let(passwordEncoder::encode) ?: "test-password", role = role),
         ).id)
     }
 

@@ -91,7 +91,7 @@ class SupportTicket(
     @Column(name = "admin_reply", length = 5_000)
     var adminReply: String? = null,
 
-    /** 最后处理该工单的管理员 ID。 */
+    /** 当前工单负责人的用户 ID。公开消息的实际操作者由消息的 senderId 记录。 */
     @Column(name = "handled_by")
     var handledBy: Long? = null,
 

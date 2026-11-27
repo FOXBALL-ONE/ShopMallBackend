@@ -1,20 +1,23 @@
-import type { UserInfo } from "~/types/http";
+import {isAdminSessionRole, isSupportTicketPath, SUPPORT_TICKETS_PATH, useAdminAuth} from "~/composables/useHttp";
 
 export default defineNuxtRouteMiddleware((to) => {
     const runtimeConfig = useRuntimeConfig();
-    if (!runtimeConfig.public.loginAuthEnabled) return;
+    const {token, user, clearAuth} = useAdminAuth();
+    const role = user.value?.role;
+    const authenticated = Boolean(token.value && isAdminSessionRole(role));
 
-    const token = useCookie<string | null>("admin_auth_token");
-    const user = useCookie<UserInfo | null>("admin_user_info");
-    const authenticated = Boolean(token.value && user.value?.role === "ADMIN");
+    if (authenticated && role === "SUPPORT") {
+        if (!isSupportTicketPath(to.path)) return navigateTo(SUPPORT_TICKETS_PATH);
+        return;
+    }
+    if (!runtimeConfig.public.loginAuthEnabled) return;
 
     if (to.path === "/login") {
         if (authenticated) return navigateTo("/");
         return;
     }
     if (!authenticated) {
-        token.value = null;
-        user.value = null;
+        clearAuth();
         return navigateTo("/login");
     }
 });

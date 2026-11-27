@@ -18,7 +18,6 @@ import top.foxball.shopmall.service.DownloadableFile
 import top.foxball.shopmall.service.FileDetails
 import top.foxball.shopmall.service.FileLinkSigner
 import top.foxball.shopmall.service.FileService
-import top.foxball.shopmall.service.SUPPORT_TICKET_DOWNLOAD_SCOPE
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -51,7 +50,20 @@ class FileServiceImpl(
     }
 
     @Transactional
-    override fun upload(ownerId: Long, files: List<MultipartFile>): List<FileDetails> {
+    override fun upload(ownerId: Long, files: List<MultipartFile>): List<FileDetails> =
+        storeFiles(ownerId, files) { saved ->
+            saved.map { storedFile -> fileDetails(storedFile, "user:${storedFile.ownerId}") }
+        }
+
+    @Transactional
+    override fun uploadTicketAttachments(ownerId: Long, files: List<MultipartFile>): List<StoredFile> =
+        storeFiles(ownerId, files) { it }
+
+    private fun <T> storeFiles(
+        ownerId: Long,
+        files: List<MultipartFile>,
+        result: (List<StoredFile>) -> T,
+    ): T {
         validateUploadBatch(files)
         val stored = mutableListOf<StoredUpload>()
         try {
@@ -69,7 +81,7 @@ class FileServiceImpl(
                     },
                 )
             }
-            return saved.map { storedFile -> fileDetails(storedFile, "user:${storedFile.ownerId}") }
+            return result(saved)
         } catch (ex: Exception) {
             stored.forEach { deletePathQuietly(it.path) }
             throw ex
@@ -77,7 +89,7 @@ class FileServiceImpl(
     }
 
     override fun list(ownerId: Long, pageable: Pageable): Page<FileDetails> =
-        fileRepository.findAllByOwnerIdOrderByCreatedAtDesc(ownerId, pageable).map { storedFile ->
+        fileRepository.findAllDownloadableByOwnerId(ownerId, pageable).map { storedFile ->
             fileDetails(storedFile, "user:${storedFile.ownerId}")
         }
 
@@ -89,14 +101,14 @@ class FileServiceImpl(
         validateFileIds(fileIds)
         val filesById = findOwnedFiles(ownerId, fileIds).associateBy { it.id }
         val resolvedScope = resolveIssuableScope(ownerId, scope)
+        if (fileRepository.findReferencedTicketAttachmentIds(fileIds).isNotEmpty()) {
+            throw ForbiddenException("工单附件须通过所属工单下载")
+        }
         return fileIds.map { fileId ->
             val storedFile = filesById.getValue(fileId)
             fileDetails(storedFile, resolvedScope)
         }
     }
-
-    override fun createSupportTicketDownloadLinks(files: Collection<StoredFile>): List<FileDetails> =
-        files.map { storedFile -> fileDetails(storedFile, SUPPORT_TICKET_DOWNLOAD_SCOPE) }
 
     override fun openSignedDownload(
         fileId: UUID,
@@ -112,14 +124,19 @@ class FileServiceImpl(
         }
         val stored = fileRepository.findById(fileId).orElseThrow(::fileNotFound)
         if (!scopeAllows(stored, scope, authenticatedUserId, authenticatedAdmin)) throw fileNotFound()
-        if (stored.storage != LOCAL_STORAGE) throw fileNotFound()
-        val path = resolveStoredPath(stored.relativePath)
+        if (fileRepository.findReferencedTicketAttachmentIds(listOf(fileId)).isNotEmpty()) throw fileNotFound()
+        return openAuthorizedFile(stored)
+    }
+
+    override fun openAuthorizedFile(file: StoredFile): DownloadableFile {
+        if (file.storage != LOCAL_STORAGE) throw fileNotFound()
+        val path = resolveStoredPath(file.relativePath)
         if (!Files.isRegularFile(path)) throw fileNotFound()
         return DownloadableFile(
             path = path,
-            originalFilename = stored.originalFilename,
-            contentType = stored.contentType,
-            sizeBytes = stored.sizeBytes,
+            originalFilename = file.originalFilename,
+            contentType = file.contentType,
+            sizeBytes = file.sizeBytes,
         )
     }
 
@@ -129,7 +146,7 @@ class FileServiceImpl(
         if (stored.ownerId != ownerId) {
             throw ForbiddenException("只能删除自己的文件")
         }
-        ensureNotReferencedProductMedia(listOf(stored))
+        ensureNotReferenced(listOf(stored))
         deleteStoredFiles(listOf(stored))
     }
 
@@ -141,7 +158,7 @@ class FileServiceImpl(
         if (files.size != fileIds.size) {
             throw ResourceNotFoundException("One or more files do not exist or are not available.")
         }
-        ensureNotReferencedProductMedia(files)
+        ensureNotReferenced(files)
         deleteStoredFiles(files)
     }
 
@@ -163,14 +180,16 @@ class FileServiceImpl(
         if (deletableFiles.isNotEmpty()) deleteStoredFiles(deletableFiles)
     }
 
-    private fun ensureNotReferencedProductMedia(files: Collection<StoredFile>) {
+    private fun ensureNotReferenced(files: Collection<StoredFile>) {
         if (findReferencedFileIds(files).isNotEmpty()) {
-            throw ForbiddenException("文件仍被商品或历史订单引用，不能删除")
+            throw ForbiddenException("文件仍被商品、历史订单或工单附件引用，不能删除")
         }
     }
 
-    private fun findReferencedFileIds(files: Collection<StoredFile>): Set<UUID> =
-        fileRepository.findReferencedProductMediaIds(files.map(StoredFile::id))
+    private fun findReferencedFileIds(files: Collection<StoredFile>): Set<UUID> {
+        val ids = files.map(StoredFile::id)
+        return fileRepository.findReferencedProductMediaIds(ids) + fileRepository.findReferencedTicketAttachmentIds(ids)
+    }
 
     private fun validateUploadBatch(files: List<MultipartFile>) {
         if (files.isEmpty()) throw ParamErrorException("At least one file is required.")
@@ -260,8 +279,7 @@ class FileServiceImpl(
 
     private fun ttlFor(scope: String): Long = when {
         scope == "public" -> properties.signing.publicTtlSeconds
-        scope.startsWith("user:") || scope == SUPPORT_TICKET_DOWNLOAD_SCOPE ->
-            properties.signing.resolvedUserTtl(properties.downloadTokenTtlSeconds)
+        scope.startsWith("user:") -> properties.signing.resolvedUserTtl(properties.downloadTokenTtlSeconds)
         // order / role:* 暂未提供签发入口（createDownloadLinks 仅签发 public/user），
         // 此处保留 TTL 分级供 secure-download 验签扩展点对齐设计文档 §5.4。
         scope == "role:admin" -> properties.signing.adminTtlSeconds
@@ -303,7 +321,6 @@ class FileServiceImpl(
         authenticatedAdmin: Boolean,
     ): Boolean = when {
         scope == "public" -> true
-        scope == SUPPORT_TICKET_DOWNLOAD_SCOPE -> true
         scope == "user:${stored.ownerId}" -> true
         scope == "role:admin" -> authenticatedUserId != null && authenticatedAdmin
         else -> false

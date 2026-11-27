@@ -1,4 +1,4 @@
-export type AdminUserRole = 'CUSTOMER' | 'ADMIN'
+export type AdminUserRole = 'CUSTOMER' | 'SUPPORT' | 'ADMIN'
 export type AdminUserStatus = 'ACTIVE' | 'INACTIVE' | 'DELETED'
 
 export interface AdminUserListQuery {
@@ -33,6 +33,32 @@ export interface AdminUserDetail extends AdminUserListItem {
   currency: string | null
   birthday: string | null
   last_login_ip: string | null
+  auth_version: number | null
+  active_ticket_count: number
+  last_support_role_change: {
+    actor_id: number
+    previous_role: AdminUserRole
+    role: AdminUserRole
+    changed_at: string
+    reason: string | null
+    released_ticket_count: number
+  } | null
+}
+
+export interface AdminUserSupportMutation {
+  enabled: boolean
+  expected_auth_version: number
+  reason?: string
+}
+
+export interface AdminUserSupportResult {
+  user_id: number
+  role: AdminUserRole
+  enabled: boolean
+  status: AdminUserStatus
+  auth_version: number
+  changed_at: string | null
+  released_ticket_count: number
 }
 
 export interface AdminUserPage {

@@ -26,8 +26,11 @@ import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.ShoppingCart
 import top.foxball.shopmall.entity.jdbc.Status
+import top.foxball.shopmall.entity.jdbc.StoredFile
 import top.foxball.shopmall.entity.jdbc.SupportTicket
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessage
+import top.foxball.shopmall.entity.jdbc.SupportTicketMessageAttachment
+import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.UserStatusException
@@ -36,6 +39,7 @@ import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShoppingCartRepository
+import top.foxball.shopmall.repository.StoredFileRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.AdminProductServiceImpl
 import top.foxball.shopmall.service.impl.ProductVariantServiceImpl
@@ -54,6 +58,7 @@ import kotlin.test.assertTrue
 @ActiveProfiles("test")
 @Import(
     UserServiceImpl::class,
+    SupportRoleAuthorizationStore::class,
     AdminAccessService::class,
     AdminProductServiceImpl::class,
     ProductVariantServiceImpl::class,
@@ -70,6 +75,7 @@ class HistoricalOrderDeletionProtectionIntegrationTest @Autowired constructor(
     private val productRepository: ProductRepository,
     private val variantRepository: ProductVariantRepository,
     private val cartRepository: ShoppingCartRepository,
+    private val storedFileRepository: StoredFileRepository,
     private val entityManager: EntityManager,
 ) {
     @MockitoBean
@@ -174,13 +180,16 @@ class HistoricalOrderDeletionProtectionIntegrationTest @Autowired constructor(
     }
 
     @Test
-    fun `user with no historical orders can still be purged with cart and support records`() {
+    fun `ordinary customer without orders can still be purged with cart ticket and customer attachments`() {
         val user = createUser("purge")
         val variant = createProduct("PURGE_USER").variants.first()
         val cart = createCart(user, variant)
         val message = createSupportMessage(user)
         val userId = requireNotNull(user.id)
         val ticketId = requireNotNull(message.ticket?.id)
+        val file = StoredFile(ownerId = userId, storedFilename = "customer-note.txt", relativePath = "customer-note.txt")
+            .also(entityManager::persist)
+        val attachment = SupportTicketMessageAttachment(message = message, file = file).also(entityManager::persist)
         entityManager.flush()
         entityManager.clear()
 
@@ -192,17 +201,45 @@ class HistoricalOrderDeletionProtectionIntegrationTest @Autowired constructor(
         assertFalse(cartRepository.existsById(requireNotNull(cart.id)))
         assertNull(entityManager.find(SupportTicket::class.java, ticketId))
         assertNull(entityManager.find(SupportTicketMessage::class.java, requireNotNull(message.id)))
+        assertNull(entityManager.find(SupportTicketMessageAttachment::class.java, requireNotNull(attachment.id)))
         assertTrue(variantRepository.existsById(requireNotNull(variant.id)))
         verify(fileService).deleteAllByOwnerIds(listOf(userId))
         verify(loginTokenAuthentication).revokeAll(userId)
     }
 
     @Test
-    fun `users without orders can be purged in one deduplicated batch`() {
+    fun `staff with historical replies retains account and attachments in other customers tickets`() {
+        val staffId = requireNotNull(createUser("retired-staff").id)
+        val customer = createUser("retained-ticket-customer", Status.ACTIVE)
+        val ticket = requireNotNull(createSupportMessage(customer).ticket)
+        val reply = SupportTicketMessage(
+            ticket = ticket,
+            senderId = staffId,
+            senderType = SupportTicketMessageSender.ADMIN,
+            content = "Historical reply",
+        ).also(entityManager::persist)
+        val file = StoredFile(ownerId = staffId, storedFilename = "retained-reply.txt", relativePath = "retained-reply.txt")
+            .also(entityManager::persist)
+        val attachment = SupportTicketMessageAttachment(message = reply, file = file).also(entityManager::persist)
+        val replyId = requireNotNull(reply.id)
+        val attachmentId = requireNotNull(attachment.id)
+        entityManager.flush()
+        entityManager.clear()
+
+        assertFailsWith<UserStatusException> { userService.purgeUserById(staffId) }
+        entityManager.flush()
+        entityManager.clear()
+
+        assertTrue(userRepository.existsById(staffId))
+        assertEquals(staffId, entityManager.find(SupportTicketMessage::class.java, replyId)?.senderId)
+        assertEquals(file.id, entityManager.find(SupportTicketMessageAttachment::class.java, attachmentId)?.file?.id)
+        assertEquals(setOf(file.id), storedFileRepository.findReferencedTicketAttachmentIds(listOf(file.id)))
+    }
+
+    @Test
+    fun `users without orders or support history can be purged in one deduplicated batch`() {
         val first = createUser("batch-first")
         val second = createUser("batch-second")
-        val firstMessage = createSupportMessage(first)
-        val secondMessage = createSupportMessage(second)
         val ids = listOf(requireNotNull(second.id), requireNotNull(first.id))
         entityManager.flush()
         entityManager.clear()
@@ -212,9 +249,6 @@ class HistoricalOrderDeletionProtectionIntegrationTest @Autowired constructor(
         entityManager.flush()
         entityManager.clear()
         ids.forEach { assertFalse(userRepository.existsById(it)) }
-        listOf(firstMessage, secondMessage).forEach {
-            assertNull(entityManager.find(SupportTicketMessage::class.java, requireNotNull(it.id)))
-        }
         verify(fileService).deleteAllByOwnerIds(ids)
         ids.forEach { verify(loginTokenAuthentication).revokeAll(it) }
     }

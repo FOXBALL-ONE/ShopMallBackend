@@ -1,5 +1,10 @@
+import { computed } from "vue";
 import type {
+    AssignSupportTicketPayload,
     SupportServiceType,
+    SupportTicketActor,
+    SupportTicketAssignmentResponse,
+    SupportTicketAssignee,
     SupportTicketDetail,
     SupportTicketListQuery,
     SupportTicketListResponse,
@@ -28,46 +33,81 @@ export const SUPPORT_SERVICE_TYPE_OPTIONS: Array<{ label: string; value: Support
     { label: "售后支持", value: "AFTER_SALES" },
 ];
 
-/** 管理端工单 API。列表、详情、处理和消息发送均对齐 AdminSupportTicketController。 */
+export function createSupportTicketIdempotencyKey(operation: "update" | "message"): string {
+    const randomPart = globalThis.crypto?.randomUUID?.()
+        ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return `admin-ticket-${operation}-${randomPart}`;
+}
+
 export const useSupportTicketApi = () => {
     const runtimeConfig = useRuntimeConfig();
     const adminApiBase = (runtimeConfig.public.adminApiBase as string) || "http://127.0.0.1:8080/admin/api";
-    const { get, post, put } = useHttp(adminApiBase);
-
-    function createIdempotencyKey(operation: string): string {
-        const randomPart = globalThis.crypto?.randomUUID?.()
-            ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        return `admin-ticket-${operation}-${randomPart}`;
-    }
+    const { get, getBlob, post, put, user } = useHttp(adminApiBase);
+    const actor = computed<SupportTicketActor | null>(() => {
+        const id = user.value?.id;
+        const role = String(user.value?.role);
+        return id && (role === "ADMIN" || role === "SUPPORT") ? { id, role } : null;
+    });
 
     return {
-        list(query: SupportTicketListQuery) {
-            return get<SupportTicketListResponse>("/support-tickets", { ...query });
-        },
+        actor,
 
-        getOne(ticketId: number, messagePage = 1, messageSize = 50) {
-            return get<SupportTicketDetail>(`/support-tickets/${ticketId}`, {
-                message_page: messagePage,
-                message_size: messageSize,
-            }, {
+        list(query: SupportTicketListQuery, expectedAdminUserId: number) {
+            return get<SupportTicketListResponse>("/support-tickets", { ...query }, {
                 cache: "no-store",
+                expectedAdminUserId,
             });
         },
 
-        update(ticketId: number, payload: UpdateSupportTicketPayload) {
+        getOne(ticketId: number, expectedAdminUserId: number, beforeMessageId?: number, messageSize = 50) {
+            return get<SupportTicketDetail>(`/support-tickets/${ticketId}`, {
+                message_size: messageSize,
+                ...(beforeMessageId === undefined ? {} : { before_message_id: beforeMessageId }),
+            }, {
+                cache: "no-store",
+                expectedAdminUserId,
+            });
+        },
+
+        downloadAttachment(ticketId: number, attachmentId: number, expectedAdminUserId: number) {
+            if (!Number.isSafeInteger(ticketId) || ticketId <= 0 || !Number.isSafeInteger(attachmentId) || attachmentId <= 0) {
+                throw new Error("附件缺少有效的工单或附件编号，请刷新工单后重试。");
+            }
+            // Use the resource identity so older signed URLs never leave this client.
+            return getBlob(`/support-tickets/${ticketId}/attachments/${attachmentId}/download`, expectedAdminUserId);
+        },
+
+        listAssignees(expectedAdminUserId: number) {
+            return get<{ list: SupportTicketAssignee[] }>("/support-tickets/assignees", undefined, {
+                cache: "no-store",
+                expectedAdminUserId,
+            });
+        },
+
+        update(ticketId: number, payload: UpdateSupportTicketPayload, key: string, expectedAdminUserId: number) {
             return put<SupportTicketUpdateResponse, UpdateSupportTicketPayload>(
                 `/support-tickets/${ticketId}`,
                 payload,
                 {
                     payloadMode: "query",
-                    headers: {
-                        "Idempotency-Key": createIdempotencyKey("update"),
-                    },
+                    headers: { "Idempotency-Key": key },
+                    expectedAdminUserId,
                 },
             );
         },
 
-        sendMessage(ticketId: number, content: string | null, files: File[]) {
+        assign(ticketId: number, payload: AssignSupportTicketPayload, expectedAdminUserId: number) {
+            return put<SupportTicketAssignmentResponse, AssignSupportTicketPayload>(
+                `/support-tickets/${ticketId}/assignment`,
+                payload,
+                {
+                    payloadMode: "query",
+                    expectedAdminUserId,
+                },
+            );
+        },
+
+        sendMessage(ticketId: number, content: string | null, files: File[], key: string, expectedAdminUserId: number) {
             const formData = new FormData();
             if (content) {
                 formData.append("content", content);
@@ -79,9 +119,8 @@ export const useSupportTicketApi = () => {
                 formData,
                 {
                     payloadMode: "json",
-                    headers: {
-                        "Idempotency-Key": createIdempotencyKey("message"),
-                    },
+                    headers: { "Idempotency-Key": key },
+                    expectedAdminUserId,
                 },
             );
         },

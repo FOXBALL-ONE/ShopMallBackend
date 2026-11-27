@@ -20,7 +20,7 @@ interface SupportTicketRepository : JpaRepository<SupportTicket, Long> {
     fun findIdsByOrderIdIn(@Param("orderIds") orderIds: Collection<Long>): List<Long>
 
     @Modifying(flushAutomatically = true)
-    @Query("update SupportTicket t set t.handledBy = null where t.handledBy in :userIds")
+    @Query("update SupportTicket t set t.handledBy = null, t.version = t.version + 1 where t.handledBy in :userIds")
     fun clearHandledByIn(@Param("userIds") userIds: Collection<Long>): Int
 
     @Modifying(flushAutomatically = true)
@@ -62,7 +62,12 @@ interface SupportTicketRepository : JpaRepository<SupportTicket, Long> {
             "(:serviceType is null or t.serviceType = :serviceType) and " +
             "(:priority is null or t.priority = :priority) and " +
             "(:customerId is null or t.customerId = :customerId) and " +
-            "(:orderNo is null or o.orderNo = :orderNo) " +
+            "(:orderNo is null or o.orderNo = :orderNo) and " +
+            "(:activeOnly = false or t.status in (OPEN, IN_PROGRESS)) and " +
+            "(:excludedCustomerId is null or t.customerId <> :excludedCustomerId) and " +
+            "(:includeAll = true or (:includeUnassigned = true and t.handledBy is null and " +
+            "(:claimableOnly = false or t.status <> CLOSED)) or " +
+            "t.handledBy = :assigneeId) " +
             "order by t.updatedAt desc, t.id desc",
     )
     @EntityGraph(attributePaths = ["order"])
@@ -73,6 +78,12 @@ interface SupportTicketRepository : JpaRepository<SupportTicket, Long> {
         @Param("customerId") customerId: Long?,
         @Param("orderNo") orderNo: String?,
         pageable: Pageable,
+        @Param("activeOnly") activeOnly: Boolean = false,
+        @Param("includeAll") includeAll: Boolean = true,
+        @Param("includeUnassigned") includeUnassigned: Boolean = false,
+        @Param("assigneeId") assigneeId: Long? = null,
+        @Param("claimableOnly") claimableOnly: Boolean = false,
+        @Param("excludedCustomerId") excludedCustomerId: Long? = null,
     ): Page<SupportTicket>
 }
 

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { ref, reactive } from 'vue'
 import type { FormInst, FormRules } from 'naive-ui'
-import type { LoginResponse } from '~/types/http'
+import { SUPPORT_TICKETS_PATH } from '~/composables/useHttp'
+import type { AdminSessionRole } from '~/types/http'
 
 definePageMeta({ layout: false })
 
-const { post, setAuth, clearAuth } = useHttp()
+const { login, logout, setAuth, clearAuth } = useHttp()
 const formRef = ref<FormInst | null>(null)
+const loginRole = ref<AdminSessionRole>('ADMIN')
 const loading = ref(false)
 const errorMessage = ref('')
 const model = reactive({
@@ -25,21 +27,23 @@ async function handleSubmit() {
   } catch {
     return
   }
+  if (loading.value) return
   loading.value = true
   errorMessage.value = ''
+  const role = loginRole.value
   try {
-    const data = await post<LoginResponse>('/auth/login', {
+    const data = await login(role, {
       identifier: model.identifier.trim(),
       password: model.password,
     })
-    if (data.user_info.role !== 'ADMIN') {
-      await post<Record<string, never>>('/auth/logout').catch(() => undefined)
+    if (data.user_info.role !== role) {
+      await logout(role).catch(() => undefined)
       clearAuth()
       errorMessage.value = '该账号没有管理后台权限'
       return
     }
     setAuth(data.access_token, { ...data.user_info, id: data.user_id })
-    await navigateTo('/')
+    await navigateTo(role === 'SUPPORT' ? SUPPORT_TICKETS_PATH : '/')
   } catch (error: any) {
     clearAuth()
     errorMessage.value = error?.statusMessage || error?.message || '登录失败，请检查账号和密码'
@@ -73,6 +77,14 @@ async function handleSubmit() {
         size="large"
         @submit.prevent="handleSubmit"
       >
+        <NFormItem label="账号类型">
+          <NRadioGroup v-model:value="loginRole" name="login-role" :disabled="loading">
+            <NSpace>
+              <NRadio value="ADMIN">管理员</NRadio>
+              <NRadio value="SUPPORT">客服</NRadio>
+            </NSpace>
+          </NRadioGroup>
+        </NFormItem>
         <NFormItem label="用户名 / 邮箱" path="identifier">
           <NInput
             v-model:value="model.identifier"

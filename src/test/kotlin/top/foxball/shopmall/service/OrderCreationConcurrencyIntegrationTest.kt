@@ -102,6 +102,7 @@ import kotlin.test.assertTrue
     OrderTimeoutProcessor::class,
     ProductVariantServiceImpl::class,
     ShoppingCartServiceImpl::class,
+    SupportRoleAuthorizationStore::class,
     UserServiceImpl::class,
 )
 class OrderCreationConcurrencyIntegrationTest @Autowired constructor(

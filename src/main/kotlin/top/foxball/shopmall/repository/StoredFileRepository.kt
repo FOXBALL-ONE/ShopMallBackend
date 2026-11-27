@@ -12,7 +12,12 @@ import java.util.UUID
 
 /** 文件元数据查询；文件所有权由服务层校验。 */
 interface StoredFileRepository : JpaRepository<StoredFile, UUID> {
-    fun findAllByOwnerIdOrderByCreatedAtDesc(ownerId: Long, pageable: Pageable): Page<StoredFile>
+    @Query(
+        "select f from StoredFile f where f.ownerId = :ownerId and not exists " +
+            "(select a.id from SupportTicketMessageAttachment a where a.file.id = f.id) " +
+            "order by f.createdAt desc",
+    )
+    fun findAllDownloadableByOwnerId(@Param("ownerId") ownerId: Long, pageable: Pageable): Page<StoredFile>
 
     fun findAllByIdInAndOwnerId(ids: Collection<UUID>, ownerId: Long): List<StoredFile>
 
@@ -50,4 +55,7 @@ interface StoredFileRepository : JpaRepository<StoredFile, UUID> {
 
     fun findReferencedProductMediaIds(ids: Collection<UUID>): Set<UUID> =
         findReferencedProductMediaFiles(ids).mapTo(linkedSetOf(), StoredFile::id)
+
+    @Query("select distinct a.file.id from SupportTicketMessageAttachment a where a.file.id in :ids")
+    fun findReferencedTicketAttachmentIds(@Param("ids") ids: Collection<UUID>): Set<UUID>
 }

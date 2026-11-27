@@ -6,6 +6,7 @@ import org.springframework.data.redis.core.script.DefaultRedisScript
 import org.springframework.stereotype.Component
 import top.foxball.shopmall.config.JwtProperties
 import java.time.Duration
+import java.util.UUID
 
 /**
  * 刷新令牌存储层（`StringRedisTemplate` + Lua）。
@@ -15,9 +16,10 @@ import java.time.Duration
  * 管理的 Redis 结构承载，轮换的 `ACTIVE→USED` 由单条 Lua 原子完成。
  *
  * Redis key 布局（详见 `docs/dual-token-auth-design.md` §3.2）：
- * - `refresh:token:<jti>` HASH：`userId`/`familyId`/`userAgent`/`status`/`replacedBy`/`rotatedAt`，TTL=refresh 剩余有效期。
- * - `refresh:idx:user:<userId>` SET：该用户全部 jti，TTL=refresh TTL。
+ * - `refresh:token:<jti>` HASH：`userId`/`familyId`/`userAgent`/`status`/`replacedBy`/`rotatedAt`，数据库会话另存 `authVersion`。
+ * - `refresh:idx:user:<userId>` SET：环境模式的 jti。数据库模式使用 `refresh:idx:user:<userId>:v:<authVersion>`。
  * - `refresh:idx:fam:<familyId>` SET：该族全部 jti，TTL=refresh TTL。
+ * - 数据库版本增加后，旧记录及版本索引随原 TTL 到期。为新版本签发令牌不延长其 TTL。
  *
  * 写入/清理不变量：
  * - [issueActive]：`HMSET` + `EXPIRE` + 两个索引 `SADD`+`EXPIRE`。
@@ -32,6 +34,20 @@ class RefreshTokenStore(
     private val redis: StringRedisTemplate,
     private val props: JwtProperties,
 ) {
+    /** 当前账号的全量撤销标识，访问令牌和刷新令牌共用。 */
+    fun sessionVersion(userId: Long): UUID? =
+        redis.opsForValue().get("auth:session-version:$userId")?.let(UUID::fromString)
+
+    /** 首次配置新客服授权时，使该账号原有的普通或后台会话失效。 */
+    fun registerSupportGrant(userId: Long, grant: UUID) {
+        redis.execute(
+            supportGrantScript,
+            listOf("auth:support-grant:$userId", "auth:session-version:$userId"),
+            grant.toString(),
+            UUID.randomUUID().toString(),
+        )
+    }
+
 
     /**
      * 签发：`HMSET refresh:token:<jti> ... status=ACTIVE` + `EXPIRE <ttl>` + `SADD` 两个索引 + 各 `EXPIRE <ttl>`。
@@ -42,21 +58,29 @@ class RefreshTokenStore(
      * @param userAgent 签发时请求 UA，用于后续跨 UA 复用门控。
      * @param ttlSeconds 该 refresh 的有效期秒数；token 与两个索引 SET 共用此 TTL。
      */
-    fun issueActive(jti: String, userId: Long, familyId: String, userAgent: String, ttlSeconds: Long) {
+    fun issueActive(
+        jti: String,
+        userId: Long,
+        familyId: String,
+        userAgent: String,
+        ttlSeconds: Long,
+        authVersion: Long? = null,
+    ) {
         val tokenKey = tokenKey(jti)
-        val userKey = userIdxKey(userId)
+        val userKey = userIdxKey(userId, authVersion)
         val famKey = famIdxKey(familyId)
         // 下限 1s 兜底（设计 §3.2 不变量）：EXPIRE 0 等价 DEL，会令刚签发的记录瞬间消失
         val ttl = ttlSeconds.coerceAtLeast(1L)
 
         redis.opsForHash<String, String>().putAll(
             tokenKey,
-            mapOf(
-                "userId" to userId.toString(),
-                "familyId" to familyId,
-                "userAgent" to userAgent,
-                "status" to "ACTIVE",
-            ),
+            buildMap {
+                put("userId", userId.toString())
+                put("familyId", familyId)
+                put("userAgent", userAgent)
+                put("status", "ACTIVE")
+                if (authVersion != null) put("authVersion", authVersion.toString())
+            },
         )
         redis.expire(tokenKey, Duration.ofSeconds(ttl))
 
@@ -116,10 +140,6 @@ class RefreshTokenStore(
         return entries.takeIf { it.isNotEmpty() }
     }
 
-    /** 读 HASH 的 `userId` 字段；记录不存在或字段缺失返回 null（交叉清理索引时容忍陈旧成员）。 */
-    private fun storeUserId(jti: String): Long? =
-        redis.opsForHash<String, String>().get(tokenKey(jti), "userId")?.toLongOrNull()
-
     /** 读 HASH 的 `familyId` 字段；记录不存在或字段缺失返回 null。 */
     private fun storeFamilyId(jti: String): String? =
         redis.opsForHash<String, String>().get(tokenKey(jti), "familyId")
@@ -134,9 +154,9 @@ class RefreshTokenStore(
      * @param familyId 所属会话族，用于从族索引移除该 jti。
      * @return 是否确实删除了 token 记录（false 表示记录已不存在/已过期，幂等）。
      */
-    fun revokeOne(jti: String, userId: Long, familyId: String): Boolean {
+    fun revokeOne(jti: String, userId: Long, familyId: String, authVersion: Long? = null): Boolean {
         val deleted = redis.delete(tokenKey(jti))
-        redis.opsForSet().remove(userIdxKey(userId), jti)
+        redis.opsForSet().remove(userIdxKey(userId, authVersion), jti)
         redis.opsForSet().remove(famIdxKey(familyId), jti)
         return deleted
     }
@@ -155,11 +175,11 @@ class RefreshTokenStore(
         val famKey = famIdxKey(familyId)
         val jtis = redis.opsForSet().members(famKey) ?: emptySet()
         jtis.forEach { jti ->
-            // 先读 userId 再 DEL token key：DEL 之后 HASH 字段已清空，storeUserId 会返回 null，
-            // 导致用户索引里的该 jti 不被交叉清理。故必须在 DEL 之前取 userId。
-            val userId = storeUserId(jti)
+            val token = loadHash(jti)
+            val userId = token?.get("userId")?.toLongOrNull()
+            val authVersion = token?.get("authVersion")?.toLongOrNull()
             redis.delete(tokenKey(jti))
-            userId?.let { redis.opsForSet().remove(userIdxKey(it), jti) }
+            userId?.let { redis.opsForSet().remove(userIdxKey(it, authVersion), jti) }
         }
         redis.delete(famKey)
         return jtis.size
@@ -175,6 +195,8 @@ class RefreshTokenStore(
      * @return 删除的 token 记录数。
      */
     fun revokeAll(userId: Long): Int {
+        // 先切换标识。已通过校验并正在轮换的令牌仍携带旧标识。
+        redis.opsForValue().set("auth:session-version:$userId", UUID.randomUUID().toString())
         val userKey = userIdxKey(userId)
         val jtis = redis.opsForSet().members(userKey) ?: emptySet()
         jtis.forEach { jti ->
@@ -201,7 +223,8 @@ class RefreshTokenStore(
     }
 
     private fun tokenKey(jti: String) = "${TOKEN_PREFIX}$jti"
-    private fun userIdxKey(userId: Long) = "${USER_IDX_PREFIX}$userId"
+    private fun userIdxKey(userId: Long, authVersion: Long? = null) =
+        if (authVersion == null) "$USER_IDX_PREFIX$userId" else "$USER_IDX_PREFIX$userId:v:$authVersion"
     private fun famIdxKey(familyId: String) = "${FAM_IDX_PREFIX}$familyId"
 
     private companion object {
@@ -210,6 +233,17 @@ class RefreshTokenStore(
         private const val FAM_IDX_PREFIX = "refresh:idx:fam:"
 
         private val SCRIPT_PATH = "META-INF/scripts/refresh_rotate.lua"
+
+        private val supportGrantScript = DefaultRedisScript(
+            """
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+                redis.call('SET', KEYS[2], ARGV[2])
+                redis.call('SET', KEYS[1], ARGV[1])
+            end
+            return 1
+            """.trimIndent(),
+            Long::class.java,
+        )
 
         /**
          * 原子轮换 Lua 脚本：从 classpath `META-INF/scripts/refresh_rotate.lua` 加载。

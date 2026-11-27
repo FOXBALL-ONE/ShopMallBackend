@@ -1,397 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import type { CustomerOrder, CustomerProfile } from '~/types/customer-account'
-import type {
-  CustomerSupportTicketDetail,
-  CustomerSupportTicketMessage,
-  CustomerSupportTicketSummary,
-  SupportServiceType,
-  SupportTicketOption,
-  SupportTicketPriority,
-  SupportTicketStatus
-} from '~/types/support-ticket'
-import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
-import { useSupportTicketApi } from '~/composables/useSupportTicketApi'
-
-type TicketFilter = 'ALL' | SupportTicketStatus
-type TicketTimelineItem = CustomerSupportTicketMessage & { key: string }
+import { useCustomerSupportTickets } from '~/composables/useCustomerSupportTickets'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
-const { currentLocale, formatDate, t } = useStorefrontI18n()
+const {
+  t, formatDate, formatBytes, serviceTypeLabel, priorityLabel, ticketStatusLabel, ticketStatusTone,
+  profile, tickets, activeFilter, statusFilterOptions, page, totalPages, pageLabel, resultLabel,
+  isLoading, isRefreshing, requestError, setFilter, changePage, refreshSupport, retrySeconds,
+  ticketForm, serviceOptions, priorityOptions, isCreateFormOpen, isCreating, createError, openCreateForm,
+  closeCreateForm, createTicket, orderSearch, orderError, availableOrderOptions, isLoadingOrders,
+  isSearchingOrder, isVerifyingOrder, hasMoreOrders, searchOrder, loadMoreOrders,
+  selectedTicketId, ticketDetail, detailPanel, isDetailLoading, detailError, historyError, attachmentError,
+  ticketTimeline, selectedTicketIsClosed, openTicket, loadDetail, canLoadEarlierMessages,
+  isLoadingEarlierMessages, loadEarlierMessages, messageDraft, messageFiles, messageFileInput, messageError,
+  closeError, ticketActionsDisabled, isSendingMessage, isClosingTicket, supportTicketAttachmentAccept,
+  downloadAttachment, downloadingAttachmentIds, onMessageFilesChange, removeMessageFile, sendMessage, closeTicket
+} = useCustomerSupportTickets()
 
 useHead(() => ({
   title: t('accountSupport.seoTitle'),
   meta: [{ name: 'description', content: t('accountSupport.seoDescription') }]
 }))
-
-const accountApi = useCustomerAccountApi()
-const ticketApi = useSupportTicketApi()
-const session = useCustomerSession()
-const route = useRoute()
-const router = useRouter()
-const toast = useToast()
-
-const profile = ref<CustomerProfile | null>(null)
-const orders = ref<CustomerOrder[]>([])
-const tickets = ref<CustomerSupportTicketSummary[]>([])
-const serviceOptionValues = ref<SupportServiceType[]>(['PRE_SALES', 'AFTER_SALES'])
-const priorityOptionValues = ref<SupportTicketPriority[]>(['LOW', 'MEDIUM', 'HIGH'])
-const activeFilter = ref<TicketFilter>('ALL')
-const page = ref(1)
-const totalPages = ref(1)
-const pageSize = 10
-const isLoading = ref(true)
-const isRefreshing = ref(false)
-const requestError = ref('')
-
-const isCreateFormOpen = ref(false)
-const isCreating = ref(false)
-const createError = ref('')
-const quickCreateOrderNo = ref('')
-const ticketForm = reactive({
-  serviceType: 'PRE_SALES' as SupportServiceType,
-  priority: 'LOW' as SupportTicketPriority,
-  orderNo: '',
-  subject: '',
-  content: ''
-})
-
-const selectedTicketId = ref<number | null>(null)
-const ticketDetail = ref<CustomerSupportTicketDetail | null>(null)
-const isDetailLoading = ref(false)
-const detailError = ref('')
-const messagePage = ref(1)
-const isLoadingEarlierMessages = ref(false)
-const messageDraft = ref('')
-const messageFiles = ref<File[]>([])
-const messageFileInput = ref<HTMLInputElement | null>(null)
-const messageError = ref('')
-const isSendingMessage = ref(false)
-const isClosingTicket = ref(false)
-
-const serviceOptions = computed<SupportTicketOption<SupportServiceType>[]>(() => serviceOptionValues.value.map(value => ({ value, label: serviceTypeLabel(value) })))
-const priorityOptions = computed<SupportTicketOption<SupportTicketPriority>[]>(() => priorityOptionValues.value.map(value => ({ value, label: priorityLabel(value) })))
-const statusFilterOptions = computed<Array<{ value: TicketFilter; label: string }>>(() => [
-  { value: 'ALL', label: t('accountSupport.status.ALL') },
-  { value: 'OPEN', label: t('accountSupport.status.OPEN') },
-  { value: 'IN_PROGRESS', label: t('accountSupport.status.IN_PROGRESS') },
-  { value: 'RESOLVED', label: t('accountSupport.status.RESOLVED') },
-  { value: 'CLOSED', label: t('accountSupport.status.CLOSED') }
-])
-const availableOrderOptions = computed(() => orders.value.map(order => order.order_no))
-const pageLabel = computed(() => `${page.value} / ${Math.max(totalPages.value, 1)}`)
-const resultLabel = computed(() => t('accountSupport.results', tickets.value.length))
-const selectedTicketIsClosed = computed(() => ticketDetail.value?.status === 'CLOSED')
-const canLoadEarlierMessages = computed(() => Boolean(ticketDetail.value && messagePage.value < Math.max(ticketDetail.value.message_pagination.count, 1)))
-const ticketTimeline = computed<TicketTimelineItem[]>(() => {
-  if (!ticketDetail.value) return []
-  return [{
-    id: 0,
-    key: 'opening-request',
-    sender_type: 'CUSTOMER',
-    content: ticketDetail.value.content,
-    attachments: [],
-    created_at: ticketDetail.value.created_at
-  }, ...ticketDetail.value.messages.map(message => ({ ...message, key: `message-${message.id}` }))]
-})
-
-function serviceTypeLabel(value: SupportServiceType) {
-  return t(`accountSupport.service.${value}`)
-}
-function priorityLabel(value: SupportTicketPriority) {
-  return t(`accountSupport.priority.${value}`)
-}
-function ticketStatusLabel(value: SupportTicketStatus) {
-  return t(`accountSupport.status.${value}`)
-}
-function ticketStatusTone(value: SupportTicketStatus) {
-  if (value === 'CLOSED') return 'muted'
-  if (value === 'RESOLVED') return 'success'
-  if (value === 'IN_PROGRESS') return 'accent'
-  return 'warm'
-}
-function formatBytes(size: number) {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${Math.round(size / 1024)} KB`
-  return `${new Intl.NumberFormat(currentLocale.value, { maximumFractionDigits: 1 }).format(size / (1024 * 1024))} MB`
-}
-function resetTicketForm() {
-  ticketForm.serviceType = 'PRE_SALES'
-  ticketForm.priority = priorityOptions.value.some(option => option.value === 'LOW') ? 'LOW' : priorityOptions.value[0]?.value || 'LOW'
-  ticketForm.orderNo = ''
-  ticketForm.subject = ''
-  ticketForm.content = ''
-  createError.value = ''
-}
-function closeCreateForm() {
-  if (isCreating.value) return
-  isCreateFormOpen.value = false
-  quickCreateOrderNo.value = ''
-  resetTicketForm()
-}
-function openCreateForm(orderNo = '') {
-  resetTicketForm()
-  if (orderNo) {
-    ticketForm.serviceType = 'AFTER_SALES'
-    ticketForm.orderNo = orderNo
-  }
-  isCreateFormOpen.value = true
-}
-
-function setFilter(filter: TicketFilter) {
-  if (filter === activeFilter.value || isLoading.value) return
-  activeFilter.value = filter
-  page.value = 1
-  selectedTicketId.value = null
-  ticketDetail.value = null
-  void loadSupport(false)
-}
-
-async function loadSupport(showLoading = true) {
-  const userId = await session.requireSignIn()
-  if (!userId) {
-    isLoading.value = false
-    return
-  }
-  if (showLoading) isLoading.value = true
-  else isRefreshing.value = true
-  requestError.value = ''
-
-  try {
-    profile.value = profile.value || await accountApi.getProfile(userId)
-  } catch (error: unknown) {
-    requestError.value = customerRequestMessage(error, t('accountSupport.errors.account'))
-    isLoading.value = false
-    isRefreshing.value = false
-    return
-  }
-
-  const [ticketsResult, optionsResult, ordersResult] = await Promise.allSettled([
-    ticketApi.listTickets({ page: page.value, size: pageSize, status: activeFilter.value === 'ALL' ? undefined : activeFilter.value }),
-    ticketApi.getOptions(),
-    accountApi.getOrders(1, 100)
-  ])
-
-  if (ticketsResult.status === 'fulfilled') {
-    tickets.value = ticketsResult.value.list || []
-    totalPages.value = Math.max(Number(ticketsResult.value.pagination?.count || 1), 1)
-    if (page.value > totalPages.value) {
-      page.value = totalPages.value
-      await loadSupport(showLoading)
-      return
-    }
-  }
-  if (optionsResult.status === 'fulfilled') {
-    serviceOptionValues.value = optionsResult.value.service_types.length
-      ? optionsResult.value.service_types.map(option => option.value)
-      : ['PRE_SALES', 'AFTER_SALES']
-    priorityOptionValues.value = optionsResult.value.priorities.length
-      ? optionsResult.value.priorities.map(option => option.value)
-      : ['LOW', 'MEDIUM', 'HIGH']
-    if (priorityOptions.value.some(option => option.value === optionsResult.value.default_priority)) {
-      ticketForm.priority = optionsResult.value.default_priority
-    }
-  }
-  if (ordersResult.status === 'fulfilled') orders.value = ordersResult.value.list || []
-  if (quickCreateOrderNo.value && !orders.value.some(order => order.order_no === quickCreateOrderNo.value)) {
-    try {
-      orders.value.unshift(await accountApi.getOrder(quickCreateOrderNo.value))
-    } catch (error: unknown) {
-      ticketForm.orderNo = ''
-      createError.value = customerRequestMessage(error, t('accountSupport.errors.preselect'))
-    }
-  }
-
-  const failedResults = [ticketsResult, optionsResult, ordersResult].filter(result => result.status === 'rejected')
-  if (ticketsResult.status === 'rejected') {
-    requestError.value = customerRequestMessage(ticketsResult.reason, t('accountSupport.errors.load'))
-  } else if (failedResults.length) {
-    requestError.value = t('accountSupport.errors.partial')
-  }
-  isLoading.value = false
-  isRefreshing.value = false
-}
-
-async function changePage(nextPage: number) {
-  if (nextPage < 1 || nextPage > totalPages.value || nextPage === page.value || isLoading.value) return
-  page.value = nextPage
-  selectedTicketId.value = null
-  ticketDetail.value = null
-  await loadSupport()
-  window.scrollTo({ top: 0, behavior: 'smooth' })
-}
-
-async function openTicket(ticketId: number) {
-  if (isDetailLoading.value) return
-  if (selectedTicketId.value === ticketId) {
-    selectedTicketId.value = null
-    ticketDetail.value = null
-    detailError.value = ''
-    return
-  }
-  selectedTicketId.value = ticketId
-  ticketDetail.value = null
-  detailError.value = ''
-  messageError.value = ''
-  messageDraft.value = ''
-  messageFiles.value = []
-  messagePage.value = 1
-  isDetailLoading.value = true
-  try {
-    ticketDetail.value = await ticketApi.getTicket(ticketId)
-  } catch (error: unknown) {
-    detailError.value = customerRequestMessage(error, t('accountSupport.errors.open'))
-  } finally {
-    isDetailLoading.value = false
-  }
-}
-
-async function loadEarlierMessages() {
-  if (!ticketDetail.value || !canLoadEarlierMessages.value || isLoadingEarlierMessages.value) return
-  isLoadingEarlierMessages.value = true
-  detailError.value = ''
-  try {
-    const nextPage = messagePage.value + 1
-    const earlier = await ticketApi.getTicket(ticketDetail.value.id, nextPage)
-    ticketDetail.value = { ...earlier, messages: [...earlier.messages, ...ticketDetail.value.messages] }
-    messagePage.value = nextPage
-  } catch (error: unknown) {
-    detailError.value = customerRequestMessage(error, t('accountSupport.errors.earlier'))
-  } finally {
-    isLoadingEarlierMessages.value = false
-  }
-}
-
-function validateTicketForm() {
-  const subject = ticketForm.subject.trim()
-  const content = ticketForm.content.trim()
-  if (!subject || !content) {
-    createError.value = t('accountSupport.errors.required')
-    return false
-  }
-  if (subject.length > 120) {
-    createError.value = t('accountSupport.errors.subjectLength')
-    return false
-  }
-  if (content.length > 5000) {
-    createError.value = t('accountSupport.errors.messageLength')
-    return false
-  }
-  if (ticketForm.serviceType === 'AFTER_SALES' && !ticketForm.orderNo) {
-    createError.value = t('accountSupport.errors.orderRequired')
-    return false
-  }
-  return true
-}
-
-async function createTicket() {
-  if (isCreating.value || !validateTicketForm()) return
-  isCreating.value = true
-  createError.value = ''
-  try {
-    const created = await ticketApi.createTicket({
-      service_type: ticketForm.serviceType,
-      priority: ticketForm.priority,
-      order_no: ticketForm.serviceType === 'AFTER_SALES' ? ticketForm.orderNo : undefined,
-      subject: ticketForm.subject.trim(),
-      content: ticketForm.content.trim()
-    })
-    isCreateFormOpen.value = false
-    quickCreateOrderNo.value = ''
-    resetTicketForm()
-    page.value = 1
-    activeFilter.value = 'ALL'
-    await loadSupport(false)
-    await openTicket(created.id)
-    toast.add({ title: t('accountSupport.toast.requestSent'), description: t('accountSupport.toast.requestSentCopy'), color: 'success' })
-  } catch (error: unknown) {
-    createError.value = customerRequestMessage(error, t('accountSupport.errors.create'))
-    toast.add({ title: t('accountSupport.toast.requestNotSent'), description: createError.value, color: 'error' })
-  } finally {
-    isCreating.value = false
-  }
-}
-
-function onMessageFilesChange(event: Event) {
-  const input = event.target as HTMLInputElement
-  const files = [...messageFiles.value, ...Array.from(input.files || [])]
-  const totalBytes = files.reduce((sum, file) => sum + file.size, 0)
-  messageError.value = ''
-  if (files.length > 10) messageError.value = t('accountSupport.errors.fileCount')
-  else if (totalBytes > 50 * 1024 * 1024) messageError.value = t('accountSupport.errors.fileSize')
-  else messageFiles.value = files
-  input.value = ''
-}
-
-function removeMessageFile(index: number) {
-  messageFiles.value.splice(index, 1)
-  messageError.value = ''
-}
-
-async function sendMessage() {
-  const ticket = ticketDetail.value
-  const content = messageDraft.value.trim()
-  if (!ticket || isSendingMessage.value || selectedTicketIsClosed.value) return
-  if (!content && !messageFiles.value.length) {
-    messageError.value = t('accountSupport.errors.replyRequired')
-    return
-  }
-  if (content.length > 5000) {
-    messageError.value = t('accountSupport.errors.replyLength')
-    return
-  }
-  isSendingMessage.value = true
-  messageError.value = ''
-  try {
-    const message = await ticketApi.sendTicketMessage(ticket.id, content || null, messageFiles.value)
-    ticketDetail.value = { ...ticket, messages: [...ticket.messages, message], updated_at: message.created_at || ticket.updated_at }
-    tickets.value = tickets.value.map(item => item.id === ticket.id ? { ...item, updated_at: message.created_at || item.updated_at } : item)
-    messageDraft.value = ''
-    messageFiles.value = []
-    if (messageFileInput.value) messageFileInput.value.value = ''
-    toast.add({ title: t('accountSupport.toast.replySent'), description: t('accountSupport.toast.replySentCopy'), color: 'success' })
-  } catch (error: unknown) {
-    messageError.value = customerRequestMessage(error, t('accountSupport.errors.reply'))
-    toast.add({ title: t('accountSupport.toast.replyNotSent'), description: messageError.value, color: 'error' })
-  } finally {
-    isSendingMessage.value = false
-  }
-}
-
-async function closeTicket() {
-  const ticket = ticketDetail.value
-  if (!ticket || selectedTicketIsClosed.value || isClosingTicket.value) return
-  if (import.meta.client && !window.confirm(t('accountSupport.closeConfirm'))) return
-  isClosingTicket.value = true
-  detailError.value = ''
-  try {
-    const closed = await ticketApi.closeTicket(ticket.id)
-    ticketDetail.value = { ...ticket, status: closed.status, closed_at: closed.closed_at, updated_at: closed.updated_at }
-    tickets.value = tickets.value.map(item => item.id === ticket.id ? { ...item, status: closed.status, updated_at: closed.updated_at } : item)
-    toast.add({ title: t('accountSupport.toast.requestClosed'), description: t('accountSupport.toast.requestClosedCopy'), color: 'success' })
-  } catch (error: unknown) {
-    detailError.value = customerRequestMessage(error, t('accountSupport.errors.close'))
-    toast.add({ title: t('accountSupport.toast.requestNotClosed'), description: detailError.value, color: 'error' })
-  } finally {
-    isClosingTicket.value = false
-  }
-}
-
-onMounted(async () => {
-  const createQuery = Array.isArray(route.query.create) ? route.query.create[0] : route.query.create
-  const orderQuery = Array.isArray(route.query.order_no) ? route.query.order_no[0] : route.query.order_no
-  if (createQuery === '1') {
-    quickCreateOrderNo.value = typeof orderQuery === 'string' ? orderQuery.trim() : ''
-    openCreateForm(quickCreateOrderNo.value)
-
-    const query = { ...route.query }
-    delete query.create
-    delete query.order_no
-    await router.replace({ path: route.path, query })
-  }
-  await loadSupport()
-})
 </script>
 
 <template>
@@ -407,8 +36,9 @@ onMounted(async () => {
     </div>
 
     <template v-else>
+      <p v-if="retrySeconds.read" role="status">{{ t('accountSupport.retryAfter', { seconds: retrySeconds.read }) }}</p>
        <div v-if="requestError" class="account-notice account-notice-warning" role="status">
-        <UIcon name="i-lucide-info" /><span>{{ requestError }}</span><button type="button" @click="loadSupport(false)">{{ t('accountSupport.refresh') }}</button>
+        <UIcon name="i-lucide-info" /><span>{{ requestError }}</span><button type="button" :disabled="!!retrySeconds.read" @click="refreshSupport">{{ t('accountSupport.refresh') }}</button>
       </div>
 
       <section class="tickets-toolbar">
@@ -418,7 +48,7 @@ onMounted(async () => {
           <p>{{ t('accountSupport.conversationsCopy') }}</p>
         </div>
         <div class="tickets-toolbar-actions">
-          <button class="refresh-button" type="button" :disabled="isRefreshing" @click="loadSupport(false)">
+          <button class="refresh-button" type="button" :disabled="isRefreshing || !!retrySeconds.read" @click="refreshSupport">
             <UIcon :name="isRefreshing ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ 'is-spinning': isRefreshing }" /> {{ isRefreshing ? t('accountSupport.refreshing') : t('accountSupport.refresh') }}
           </button>
           <button class="store-button ticket-create-button" type="button" @click="isCreateFormOpen ? closeCreateForm() : openCreateForm()">
@@ -433,21 +63,38 @@ onMounted(async () => {
           <p>{{ t('accountSupport.createCopy') }}</p>
         </div>
         <form class="ticket-form" @submit.prevent="createTicket">
-          <label class="ticket-field"><span>{{ t('accountSupport.helpType') }}</span><select v-model="ticketForm.serviceType"><option v-for="option in serviceOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select></label>
-          <label class="ticket-field"><span>{{ t('accountSupport.priorityLabel') }}</span><select v-model="ticketForm.priority"><option v-for="option in priorityOptions" :key="option.value" :value="option.value">{{ option.label }}</option></select></label>
-          <label v-if="ticketForm.serviceType === 'AFTER_SALES'" class="ticket-field ticket-field-wide"><span>{{ t('accountSupport.orderLabel') }} <em>{{ t('accountSupport.orderRequired') }}</em></span><select v-model="ticketForm.orderNo"><option value="">{{ t('accountSupport.selectOrder') }}</option><option v-for="orderNo in availableOrderOptions" :key="orderNo" :value="orderNo">{{ orderNo }}</option></select><small v-if="!availableOrderOptions.length">{{ t('accountSupport.noOrders') }}</small></label>
-          <label class="ticket-field ticket-field-wide"><span>{{ t('accountSupport.subject') }} <em>{{ ticketForm.subject.trim().length }}/120</em></span><input v-model="ticketForm.subject" type="text" maxlength="120" :placeholder="t('accountSupport.subjectPlaceholder')" autocomplete="off"></label>
-          <label class="ticket-field ticket-field-wide"><span>{{ t('accountSupport.helpMessage') }} <em>{{ ticketForm.content.trim().length }}/5000</em></span><textarea v-model="ticketForm.content" rows="5" maxlength="5000" :placeholder="t('accountSupport.messagePlaceholder')" /><small>{{ t('accountSupport.attachmentHint') }}</small></label>
+          <label class="ticket-field"><span>{{ t('accountSupport.helpType') }}</span><select v-model="ticketForm.serviceType" :disabled="isCreating"><option v-for="value in serviceOptions" :key="value" :value="value">{{ serviceTypeLabel(value) }}</option></select></label>
+          <label class="ticket-field"><span>{{ t('accountSupport.priorityLabel') }}</span><select v-model="ticketForm.priority" :disabled="isCreating"><option v-for="value in priorityOptions" :key="value" :value="value">{{ priorityLabel(value) }}</option></select></label>
+          <div v-if="ticketForm.serviceType === 'AFTER_SALES'" class="support-order-picker ticket-field-wide">
+            <label class="ticket-field">
+              <span>{{ t('accountSupport.searchOrder') }}</span>
+              <input v-model="orderSearch" type="search" autocomplete="off" :placeholder="t('accountSupport.searchOrderPlaceholder')" :disabled="isCreating" @keydown.enter.prevent="searchOrder">
+            </label>
+            <button class="outline-button" type="button" :disabled="isCreating || isSearchingOrder || !orderSearch.trim() || !!retrySeconds.read" @click="searchOrder">{{ t(isSearchingOrder ? 'accountSupport.loading' : 'accountSupport.findExactOrder') }}</button>
+            <label class="ticket-field">
+              <span>{{ t('accountSupport.orderLabel') }} <small>{{ t('accountSupport.orderRequired') }}</small></span>
+              <select v-model="ticketForm.orderNo" :disabled="isCreating || isVerifyingOrder">
+                <option value="">{{ t('accountSupport.selectOrder') }}</option>
+                <option v-for="orderNo in availableOrderOptions" :key="orderNo" :value="orderNo">{{ orderNo }}</option>
+              </select>
+            </label>
+            <button v-if="hasMoreOrders" class="outline-button" type="button" :disabled="isLoadingOrders || isCreating || !!retrySeconds.read" @click="loadMoreOrders">{{ t(isLoadingOrders ? 'accountSupport.loading' : 'accountSupport.loadMoreOrders') }}</button>
+            <small v-if="!isLoadingOrders && !availableOrderOptions.length">{{ t(orderSearch.trim() ? 'accountSupport.noMatchingOrders' : 'accountSupport.noOrders') }}</small>
+            <small v-if="orderError" role="alert">{{ orderError }}</small>
+          </div>
+          <label class="ticket-field ticket-field-wide"><span>{{ t('accountSupport.subject') }} <em>{{ ticketForm.subject.trim().length }}/120</em></span><input v-model="ticketForm.subject" :disabled="isCreating" type="text" maxlength="120" :placeholder="t('accountSupport.subjectPlaceholder')" autocomplete="off"></label>
+          <label class="ticket-field ticket-field-wide"><span>{{ t('accountSupport.helpMessage') }} <em>{{ ticketForm.content.trim().length }}/5000</em></span><textarea v-model="ticketForm.content" :disabled="isCreating" rows="5" maxlength="5000" :placeholder="t('accountSupport.messagePlaceholder')" /><small>{{ t('accountSupport.attachmentHint') }}</small></label>
           <div v-if="createError" class="ticket-form-error" role="alert"><UIcon name="i-lucide-circle-alert" /> {{ createError }}</div>
-          <div class="ticket-form-actions ticket-field-wide"><button class="text-button" type="button" :disabled="isCreating" @click="closeCreateForm">{{ t('accountSupport.cancel') }}</button><button class="store-button" type="submit" :disabled="isCreating"><UIcon :name="isCreating ? 'i-lucide-loader-circle' : 'i-lucide-send'" :class="{ 'is-spinning': isCreating }" /> {{ isCreating ? t('accountSupport.sending') : t('accountSupport.sendRequest') }}</button></div>
+          <p v-if="retrySeconds.create" class="ticket-field-wide" role="status">{{ t('accountSupport.retryAfter', { seconds: retrySeconds.create }) }}</p>
+          <div class="ticket-form-actions ticket-field-wide"><button class="text-button" type="button" :disabled="isCreating" @click="closeCreateForm">{{ t('accountSupport.cancel') }}</button><button class="store-button" type="submit" :disabled="isCreating || isVerifyingOrder || !!retrySeconds.create"><UIcon :name="isCreating ? 'i-lucide-loader-circle' : 'i-lucide-send'" :class="{ 'is-spinning': isCreating }" /> {{ isCreating ? t('accountSupport.sending') : t('accountSupport.sendRequest') }}</button></div>
         </form>
       </section>
 
-      <nav class="ticket-filters" :aria-label="t('accountSupport.filterLabel')">
-        <button v-for="filter in statusFilterOptions" :key="filter.value" type="button" :class="{ active: activeFilter === filter.value }" @click="setFilter(filter.value)">{{ filter.label }}</button>
+      <nav :aria-busy="isRefreshing" class="ticket-filters" :aria-label="t('accountSupport.filterLabel')">
+        <button v-for="filter in statusFilterOptions" :key="filter.value" type="button" :class="{ active: activeFilter === filter.value }" :disabled="!!retrySeconds.read" :aria-pressed="activeFilter === filter.value" @click="setFilter(filter.value)">{{ filter.label }}</button>
       </nav>
 
-      <section v-if="!tickets.length" class="tickets-empty">
+      <section v-if="!tickets.length && !isRefreshing" class="tickets-empty">
         <span class="empty-ticket-mark">05</span>
         <div>
           <p class="panel-kicker">{{ t('accountSupport.emptyEyebrow') }}</p>
@@ -469,43 +116,67 @@ onMounted(async () => {
             <p v-if="ticket.admin_reply" class="ticket-card-reply"><span>{{ t('accountSupport.latestReply') }}</span>{{ ticket.admin_reply }}</p>
             <p v-else class="ticket-card-meta">{{ ticket.order_no ? t('accountSupport.linkedOrder', { orderNo: ticket.order_no }) : t('accountSupport.noOrder') }} · {{ t('accountSupport.priorityMeta', { priority: priorityLabel(ticket.priority) }) }}</p>
           </div>
-          <div class="ticket-card-side"><time :datetime="ticket.updated_at || ticket.created_at || undefined">{{ formatDate(ticket.updated_at || ticket.created_at, 'long') }}</time><button class="ticket-open-button" type="button" :aria-expanded="selectedTicketId === ticket.id" @click="openTicket(ticket.id)">{{ selectedTicketId === ticket.id ? t('accountSupport.close') : t('accountSupport.open') }} <UIcon :name="selectedTicketId === ticket.id ? 'i-lucide-chevron-up' : 'i-lucide-arrow-up-right'" /></button></div>
+          <div class="ticket-card-side"><time :datetime="ticket.updated_at || ticket.created_at || undefined">{{ formatDate(ticket.updated_at || ticket.created_at, 'long') }}</time><button class="ticket-open-button" type="button" :aria-expanded="selectedTicketId === ticket.id" :aria-controls="selectedTicketId === ticket.id ? 'support-ticket-detail' : undefined" @click="openTicket(ticket.id)">{{ selectedTicketId === ticket.id ? t('accountSupport.close') : t('accountSupport.open') }} <UIcon :name="selectedTicketId === ticket.id ? 'i-lucide-chevron-up' : 'i-lucide-arrow-up-right'" /></button></div>
         </article>
       </section>
 
-      <section v-if="selectedTicketId" class="ticket-detail" aria-live="polite">
-        <div v-if="isDetailLoading" class="ticket-detail-loading"><div class="ticket-detail-loading-line wide" /><div class="ticket-detail-loading-message" /><div class="ticket-detail-loading-message short" /></div>
-        <div v-else-if="detailError && !ticketDetail" class="ticket-detail-error" role="alert"><UIcon name="i-lucide-circle-alert" /><div><strong>{{ t('accountSupport.openErrorTitle') }}</strong><span>{{ detailError }}</span></div><button class="outline-button" type="button" @click="openTicket(selectedTicketId)">{{ t('accountSupport.tryAgain') }}</button></div>
+      <section v-if="selectedTicketId" id="support-ticket-detail" ref="detailPanel" tabindex="-1" :aria-busy="isDetailLoading" class="ticket-detail" aria-live="polite">
+        <div v-if="isDetailLoading && !ticketDetail" class="ticket-detail-loading"><div class="ticket-detail-loading-line wide" /><div class="ticket-detail-loading-message" /><div class="ticket-detail-loading-message short" /></div>
+        <div v-else-if="!ticketDetail" class="ticket-detail-error" role="alert"><UIcon name="i-lucide-circle-alert" /><div><strong>{{ t('accountSupport.openErrorTitle') }}</strong><span>{{ detailError }}</span></div><button class="outline-button" type="button" :disabled="!!retrySeconds.read" @click="loadDetail">{{ t('accountSupport.tryAgain') }}</button></div>
         <template v-else-if="ticketDetail">
           <header class="ticket-detail-header">
             <div><p class="panel-kicker">{{ t('accountSupport.requestNumber', { number: String(ticketDetail.id).padStart(5, '0') }) }}</p><h2>{{ ticketDetail.subject }}</h2><p>{{ serviceTypeLabel(ticketDetail.service_type) }} <span v-if="ticketDetail.order_no">{{ t('accountSupport.orderMeta', { orderNo: ticketDetail.order_no }) }}</span> · {{ t('accountSupport.priorityMeta', { priority: priorityLabel(ticketDetail.priority) }) }}</p></div>
-            <div class="ticket-detail-actions"><span class="ticket-status" :class="`tone-${ticketStatusTone(ticketDetail.status)}`">{{ ticketStatusLabel(ticketDetail.status) }}</span><button v-if="!selectedTicketIsClosed" class="text-button text-button-danger" type="button" :disabled="isClosingTicket" @click="closeTicket"><UIcon :name="isClosingTicket ? 'i-lucide-loader-circle' : 'i-lucide-circle-x'" :class="{ 'is-spinning': isClosingTicket }" /> {{ isClosingTicket ? t('accountSupport.closing') : t('accountSupport.closeRequest') }}</button></div>
+            <div class="ticket-detail-actions"><span class="ticket-status" :class="`tone-${ticketStatusTone(ticketDetail.status)}`">{{ ticketStatusLabel(ticketDetail.status) }}</span><button v-if="!selectedTicketIsClosed" class="text-button text-button-danger" type="button" :disabled="ticketActionsDisabled || !!retrySeconds.close" @click="closeTicket"><UIcon :name="isClosingTicket ? 'i-lucide-loader-circle' : 'i-lucide-circle-x'" :class="{ 'is-spinning': isClosingTicket }" /> {{ isClosingTicket ? t('accountSupport.closing') : t('accountSupport.closeRequest') }}</button></div>
           </header>
-          <div v-if="detailError" class="ticket-inline-error" role="alert"><UIcon name="i-lucide-circle-alert" /> {{ detailError }}</div>
+          <div v-if="detailError" class="ticket-inline-error" role="alert">
+            <UIcon name="i-lucide-circle-alert" /> {{ detailError }}
+            <button class="outline-button" type="button" :disabled="isDetailLoading || !!retrySeconds.read" @click="loadDetail">{{ t('accountSupport.tryAgain') }}</button>
+          </div>
+          <p v-if="closeError || historyError" class="ticket-inline-error" role="alert">{{ closeError || historyError }}</p>
+          <p v-if="retrySeconds.close" class="ticket-inline-error" role="status">{{ t('accountSupport.retryAfter', { seconds: retrySeconds.close }) }}</p>
           <div class="ticket-conversation">
-            <button v-if="canLoadEarlierMessages" class="load-earlier-button" type="button" :disabled="isLoadingEarlierMessages" @click="loadEarlierMessages"><UIcon :name="isLoadingEarlierMessages ? 'i-lucide-loader-circle' : 'i-lucide-history'" :class="{ 'is-spinning': isLoadingEarlierMessages }" /> {{ isLoadingEarlierMessages ? t('accountSupport.loading') : t('accountSupport.loadEarlier') }}</button>
-            <article v-for="message in ticketTimeline" :key="message.key" class="ticket-message" :class="message.sender_type === 'ADMIN' ? 'from-support' : 'from-customer'">
+            <p v-if="attachmentError" class="ticket-inline-error" role="alert">{{ attachmentError }}</p>
+            <button v-if="canLoadEarlierMessages" class="load-earlier-button" type="button" :disabled="isLoadingEarlierMessages || isDetailLoading || !!retrySeconds.read" @click="loadEarlierMessages"><UIcon :name="isLoadingEarlierMessages ? 'i-lucide-loader-circle' : 'i-lucide-history'" :class="{ 'is-spinning': isLoadingEarlierMessages }" /> {{ isLoadingEarlierMessages ? t('accountSupport.loading') : t('accountSupport.loadEarlier') }}</button>
+            <article v-for="message in ticketTimeline" :key="message.id" class="ticket-message" :class="message.sender_type === 'ADMIN' ? 'from-support' : 'from-customer'">
               <div class="ticket-message-meta"><span>{{ message.sender_type === 'ADMIN' ? t('accountSupport.supportSender') : message.id === 0 ? t('accountSupport.openedByYou') : t('accountSupport.you') }}</span><time :datetime="message.created_at || undefined">{{ formatDate(message.created_at, 'long') }}</time></div>
               <p v-if="message.content">{{ message.content }}</p>
-              <ul v-if="message.attachments.length" class="ticket-attachments"><li v-for="attachment in message.attachments" :key="attachment.id"><a :href="attachment.download_url" target="_blank" rel="noopener noreferrer"><UIcon name="i-lucide-paperclip" /><span>{{ attachment.file_name }}</span><small>{{ formatBytes(attachment.size_bytes) }}</small><UIcon name="i-lucide-arrow-up-right" /></a></li></ul>
+              <ul v-if="message.attachments.length" class="ticket-attachments">
+                <li v-for="attachment in message.attachments" :key="attachment.id">
+                  <button type="button" :aria-label="t('accountSupport.downloadAttachment', { name: attachment.file_name })" :disabled="downloadingAttachmentIds.has(attachment.id) || !!retrySeconds.read" @click="downloadAttachment(ticketDetail.id, attachment)">
+                    <UIcon name="i-lucide-paperclip" /><span>{{ attachment.file_name }}</span><small>{{ formatBytes(attachment.size_bytes) }}</small>
+                    <UIcon :name="downloadingAttachmentIds.has(attachment.id) ? 'i-lucide-loader-circle' : 'i-lucide-download'" :class="{ 'is-spinning': downloadingAttachmentIds.has(attachment.id) }" />
+                  </button>
+                </li>
+              </ul>
             </article>
           </div>
           <div v-if="selectedTicketIsClosed" class="ticket-closed-note"><UIcon name="i-lucide-circle-check-big" /><div><strong>{{ t('accountSupport.closedTitle') }}</strong><span>{{ t('accountSupport.closedCopy') }}</span></div></div>
           <form v-else class="ticket-composer" @submit.prevent="sendMessage">
             <label class="ticket-composer-label" for="ticket-reply">{{ t('accountSupport.replyLabel') }}</label>
-            <textarea id="ticket-reply" v-model="messageDraft" rows="4" maxlength="5000" :placeholder="t('accountSupport.replyPlaceholder')" :disabled="isSendingMessage" />
-            <div class="ticket-composer-bottom"><div><input ref="messageFileInput" class="visually-hidden" type="file" multiple @change="onMessageFilesChange"><button class="attach-button" type="button" :disabled="isSendingMessage" @click="messageFileInput?.click()"><UIcon name="i-lucide-paperclip" /> {{ t('accountSupport.attachFiles') }}</button><span>{{ messageDraft.trim().length }}/5000</span></div><button class="store-button" type="submit" :disabled="isSendingMessage || (!messageDraft.trim() && !messageFiles.length)"><UIcon :name="isSendingMessage ? 'i-lucide-loader-circle' : 'i-lucide-send'" :class="{ 'is-spinning': isSendingMessage }" /> {{ isSendingMessage ? t('accountSupport.sending') : t('accountSupport.sendReply') }}</button></div>
-            <ul v-if="messageFiles.length" class="ticket-file-queue"><li v-for="(file, index) in messageFiles" :key="`${file.name}-${file.lastModified}-${index}`"><UIcon name="i-lucide-file" /><span>{{ file.name }}</span><small>{{ formatBytes(file.size) }}</small><button type="button" :disabled="isSendingMessage" :aria-label="t('accountSupport.removeFile', { name: file.name })" @click="removeMessageFile(index)"><UIcon name="i-lucide-x" /></button></li></ul>
+            <textarea id="ticket-reply" v-model="messageDraft" rows="4" maxlength="5000" :placeholder="t('accountSupport.replyPlaceholder')" :disabled="ticketActionsDisabled" />
+            <div class="ticket-composer-bottom"><div><input ref="messageFileInput" class="visually-hidden" type="file" multiple :accept="supportTicketAttachmentAccept" :disabled="ticketActionsDisabled" @change="onMessageFilesChange"><button class="attach-button" type="button" :disabled="ticketActionsDisabled" @click="messageFileInput?.click()"><UIcon name="i-lucide-paperclip" /> {{ t('accountSupport.attachFiles') }}</button><span>{{ messageDraft.trim().length }}/5000</span></div><button class="store-button" type="submit" :disabled="ticketActionsDisabled || !!retrySeconds.reply || (!messageDraft.trim() && !messageFiles.length)"><UIcon :name="isSendingMessage ? 'i-lucide-loader-circle' : 'i-lucide-send'" :class="{ 'is-spinning': isSendingMessage }" /> {{ isSendingMessage ? t('accountSupport.sending') : t('accountSupport.sendReply') }}</button></div>
+            <ul v-if="messageFiles.length" class="ticket-file-queue"><li v-for="(file, index) in messageFiles" :key="`${file.name}-${file.lastModified}-${index}`"><UIcon name="i-lucide-file" /><span>{{ file.name }}</span><small>{{ formatBytes(file.size) }}</small><button type="button" :disabled="ticketActionsDisabled" :aria-label="t('accountSupport.removeFile', { name: file.name })" @click="removeMessageFile(index)"><UIcon name="i-lucide-x" /></button></li></ul>
+            <p class="support-attachment-hint">{{ t('accountSupport.attachmentFormats') }}</p>
+            <p v-if="retrySeconds.reply" role="status">{{ t('accountSupport.retryAfter', { seconds: retrySeconds.reply }) }}</p>
             <p v-if="messageError" class="ticket-form-error" role="alert"><UIcon name="i-lucide-circle-alert" /> {{ messageError }}</p>
           </form>
         </template>
       </section>
-      <nav v-if="tickets.length && totalPages > 1" class="tickets-pagination" :aria-label="t('accountSupport.pagination')"><button type="button" :disabled="page <= 1" @click="changePage(page - 1)"><UIcon name="i-lucide-arrow-left" /> {{ t('accountSupport.newer') }}</button><span>{{ t('accountSupport.page', { page: pageLabel }) }}</span><button type="button" :disabled="page >= totalPages" @click="changePage(page + 1)">{{ t('accountSupport.older') }} <UIcon name="i-lucide-arrow-right" /></button></nav>
+      <nav v-if="tickets.length && totalPages > 1" class="tickets-pagination" :aria-label="t('accountSupport.pagination')"><button type="button" :disabled="page <= 1 || !!retrySeconds.read" @click="changePage(page - 1)"><UIcon name="i-lucide-arrow-left" /> {{ t('accountSupport.newer') }}</button><span>{{ t('accountSupport.page', { page: pageLabel }) }}</span><button type="button" :disabled="page >= totalPages || !!retrySeconds.read" @click="changePage(page + 1)">{{ t('accountSupport.older') }} <UIcon name="i-lucide-arrow-right" /></button></nav>
     </template>
   </CustomerAccountShell>
 </template>
 
 <style scoped>
+
+.support-order-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px 12px; }
+.support-order-picker > small { grid-column: 1 / -1; }
+.support-attachment-hint { margin: 10px 0 0; color: var(--store-muted); font-size: 11px; }
+#support-ticket-detail { scroll-margin-top: 100px; }
+@media (max-width: 460px) {
+  .support-order-picker { grid-template-columns: minmax(0, 1fr); }
+  .support-order-picker button { justify-self: start; }
+}
 .tickets-loading { display: grid; gap: 13px; }
 .tickets-loading-toolbar, .tickets-loading-card, .ticket-detail-loading-line, .ticket-detail-loading-message { position: relative; overflow: hidden; background: #eee9e5; }
 .tickets-loading-toolbar { min-height: 144px; }
@@ -606,8 +277,10 @@ onMounted(async () => {
 
 <style scoped>
 .ticket-attachments, .ticket-file-queue { display: grid; gap: 7px; margin: 12px 0 0; padding: 0; list-style: none; }
-.ticket-attachments a, .ticket-file-queue li { display: grid; grid-template-columns: 15px minmax(0, 1fr) auto 15px; align-items: center; gap: 7px; min-height: 31px; padding: 0 8px; color: var(--store-ink); border: 1px solid rgba(36,29,33,.12); background: rgba(255,255,255,.55); font-size: 10px; text-decoration: none; }
-.ticket-attachments a:hover { border-color: var(--store-wine); color: var(--store-wine); }
+.ticket-attachments button, .ticket-file-queue li { display: grid; grid-template-columns: 15px minmax(0, 1fr) auto 15px; align-items: center; gap: 7px; min-height: 31px; padding: 0 8px; color: var(--store-ink); border: 1px solid rgba(36,29,33,.12); background: rgba(255,255,255,.55); font-size: 10px; }
+.ticket-attachments button { width: 100%; text-align: left; cursor: pointer; }
+.ticket-attachments button:enabled:hover { border-color: var(--store-wine); color: var(--store-wine); }
+.ticket-attachments button:disabled { cursor: default; opacity: .65; }
 .ticket-attachments .iconify, .ticket-file-queue .iconify { width: 13px; height: 13px; }
 .ticket-attachments span, .ticket-file-queue span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ticket-attachments small, .ticket-file-queue small { color: var(--store-muted); font-family: 'DM Mono', monospace; font-size: 8px; }

@@ -12,10 +12,11 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.authentication.LoginTokenAuthentication
 import top.foxball.shopmall.config.PasswordResetProperties
+import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.handler.EmailSendFailedException
 import top.foxball.shopmall.handler.PasswordResetTokenInvalidException
-import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.PasswordResetService
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -32,6 +33,7 @@ class PasswordResetServiceImpl(
     private val redis: StringRedisTemplate,
     private val properties: PasswordResetProperties,
     @Value("\${spring.mail.username:}") private val mailUsername: String,
+    private val adminAccess: AdminAccessService,
 ) : PasswordResetService {
 
     private val emailTemplate = ClassPathResource("templates/mail/password-reset.html")
@@ -40,8 +42,17 @@ class PasswordResetServiceImpl(
         .use { it.readText() }
 
     override fun requestReset(email: String) {
-        val user = userRepository.findByEmail(email.trim().lowercase()) ?: return
+        val normalizedEmail = email.trim().lowercase()
+        val user = userRepository.findByEmail(normalizedEmail) ?: return
+        if (adminAccess.isSupportAccount(user)) return
         val userId = user.id ?: return
+        val tokenOwner = if (adminAccess.databaseEnabled) {
+            val version = adminAccess.currentAuthorizationVersion(userId) ?: return
+            // 版本先于账号复核读取。复核后提交的账号变更会通过版本使这张票据失效。
+            val current = userRepository.findById(userId).orElse(null) ?: return
+            if (current.email != normalizedEmail || adminAccess.sessionRole(current) !in RESETTABLE_ROLES) return
+            "$userId:$version"
+        } else userId.toString()
         val lockKey = "$KEY_PREFIX_LOCK$userId"
         val acquired = redis.opsForValue().setIfAbsent(
             lockKey,
@@ -62,7 +73,7 @@ class PasswordResetServiceImpl(
         }
 
         try {
-            redis.execute(issueScript, issueKeys, tokenDigest, userId.toString(), ttlMillis)
+            redis.execute(issueScript, issueKeys, tokenDigest, tokenOwner, ttlMillis)
             sendMail(user.email, token)
         } catch (ex: Exception) {
             redis.execute(cleanupScript, listOf(userKey, tokenKey), tokenDigest)
@@ -80,21 +91,32 @@ class PasswordResetServiceImpl(
 
         val tokenDigest = digest(normalizedToken)
         val tokenKey = "$KEY_PREFIX_TOKEN$tokenDigest"
-        val userIdValue = redis.opsForValue().get(tokenKey) ?: throw PasswordResetTokenInvalidException()
-        val userId = userIdValue.toLongOrNull() ?: throw PasswordResetTokenInvalidException()
-        val user = userRepository.findById(userId).orElse(null)
+        val tokenOwner = redis.opsForValue().get(tokenKey) ?: throw PasswordResetTokenInvalidException()
+        val userId = tokenOwner.substringBefore(':').toLongOrNull() ?: throw PasswordResetTokenInvalidException()
+        val user = userRepository.findByIdForUpdate(userId)
             ?: throw PasswordResetTokenInvalidException()
-        if (!user.enabled || user.status != Status.ACTIVE) {
+        if (!user.enabled || user.status != Status.ACTIVE || adminAccess.isSupportAccount(user)) {
             throw PasswordResetTokenInvalidException()
         }
-        val userKey = "$KEY_PREFIX_USER$userId"
-        val consumedUserId = redis.execute(consumeScript, listOf(tokenKey, userKey), tokenDigest)
-            ?: throw PasswordResetTokenInvalidException()
-        if (consumedUserId != userId) throw PasswordResetTokenInvalidException()
+        val expectedOwner = if (adminAccess.databaseEnabled) {
+            val version = adminAccess.currentAuthorizationVersion(userId) ?: throw PasswordResetTokenInvalidException()
+            "$userId:$version"
+        } else userId.toString()
+        if (tokenOwner != expectedOwner) throw PasswordResetTokenInvalidException()
 
-        user.password = requireNotNull(passwordEncoder.encode(newPassword)) { "密码编码失败" }
-        userRepository.save(user)
-        loginTokenAuthentication.revokeAll(userId)
+        val newHash = requireNotNull(passwordEncoder.encode(newPassword)) { "密码编码失败" }
+        val userKey = "$KEY_PREFIX_USER$userId"
+        val consumed = redis.execute(consumeScript, listOf(tokenKey, userKey), tokenDigest, expectedOwner)
+        if (consumed != 1L) throw PasswordResetTokenInvalidException()
+
+        user.password = newHash
+        if (adminAccess.databaseEnabled) {
+            userRepository.saveAndFlush(user)
+            adminAccess.advanceAuthorizationVersion(userId)
+        } else {
+            userRepository.save(user)
+            loginTokenAuthentication.revokeAll(userId)
+        }
     }
 
     private fun sendMail(to: String, token: String) {
@@ -128,6 +150,7 @@ class PasswordResetServiceImpl(
         const val KEY_PREFIX_TOKEN = "auth:password-reset:token:"
         const val KEY_PREFIX_USER = "auth:password-reset:user:"
         const val KEY_PREFIX_LOCK = "auth:password-reset:lock:"
+        val RESETTABLE_ROLES = setOf("CUSTOMER", "ADMIN")
         val secureRandom = SecureRandom()
         val log = LoggerFactory.getLogger(PasswordResetServiceImpl::class.java)
 
@@ -162,13 +185,12 @@ class PasswordResetServiceImpl(
         val consumeScript = DefaultRedisScript<Long>().apply {
             setScriptText(
                 """
-                local user_id = redis.call('GET', KEYS[1])
-                if not user_id or redis.call('GET', KEYS[2]) ~= ARGV[1] then
+                if redis.call('GET', KEYS[1]) ~= ARGV[2] or redis.call('GET', KEYS[2]) ~= ARGV[1] then
                     return nil
                 end
                 redis.call('DEL', KEYS[1])
                 redis.call('DEL', KEYS[2])
-                return tonumber(user_id)
+                return 1
                 """.trimIndent(),
             )
             resultType = Long::class.java

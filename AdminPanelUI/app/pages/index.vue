@@ -327,7 +327,11 @@ onMounted(() => {
                 <span><Truck :size="16" />履约中运单</span>
                 <strong>{{ formatNumber(shipmentInProgress) }}</strong>
               </button>
-              <button class="operation-row" type="button" @click="navigateTo('/support-tickets')">
+              <button
+                class="operation-row"
+                type="button"
+                @click="navigateTo({ path: '/support-tickets', query: { active_only: '1' } })"
+              >
                 <span><LifeBuoy :size="16" />待处理工单</span>
                 <strong>{{ formatNumber(pendingTickets) }}</strong>
               </button>

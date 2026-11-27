@@ -5,6 +5,7 @@ import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 data class AdminUserQuery(
     val page: Int = 0,
@@ -58,10 +59,51 @@ data class BatchUpdateAdminUsersCommand(
     val marketingConsent: Boolean? = null,
 )
 
+data class AdminUserDetails(
+    val user: User,
+    val authVersion: Long? = null,
+    val activeTicketCount: Long = 0,
+    val lastSupportRoleChange: LastSupportRoleChange? = null,
+)
+
+data class LastSupportRoleChange(
+    val actorId: Long,
+    val previousRole: Role,
+    val role: Role,
+    val changedAt: LocalDateTime,
+    val reason: String?,
+    val releasedTicketCount: Int,
+)
+
+data class SupportAccountChange(
+    val userId: Long,
+    val role: Role,
+    val enabled: Boolean,
+    val status: Status,
+    val authVersion: Long,
+    val changedAt: LocalDateTime?,
+    val releasedTicketCount: Int,
+)
+
 interface AdminUserService {
     fun list(adminId: Long, query: AdminUserQuery): Page<User>
 
-    fun get(adminId: Long, userId: Long): User?
+    fun get(adminId: Long, userId: Long): AdminUserDetails?
+
+    fun changeSupportRole(
+        adminId: Long,
+        userId: Long,
+        enabled: Boolean,
+        expectedAuthVersion: Long,
+        reason: String?,
+    ): SupportAccountChange
+
+    fun changeSupportAvailability(
+        adminId: Long,
+        userId: Long,
+        enabled: Boolean,
+        expectedAuthVersion: Long,
+    ): SupportAccountChange
 
     fun create(adminId: Long, command: CreateAdminUserCommand): User
 

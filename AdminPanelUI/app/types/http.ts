@@ -20,10 +20,11 @@ export interface LoginResponse {
     user_info: UserInfo;
 }
 
-export type UserRole = "CUSTOMER" | "ADMIN";
+export type AdminSessionRole = "ADMIN" | "SUPPORT";
+export type UserRole = "CUSTOMER" | AdminSessionRole;
 
 export interface UserInfo {
-    /** 登录响应中的 user_id；管理员会话接口也以 id 返回。 */
+    /** 登录响应中的 user_id；后台自身会话接口也以 id 返回。 */
     id?: number;
     username: string;
     email: string;
@@ -37,4 +38,5 @@ export interface UserInfo {
 
 export interface AdminSession extends UserInfo {
     id: number;
+    role: AdminSessionRole;
 }

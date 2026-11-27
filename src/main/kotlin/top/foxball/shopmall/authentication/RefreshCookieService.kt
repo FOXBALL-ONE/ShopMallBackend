@@ -1,6 +1,7 @@
 package top.foxball.shopmall.authentication
 
 import jakarta.servlet.http.HttpServletResponse
+import jakarta.servlet.http.HttpServletRequest
 import org.springframework.http.HttpHeaders
 import org.springframework.http.ResponseCookie
 import org.springframework.stereotype.Component
@@ -26,28 +27,37 @@ class RefreshCookieService(
 ) {
 
     /** 登录/续期成功时写入 refresh cookie；maxAge = refresh ttl。 */
-    fun attachRefresh(response: HttpServletResponse, jwt: String) {
-        val cookie = ResponseCookie.from(properties.refresh.cookie.name, jwt)
-            .httpOnly(properties.refresh.cookie.httpOnly)
-            .secure(properties.refresh.cookie.secure)
-            .sameSite(properties.refresh.cookie.sameSite)   // Lax / Strict / None
-            .path(properties.refresh.cookie.path)            // /api/auth
-            .domain(properties.refresh.cookie.domain.ifEmpty { null })  // 留空=不写 domain
-            .maxAge(Duration.ofSeconds(properties.refresh.ttlSeconds))
+    fun attachRefresh(response: HttpServletResponse, jwt: String, adminSession: Boolean = false) {
+        writeRefreshCookie(response, jwt, Duration.ofSeconds(properties.refresh.ttlSeconds), adminSession)
+    }
+
+    /** 登出时清 cookie：value 置空、maxAge=0。 */
+    fun clear(response: HttpServletResponse, adminSession: Boolean = false) {
+        writeRefreshCookie(response, "", Duration.ZERO, adminSession)
+    }
+
+    fun readAdminRefresh(request: HttpServletRequest): String? =
+        request.cookies?.firstOrNull { it.name == ADMIN_COOKIE }?.value?.takeIf { it.isNotBlank() }
+
+    private fun writeRefreshCookie(
+        response: HttpServletResponse,
+        jwt: String,
+        maxAge: Duration,
+        adminSession: Boolean,
+    ) {
+        val config = properties.refresh.cookie
+        val cookie = ResponseCookie.from(if (adminSession) ADMIN_COOKIE else config.name, jwt)
+            .httpOnly(adminSession || config.httpOnly)
+            .secure(config.secure)
+            .sameSite(config.sameSite)
+            .path(if (adminSession) "/admin/api/session" else config.path)
+            .domain(if (adminSession) null else config.domain.ifEmpty { null })
+            .maxAge(maxAge)
             .build()
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString())
     }
 
-    /** 登出时清 cookie：value 置空、maxAge=0。 */
-    fun clear(response: HttpServletResponse) {
-        val cookie = ResponseCookie.from(properties.refresh.cookie.name, "")
-            .httpOnly(properties.refresh.cookie.httpOnly)
-            .secure(properties.refresh.cookie.secure)
-            .sameSite(properties.refresh.cookie.sameSite)
-            .path(properties.refresh.cookie.path)
-            .domain(properties.refresh.cookie.domain.ifEmpty { null })
-            .maxAge(Duration.ZERO)
-            .build()
-        response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString())
+    private companion object {
+        const val ADMIN_COOKIE = "admin_refresh_token"
     }
 }

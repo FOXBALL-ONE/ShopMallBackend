@@ -1,7 +1,18 @@
 export type SupportServiceType = "PRE_SALES" | "AFTER_SALES";
 export type SupportTicketPriority = "LOW" | "MEDIUM" | "HIGH";
 export type SupportTicketStatus = "OPEN" | "IN_PROGRESS" | "RESOLVED" | "CLOSED";
-export type SupportTicketMessageSender = "CUSTOMER" | "ADMIN";
+export type SupportTicketMessageSender = "CUSTOMER" | "ADMIN" | "SUPPORT";
+export type SupportTicketAssignmentFilter = "MINE" | "UNASSIGNED" | "CLAIMABLE";
+
+export interface SupportTicketActor {
+    id: number;
+    role: "ADMIN" | "SUPPORT";
+}
+
+export interface SupportTicketAssignee {
+    id: number;
+    username: string;
+}
 
 export interface SupportTicketListQuery {
     page: number;
@@ -11,6 +22,8 @@ export interface SupportTicketListQuery {
     priority?: SupportTicketPriority;
     customer_username?: string;
     order_no?: string;
+    active_only?: true;
+    assignment?: SupportTicketAssignmentFilter;
 }
 
 export interface SupportTicketListItem {
@@ -43,7 +56,7 @@ export interface SupportTicketAttachment {
     content_type: string | null;
     size_bytes: number;
     download_url: string;
-    download_expires_at: string;
+    download_expires_at?: string | null;
 }
 
 export interface SupportTicketMessage {
@@ -62,6 +75,7 @@ export interface SupportTicketMessageResponse extends SupportTicketMessage {
 
 export interface SupportTicketDetail {
     id: number;
+    version: number;
     customer_id: number;
     customer_username: string;
     service_type: SupportServiceType;
@@ -80,15 +94,24 @@ export interface SupportTicketDetail {
     updated_at: string | null;
     messages: SupportTicketMessage[];
     message_pagination: {
-        count: number;
         total: number;
+        has_more: boolean;
     };
 }
 
 export type SupportTicketUpdateResponse = Omit<SupportTicketDetail, "messages" | "message_pagination">;
 
 export interface UpdateSupportTicketPayload {
+    version: number;
     status?: SupportTicketStatus;
     priority?: SupportTicketPriority;
-    reply?: string;
 }
+
+export interface AssignSupportTicketPayload {
+    version: number;
+    assignee_id: number;
+}
+
+export type SupportTicketAssignmentResponse = Pick<
+    SupportTicketDetail, "id" | "version" | "handled_by" | "handled_by_username"
+>;

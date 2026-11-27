@@ -8,9 +8,6 @@ import java.nio.file.Path
 import java.time.LocalDateTime
 import java.util.UUID
 
-/** 已完成工单领域授权后签发的短期 bearer 下载链接范围，不包含上传者标识。 */
-const val SUPPORT_TICKET_DOWNLOAD_SCOPE = "support-ticket"
-
 /** 前端可展示的文件元数据，以及当前响应时新签发的下载链接。 */
 data class FileDetails(
     val file: StoredFile,
@@ -19,7 +16,7 @@ data class FileDetails(
     val scope: String,
 )
 
-/** 已完成签名和归属校验、可由控制器输出的本地文件内容描述。 */
+/** 已完成下载授权、可由控制器输出的本地文件内容描述。 */
 data class DownloadableFile(
     val path: Path,
     val originalFilename: String,
@@ -36,6 +33,9 @@ interface FileService {
     /** 保存一份或多份上传文件，并返回带短期链接的元数据。 */
     fun upload(ownerId: Long, files: List<MultipartFile>): List<FileDetails>
 
+    /** 保存由工单消息绑定的附件，仅返回文件元数据。 */
+    fun uploadTicketAttachments(ownerId: Long, files: List<MultipartFile>): List<StoredFile>
+
     /** 列出当前用户的文件，并为每项重新签发链接。 */
     fun list(ownerId: Long, pageable: Pageable): Page<FileDetails>
 
@@ -46,8 +46,8 @@ interface FileService {
         scope: String? = null,
     ): List<FileDetails>
 
-    /** 为已完成工单领域授权的附件签发不含上传者标识的短期下载链接。 */
-    fun createSupportTicketDownloadLinks(files: Collection<StoredFile>): List<FileDetails>
+    /** 打开已经由所属业务校验读取权限的文件。 */
+    fun openAuthorizedFile(file: StoredFile): DownloadableFile
 
     /** 校验文件、scope、到期时间与 HMAC 签名后打开本地文件。 */
     fun openSignedDownload(
