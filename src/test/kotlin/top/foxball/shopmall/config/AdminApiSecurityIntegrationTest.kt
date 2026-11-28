@@ -133,6 +133,21 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `anonymous customer can read the checkout shipping policy`() {
+        mockMvc.perform(get("/api/shipping/policy"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.eligible_destinations[0]").value("US"))
+            .andExpect(jsonPath("$.data.missing_destinations[0]").value("CA"))
+            .andExpect(jsonPath("$.data.missing_destinations[8]").value("FR"))
+            .andExpect(jsonPath("$.data.policies.US.currency").value("USD"))
+            .andExpect(jsonPath("$.data.policies.US.method").value("standard"))
+            .andExpect(jsonPath("$.data.policies.US.fee").value(6.0))
+            .andExpect(jsonPath("$.data.policies.US.free_shipping_threshold").value(79.0))
+            .andExpect(jsonPath("$.data.policies.US.min_business_days").value(3))
+            .andExpect(jsonPath("$.data.policies.US.max_business_days").value(5))
+    }
+
+    @Test
     fun `anonymous customer can read product metadata`() {
         mockMvc.perform(get("/api/product-types"))
             .andExpect(status().isOk)
