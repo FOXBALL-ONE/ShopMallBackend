@@ -2,6 +2,8 @@
 import Components from 'unplugin-vue-components/vite'
 import {NaiveUiResolver} from 'unplugin-vue-components/resolvers'
 
+declare const process: { env: { PORT?: string } }
+
 export default defineNuxtConfig({
   ssr: true,
   compatibilityDate: '2025-07-15',
@@ -41,7 +43,7 @@ export default defineNuxtConfig({
     ],
   },
   devServer: {
-    port: 8088,
+    port: Number(process.env.PORT || 8088),
     host: '0.0.0.0'
   },
 })

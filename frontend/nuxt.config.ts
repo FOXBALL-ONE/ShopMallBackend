@@ -28,7 +28,7 @@ export default defineNuxtConfig({
     url: process.env.NUXT_PUBLIC_SITE_URL || process.env.STOREFRONT_BASE_URL || 'https://pelissa.com',
   },
   devServer: {
-    port: 8088,
+    port: Number(process.env.PORT || 8088),
     host: '0.0.0.0'
   },
   // dayjs-nuxt 的客户端插件在 Vite dev 下会因 `dayjs.min.js` 无 default 导出而

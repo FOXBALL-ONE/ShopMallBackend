@@ -41,7 +41,7 @@ onBeforeUnmount(() => sectionObserver?.disconnect())
 
 useHead(() => ({
   title: t(`${prefix.value}.seoTitle`),
-  titleTemplate: title => title,
+  titleTemplate: title => title ?? null,
   meta: [
     { name: 'description', content: t(`${prefix.value}.seoDescription`) },
   ],

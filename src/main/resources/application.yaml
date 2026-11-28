@@ -1,10 +1,10 @@
 spring:
   application:
     name: ShopMall
-  # 从项目根目录的 .env 加载环境变量（按 properties 格式解析；文件缺失时不报错）。
-  # .env 不提交到 git；真实 OS/Docker 环境变量优先级高于 .env（12-factor）。
+  # 默认读取启动工作目录的 .env，也可通过 SHOPMALL_ENV_FILE 指定 properties 文件路径。
+  # 文件可省略。系统环境变量优先于文件中的值。
   config:
-    import: "optional:file:.env[.properties]"
+    import: "optional:file:${SHOPMALL_ENV_FILE:.env}[.properties]"
   servlet:
     multipart:
       max-file-size: "${FILE_MAX_FILE_SIZE:100MB}"

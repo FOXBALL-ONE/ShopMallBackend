@@ -7,7 +7,7 @@ ShopMall 是一个包含客户商城、运营管理后台和 Kotlin/Spring Boot 
 - 后端：Kotlin、Spring Boot 4、Spring Security、Spring Data JPA/JDBC、PostgreSQL、Redis、Stripe
 - 客户端：Nuxt 4、Vue 3、Nuxt UI、Pinia
 - 管理端：Nuxt 4、Vue 3、Naive UI、ECharts
-- 构建与测试：Gradle、JUnit 5、Testcontainers、npm
+- 构建与测试：Gradle、JUnit 5、Testcontainers、pnpm
 
 ## 项目结构
 
@@ -15,7 +15,7 @@ ShopMall 是一个包含客户商城、运营管理后台和 Kotlin/Spring Boot 
 .
 ├── src/                         # Kotlin/Spring Boot API 与测试
 ├── frontend/                    # 客户商城（默认 http://localhost:8088）
-├── AdminPanelUI/                # 运营管理后台（Nuxt 默认端口 3000）
+├── AdminPanelUI/                # 运营管理后台（使用环境模板时监听 8089）
 ├── docs/                        # 业务模块设计文档
 ├── .env.example                 # 后端本地环境变量模板
 └── build.gradle.kts             # 后端构建配置
@@ -39,7 +39,7 @@ ShopMall 是一个包含客户商城、运营管理后台和 Kotlin/Spring Boot 
 - JDK 25
 - PostgreSQL 16+（或兼容版本）
 - Redis 7+
-- Node.js 22+ 与 npm
+- Node.js 24（24.15.0 或更新补丁）与 pnpm
 
 ### 1. 配置后端
 
@@ -56,7 +56,9 @@ Copy-Item .env.example .env
 - `JWT_REFRESH_COOKIE_SECURE=false`，以便浏览器在本地 HTTP 环境回传刷新 Cookie
 - 需要演示数据时设置 `PRODUCT_METADATA_INITIALIZATION_ENABLED=true` 和 `MOCK_DATA_ENABLED=true`
 
-完整变量说明见 [.env.example](.env.example)。`.env`、本地文件存储和日志目录已被 Git 忽略，不应提交真实密钥。
+完整变量说明见 [.env.example](.env.example)。`bootRun` 和 `java -jar` 从启动工作目录读取 `.env`，
+也可事先设置系统环境变量 `SHOPMALL_ENV_FILE` 指定绝对路径。文件使用 Java properties 格式，
+缺失时使用其他配置来源。系统环境变量优先于文件中的值。`.env`、本地文件存储和日志目录已被 Git 忽略。
 
 启动后端：
 
@@ -70,8 +72,9 @@ Copy-Item .env.example .env
 
 ```powershell
 Set-Location frontend
-npm install
-npm run dev
+Copy-Item .env.example .env
+pnpm install
+pnpm dev
 ```
 
 客户商城默认地址为 `http://localhost:8088`。使用 `NUXT_PUBLIC_API_BASE` 可覆盖 API 地址。
@@ -82,11 +85,21 @@ npm run dev
 
 ```powershell
 Set-Location AdminPanelUI
-npm install
-npm run dev
+Copy-Item .env.example .env
+pnpm install
+pnpm dev
 ```
 
-管理后台默认地址为 `http://localhost:3000`。可通过 `NUXT_PUBLIC_API_BASE` 和 `NUXT_PUBLIC_ADMIN_API_BASE` 分别覆盖公共 API 与管理员 API 地址。
+使用模板时，管理后台地址为 `http://localhost:8089`。可通过 `NUXT_PUBLIC_API_BASE` 和 `NUXT_PUBLIC_ADMIN_API_BASE` 分别覆盖公共 API 与管理员 API 地址。
+
+### 前端环境文件
+
+两个 Nuxt 应用各自读取目录下的 `.env`。`pnpm dev`、`pnpm build` 和 `pnpm preview` 由 Nuxt 加载，
+`pnpm start` 使用 Node.js 从各自目录加载 `.env` 并启动已构建的服务。文件可省略，
+系统环境变量优先于文件中的值。`NUXT_PUBLIC_` 配置可被浏览器读取。
+
+如果直接运行发布包，在解压目录放置 `.env` 后执行 `node --env-file-if-exists=.env server/index.mjs`。
+使用 Docker Compose 部署时，沿用各服务的 `env_file` 配置。
 
 ## 验证与构建
 
@@ -96,13 +109,13 @@ npm run dev
 
 # 客户商城生产构建与类型检查
 Set-Location frontend
-npm run build
-npx nuxt typecheck
+pnpm build
+pnpm exec nuxt typecheck
 
 # 管理后台生产构建与类型检查
 Set-Location ..\AdminPanelUI
-npm run build
-npm run typecheck
+pnpm build
+pnpm typecheck
 ```
 
 应用探活端点：
