@@ -80,10 +80,10 @@ const orderStatusRows = computed(() => {
   if (!orders) return []
   return [
     { label: '待支付', value: orders.pending_payment, color: '#d97706' },
-    { label: '待发货', value: orders.paid, color: '#2563eb' },
+    { label: '已付款', value: orders.paid, color: '#2563eb' },
     { label: '已发货', value: orders.shipped, color: '#0891b2' },
     { label: '已送达', value: orders.delivered, color: '#0f9f6e' },
-    { label: '已完成', value: orders.completed, color: '#16a34a' },
+    { label: '已结单', value: orders.completed, color: '#16a34a' },
     { label: '已取消', value: orders.cancelled, color: '#71717a' },
   ]
 })
