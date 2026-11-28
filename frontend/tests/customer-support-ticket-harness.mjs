@@ -9,9 +9,10 @@ import { customerRequestDetails } from '../app/composables/useCustomerAccountApi
 const require = createRequire(import.meta.url)
 const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc')
 
-export const customerSupportTicketPages = ['pages/account/support-tickets.vue', 'pages/other/account/support-tickets.vue']
+export const customerSupportTicketPages = ['pages/account/support-tickets.vue', '../../back/app/pages/account/support-tickets.vue']
 
 export function setupCustomerSupportTicketPage(file, overrides = {}) {
+  const appDirectory = new URL(file.startsWith('pages/') ? '../app/' : '../../back/app/', import.meta.url)
   const mounted = []
   const userId = vue.ref(7)
   const accessToken = vue.ref(overrides.accessToken ?? 'test-token')
@@ -55,7 +56,7 @@ export function setupCustomerSupportTicketPage(file, overrides = {}) {
     const { createFetch } = createRequire(require.resolve('nuxt/package.json'))('ofetch')
     imports.ofetch = { createFetch: options => createFetch({ ...options, fetch: overrides.fetch }) }
   }
-  function load(path, source = readFileSync(new URL(`../app/${path}`, import.meta.url), 'utf8')) {
+  function load(path, source = readFileSync(new URL(path, appDirectory), 'utf8')) {
     const module = { exports: {} }
     const output = ts.transpileModule(source.replaceAll('import.meta.client', 'true').replaceAll('import.meta.server', 'false'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },

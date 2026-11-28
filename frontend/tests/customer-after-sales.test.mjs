@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
+import { customerSupportTicketPages, setupCustomerSupportTicketPage } from './customer-support-ticket-harness.mjs'
 
 const require = createRequire(import.meta.url)
 const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc')
@@ -48,15 +49,62 @@ test('order detail keeps its after-sales link tied to the current order', () => 
   assert.match(link, /path: '\/account\/support-tickets', query: \{ create: '1', order_no: orderNo \}/)
 })
 
-test('after-sales deep links open the order form and require a customer-owned order', () => {
-  const support = assertCompilesAsVuePage('app/pages/account/support-tickets.vue')
+test('after-sales support still requires a customer-owned order selection', async t => {
   const service = readProjectFile('../src/main/kotlin/top/foxball/shopmall/service/impl/SupportTicketServiceImpl.kt')
+  assert.match(service, /findByOrderNoAndCustomerId\(it, customerId\)/)
+  assert.match(service, /只能关联自己的订单/)
 
-  assert.match(support, /route\.query\.create/)
-  assert.match(support, /route\.query\.order_no/)
-  assert.match(support, /ticketForm\.serviceType = 'AFTER_SALES'/)
-  assert.match(support, /ticketForm\.orderNo = orderNo/)
-  assert.match(service, /findByOrderNoAndCustomerId\(it, customerId\)[\s\S]*?order\.customerId != customerId[\s\S]*?throw ForbiddenException/)
+  for (const file of customerSupportTicketPages) {
+    await t.test(file, async t => {
+      const lookups = []
+      const submissions = []
+      const { page, mount, stop } = setupCustomerSupportTicketPage(file, {
+        query: { create: '1', order_no: '  OTHER-CUSTOMER-ORDER  ' },
+        accountApi: {
+          getOrder: async orderNo => {
+            lookups.push(orderNo)
+            if (orderNo !== 'OWNED-ORDER') throw { statusCode: 404 }
+            return { order_no: orderNo }
+          },
+        },
+        ticketApi: {
+          createTicket: async input => {
+            submissions.push({ ...input })
+            return { id: 17 }
+          },
+          getTicket: async id => ({ id, status: 'OPEN', messages: [], message_pagination: { count: 1, total: 0 } }),
+        },
+      })
+      t.after(stop)
+      await mount()
+
+      assert.equal(page.ticketForm.serviceType, 'AFTER_SALES')
+      assert.equal(page.ticketForm.orderNo, 'OTHER-CUSTOMER-ORDER')
+      assert.ok(page.availableOrderOptions.value.includes('OTHER-CUSTOMER-ORDER'))
+      page.ticketForm.subject = 'Order support'
+      page.ticketForm.content = 'Order details'
+      await page.createTicket()
+      assert.equal(submissions.length, 0)
+      assert.equal(page.createError.value, 'accountSupport.errors.orderUnverified')
+
+      page.ticketForm.orderNo = ''
+      await page.createTicket()
+      assert.equal(submissions.length, 0)
+      assert.equal(page.createError.value, 'accountSupport.errors.orderRequired')
+
+      page.orderSearch.value = 'OWNED-ORDER'
+      await page.searchOrder()
+      assert.deepEqual(lookups, ['OTHER-CUSTOMER-ORDER', 'OWNED-ORDER'])
+      assert.equal(page.ticketForm.orderNo, 'OWNED-ORDER')
+      await page.createTicket()
+      assert.deepEqual(submissions, [{
+        service_type: 'AFTER_SALES', priority: 'LOW', order_no: 'OWNED-ORDER',
+        subject: 'Order support', content: 'Order details',
+      }])
+      assert.equal(page.selectedTicketId.value, 17)
+      assert.equal(page.ticketDetail.value.id, 17)
+    })
+  }
 })
 
 test('all storefront languages disclose the return window and item-condition terms', () => {

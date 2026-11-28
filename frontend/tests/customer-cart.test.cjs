@@ -7,9 +7,10 @@ const ts = require('typescript')
 const vue = require('vue')
 
 const app = path.resolve(__dirname, '../app')
+const backApp = path.resolve(__dirname, '../../back/app')
 
 function execute(file, globals = {}, imports = {}, probe = '', asyncSetup = false) {
-  let source = fs.readFileSync(path.join(app, file), 'utf8')
+  let source = fs.readFileSync(path.resolve(app, file), 'utf8')
   if (file.endsWith('.vue')) source = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   source = source.replaceAll('import.meta.server', 'false').replaceAll('import.meta.client', 'true')
   const module = { exports: {} }
@@ -96,7 +97,8 @@ function quoteFor(input, quoteId = `quote-${input.currency}`) {
   }
 }
 
-function harness(api, mobile = false) {
+function harness(api, mobile = false, appDirectory = app) {
+  const executeStorefront = (file, ...args) => execute(path.resolve(appDirectory, file), ...args)
   api = { quoteOrder: async input => quoteFor(input), ...api }
   const states = new Map()
   const nuxt = {}
@@ -126,7 +128,7 @@ function harness(api, mobile = false) {
   }
   let sessionForCart = session
   const storage = new Map()
-  const checkoutSession = execute('composables/useOrderCheckoutSession.ts', {
+  const checkoutSession = executeStorefront('composables/useOrderCheckoutSession.ts', {
     ...globals,
     sessionStorage: {
       getItem: key => storage.get(key) ?? null,
@@ -135,7 +137,7 @@ function harness(api, mobile = false) {
     },
   }).useOrderCheckoutSession()
   globals.useOrderCheckoutSession = () => checkoutSession
-  const factory = execute('composables/useCustomerCart.ts', globals, {
+  const factory = executeStorefront('composables/useCustomerCart.ts', globals, {
     '~/utils/customer-display': display,
   })
   const cart = factory.useCustomerCart()
@@ -196,12 +198,12 @@ function harness(api, mobile = false) {
         '~/utils/customer-display': display,
         '~/utils/customer-payment': { ...browserPayment, isMobilePaymentDevice: () => mobile },
       }
-      const { useCustomerCheckout } = execute('composables/useCustomerCheckout.ts', checkoutGlobals, imports)
-      return execute(file, { ...checkoutGlobals, useCustomerCheckout }, imports, '\nexport { checkout as probe };').probe
+      const { useCustomerCheckout } = executeStorefront('composables/useCustomerCheckout.ts', checkoutGlobals, imports)
+      return executeStorefront(file, { ...checkoutGlobals, useCustomerCheckout }, imports, '\nexport { checkout as probe };').probe
     },
     async product(file, stock) {
       const product = { id: 1, name: 'Product', variants: [{ id: 11, sku: 'SKU-11', color: 'BLACK', size: null, warehouse_volume: stock, attributes: [] }] }
-      const page = await execute(file, {
+      const page = await executeStorefront(file, {
         ...globals,
         useRoute: () => ({ params: { id: '1' }, fullPath: '/product/1' }),
         useRouter: () => ({}),
@@ -217,13 +219,13 @@ function harness(api, mobile = false) {
         setTimeout: () => 0,
       }, {
         '~/composables/useCustomerAccountApi': accountApi,
-        '~/utils/catalog-images': execute('utils/catalog-images.ts'),
-        '~/utils/catalog-variants': execute('utils/catalog-variants.ts'),
+        '~/utils/catalog-images': executeStorefront('utils/catalog-images.ts'),
+        '~/utils/catalog-variants': executeStorefront('utils/catalog-variants.ts'),
       }, '\nexport const probe = { selectOption, quantity, maximumQuantity, canAddToCart, addButtonLabel, addToCart, addError };', true)
       return page.probe
     },
     cancelled(orderNo, file = 'pages/orders/[orderNo]/payment/cancelled.vue') {
-      return execute(file, {
+      return executeStorefront(file, {
         ...globals, definePageMeta() {}, useHead() {},
         useRoute: () => ({ params: { orderNo } }),
       }, {
@@ -454,7 +456,7 @@ test('a replayed terminal business rejection clears uncertainty and shows the re
   assert.equal(page.requestError.value, 'Verify your email to order.')
 })
 
-test('Stripe cancellation resumes the exact payable order', async () => {
+test('Stripe cancellation resumes the exact payable order on both storefronts', async () => {
   const order = payableOrder('returned-order')
   const orderReads = []
   const h = harness({
@@ -479,10 +481,26 @@ test('Stripe cancellation resumes the exact payable order', async () => {
   assert.deepEqual(h.redirects, ['https://checkout.stripe.com/c/pay/resumed'])
   assert.equal(h.checkoutSession.read().orderNo, 'unrelated-do-not-touch')
   assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+  const alternateH = harness({
+    getOrder: async orderNo => { orderReads.push(orderNo); return { ...order } },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/resumed' }),
+  }, false, backApp)
+  const alternateReturn = alternateH.cancelled(order.order_no)
+  await alternateReturn.loadPayment()
+  assert.equal(alternateReturn.paymentWindowOpen.value, true)
+  assert.equal(alternateReturn.checkoutTarget.value.path, '/checkout')
+  const alternateCheckout = alternateH.checkout(alternateReturn.checkoutTarget.value.query.order)
+  await alternateCheckout.loadCheckout()
+  assert.equal(alternateCheckout.canPay.value, true)
+  await alternateCheckout.openPaymentCheckout()
+  assert.deepEqual(alternateH.redirects, ['https://checkout.stripe.com/c/pay/resumed'])
+  assert.deepEqual(orderReads, ['returned-order', 'returned-order'])
 })
 
 test('product pages show sold out before selection and account for existing SKU quantities', async () => {
-  for (const file of ['pages/product/[id].vue']) {
+  const file = 'pages/product/[id].vue'
+  for (const appDirectory of [app, backApp]) {
     const server = cartData(1, [11])
     server.items[0].quantity = 98
     server.items[0].stock = 150
@@ -494,7 +512,7 @@ test('product pages show sold out before selection and account for existing SKU 
         server.items[0].quantity += quantity
         return structuredClone(server)
       },
-    })
+    }, false, appDirectory)
     const soldOut = await h.product(file, 0)
     assert.equal(soldOut.addButtonLabel.value, 'productDetail.soldOut')
     assert.equal(soldOut.canAddToCart.value, false)
