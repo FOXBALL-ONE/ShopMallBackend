@@ -136,6 +136,7 @@ export interface OrderDetail extends OrderOperationState {
     payment_reconcile_error?: string | null;
     items_subtotal: number | string;
     shipping_fee: number | string;
+    shipping_method?: string | null;
     tax_amount: number | string;
     discount_amount: number | string;
     total_amount: number | string;

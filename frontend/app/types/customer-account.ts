@@ -200,6 +200,7 @@ export interface CustomerOrder {
   payment_status: CustomerPaymentStatus
   items_subtotal: NullableNumber
   shipping_fee: NullableNumber
+  shipping_method?: string | null
   tax_amount: NullableNumber
   discount_amount: NullableNumber
   total_amount: NullableNumber
@@ -412,6 +413,37 @@ export interface CustomerShipment {
 
 export interface CustomerShipmentsResponse {
   list: CustomerShipment[]
+}
+
+export type CustomerReturnExchangeRequestType = 'RETURN' | 'EXCHANGE' | 'SIZE_EXCHANGE'
+
+export type CustomerReturnExchangeReasonCode =
+  | 'FIT'
+  | 'QUALITY'
+  | 'DAMAGED'
+  | 'WRONG_ITEM'
+  | 'PREFERENCE'
+  | 'OTHER'
+
+export type CustomerReturnExchangeResolution = 'REFUND' | 'REPLACEMENT' | 'STORE_CREDIT'
+
+export interface CustomerReturnExchangeInput {
+  request_type: CustomerReturnExchangeRequestType
+  contact_name: string
+  contact_email: string
+  reason_code: CustomerReturnExchangeReasonCode
+  reason_detail: string
+  item_ids: number[]
+  preferred_resolution: CustomerReturnExchangeResolution
+  exchange_size?: string
+  include_return_shipping?: boolean
+  agree_hygiene_policy: boolean
+}
+
+export interface CustomerReturnExchangeResponse {
+  request_no: string
+  status: 'SUBMITTED' | 'UNDER_REVIEW'
+  submitted_at: string
 }
 
 export interface CustomerSessionUser {

@@ -20,6 +20,8 @@ import type {
   CustomerProfileUpdateInput,
   CustomerProfileUpdateResponse,
   CustomerQuoteInput,
+  CustomerReturnExchangeInput,
+  CustomerReturnExchangeResponse,
   CustomerShipment,
   CustomerShipmentsResponse
 } from '~/types/customer-account'
@@ -228,6 +230,18 @@ export function useCustomerAccountApi() {
     trackShipment(carrier: string, trackingNo: string) {
       return http.get<CustomerShipment>(
         `/logistics/track/${encodeURIComponent(carrier)}/${encodeURIComponent(trackingNo)}`
+      )
+    },
+
+    postReturnExchangeRequest(
+      orderNo: string,
+      input: CustomerReturnExchangeInput,
+      idempotencyKey: string
+    ) {
+      return http.post<CustomerReturnExchangeResponse, CustomerReturnExchangeInput>(
+        `/orders/${encodeURIComponent(orderNo)}/return-exchange-requests`,
+        input,
+        { headers: { 'Idempotency-Key': idempotencyKey }, businessErrorStatuses: [403, 422] }
       )
     }
   }

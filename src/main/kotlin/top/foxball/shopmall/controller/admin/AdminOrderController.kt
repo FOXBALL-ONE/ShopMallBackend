@@ -205,6 +205,8 @@ class AdminOrderController(
             val itemsSubtotal: BigDecimal,
             @param:JsonProperty("shipping_fee")
             val shippingFee: BigDecimal,
+            @param:JsonProperty("shipping_method")
+            val shippingMethod: String,
             @param:JsonProperty("tax_amount")
             val taxAmount: BigDecimal,
             @param:JsonProperty("discount_amount")
@@ -301,6 +303,7 @@ class AdminOrderController(
             deletionBlockReason = details.capabilities.deletionBlockReason,
             itemsSubtotal = order.itemsSubtotal,
             shippingFee = order.shippingFee,
+            shippingMethod = "standard",
             taxAmount = order.taxAmount,
             discountAmount = order.discountAmount,
             totalAmount = order.totalAmount,
