@@ -205,11 +205,10 @@ class SecurityConfig(
 
     @Bean
     fun corsConfigurationSource(
-        @Value(
-            "\${shopmall.cors.allowed-origin-patterns:" +
-                "http://localhost:8088,http://127.0.0.1:8088,http://localhost:3000,http://127.0.0.1:3000}",
-        )
+        @Value("\${shopmall.cors.allowed-origin-patterns}")
         allowedOriginPatternList: List<String>,
+        @Value("\${shopmall.cors.allow-all-customer-origins:false}")
+        allowAllCustomerOrigins: Boolean,
     ): CorsConfigurationSource {
         val config = CorsConfiguration().apply {
             // origin 走回显：allowedOriginPatterns 支持带凭证，浏览器会收到具体 origin（而非字面 *）。
@@ -231,6 +230,15 @@ class SecurityConfig(
             maxAge = 3600
         }
         val source = UrlBasedCorsConfigurationSource()
+        if (allowAllCustomerOrigins) {
+            source.registerCorsConfiguration(
+                "/api/**",
+                CorsConfiguration(config).apply {
+                    allowedOriginPatterns = listOf("*")
+                    maxAge = 0
+                },
+            )
+        }
         source.registerCorsConfiguration("/**", config)
         return source
     }
