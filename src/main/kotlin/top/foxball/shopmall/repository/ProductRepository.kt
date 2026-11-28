@@ -39,7 +39,7 @@ interface ProductImageSummary {
     val productId: Long
     val imageUrl: String
     val altText: String?
-    val isPrimary: Boolean
+    val primary: Boolean
     val sortOrder: Int
 }
 
@@ -71,7 +71,7 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
 
     @Query(
         value = "select product_id as productId, image_url as imageUrl, alt_text as altText, " +
-            "is_primary as isPrimary, sort_order as sortOrder from products_images " +
+            "is_primary as \"primary\", sort_order as sortOrder from products_images " +
             "where product_id in :productIds order by product_id, sort_order",
         nativeQuery = true,
     )

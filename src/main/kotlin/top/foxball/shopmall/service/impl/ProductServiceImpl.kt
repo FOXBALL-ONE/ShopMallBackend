@@ -127,7 +127,7 @@ class ProductServiceImpl(
                 name = row.name,
                 status = row.status,
                 images = images[id].orEmpty().map { image ->
-                    ProductImage(image.imageUrl, image.altText, image.isPrimary)
+                    ProductImage(image.imageUrl, image.altText, image.primary)
                 },
                 videoUrl = row.videoUrl,
                 score = row.score,

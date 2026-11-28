@@ -146,7 +146,7 @@ class AdminProductServiceImpl(
                 status = row.status,
                 deletedAt = row.deletedAt,
                 images = images[id].orEmpty().map { image ->
-                    top.foxball.shopmall.entity.jdbc.ProductImage(image.imageUrl, image.altText, image.isPrimary)
+                    top.foxball.shopmall.entity.jdbc.ProductImage(image.imageUrl, image.altText, image.primary)
                 },
                 videoUrl = row.videoUrl,
                 score = row.score,

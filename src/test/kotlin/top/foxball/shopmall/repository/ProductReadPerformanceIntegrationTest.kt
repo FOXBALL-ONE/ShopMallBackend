@@ -56,6 +56,39 @@ class ProductReadPerformanceIntegrationTest @Autowired constructor(
 
     @Test
     @Transactional
+    fun `image summary preserves primary flag and image order`() {
+        val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
+        val productType = productTypeRepository.saveAndFlush(
+            ProductType(code = "IMAGE_${suffix.uppercase()}", name = "Image Test $suffix"),
+        )
+        val primaryUrl = "https://example.test/$suffix/front.jpg"
+        val secondaryUrl = "https://example.test/$suffix/back.jpg"
+        val product = Product(
+            productType = productType,
+            name = "Image Candidate $suffix",
+            images = mutableListOf(
+                ProductImage(primaryUrl, primary = true),
+                ProductImage(secondaryUrl),
+            ),
+        )
+        product.addVariant(
+            ProductVariant(
+                sku = "IMAGE-$suffix",
+                color = "Black",
+                price = BigDecimal("19.90"),
+                optionSignature = "IMAGE-$suffix",
+            ),
+        )
+        productRepository.saveAndFlush(product)
+        entityManager.clear()
+
+        val images = productRepository.findImageSummariesByProductIds(listOf(requireNotNull(product.id)))
+
+        assertEquals(listOf(primaryUrl to true, secondaryUrl to false), images.map { it.imageUrl to it.primary })
+    }
+
+    @Test
+    @Transactional
     fun `recommendation candidate relationships load with bounded queries`() {
         val suffix = UUID.randomUUID().toString().replace("-", "").take(10).uppercase()
         repeat(3) { index ->
