@@ -25,7 +25,6 @@ class LiveLogBuffer(
     private var sequence = 0L
     private val events = TreeMap<Long, LiveLogEvent>()
     private var retainedBytes = 0L
-    private var evictedCount = 0L
 
     fun append(
         timestamp: LocalDateTime,
@@ -36,11 +35,11 @@ class LiveLogBuffer(
         rendered: RenderedLogRecord,
         templateVersion: Long,
     ) {
-        val renderedTextBytes = rendered.text.length.toLong() * LoggingProperties.ESTIMATED_CHARACTER_BYTES
-        val retained = maxOf(rendered.bytes.size.toLong(), renderedTextBytes) +
-            (logger.length + thread.length + requestId.orEmpty().length).toLong() *
-            LoggingProperties.ESTIMATED_CHARACTER_BYTES +
-            EVENT_OVERHEAD_BYTES
+        val retained = LoggingProperties.liveEventBytes(
+            rendered.bytes.size.toLong(),
+            rendered.text.length.toLong(),
+            logger.length + thread.length + requestId.orEmpty().length,
+        )
         val appendResult = lock.withLock {
             val nextSequence = ++sequence
             events[nextSequence] = LiveLogEvent(
@@ -56,10 +55,11 @@ class LiveLogBuffer(
             )
             retainedBytes += retained
             var evicted = 0
+            // An event larger than the full budget can evict itself. The buffer remains a
+            // contiguous suffix so clients can account for the entire lost range with a gap.
             while (events.size > properties.liveBufferEvents || retainedBytes > properties.liveBufferBytes) {
                 val removed = events.pollFirstEntry().value
                 retainedBytes -= removed.retainedBytes
-                evictedCount++
                 evicted++
             }
             AppendResult(nextSequence, evicted, events.size, retainedBytes)
@@ -79,7 +79,6 @@ class LiveLogBuffer(
         } else {
             query.afterSequence
         }
-        val originalRequestedAfter = requestedAfter
         val loggerPrefix = query.loggerPrefix?.trim().orEmpty()
         val needle = query.query?.trim().orEmpty()
         val matched = ArrayList<LiveLogEvent>(query.limit)
@@ -96,7 +95,7 @@ class LiveLogBuffer(
             if (scanAfter < chunk.earliestSequence - 1) {
                 if (!reset && !initialTail) {
                     gap = true
-                    droppedCount = (chunk.earliestSequence - 1 - originalRequestedAfter).coerceAtLeast(0)
+                    droppedCount += (chunk.earliestSequence - 1 - scanAfter).coerceAtLeast(0)
                     forceReturn = true
                 }
                 scanAfter = chunk.earliestSequence - 1
@@ -241,7 +240,6 @@ class LiveLogBuffer(
     )
 
     private companion object {
-        const val EVENT_OVERHEAD_BYTES = 128L
         const val SCAN_CHUNK_EVENTS = 256
     }
 }

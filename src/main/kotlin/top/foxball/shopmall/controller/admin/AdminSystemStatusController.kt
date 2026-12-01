@@ -51,8 +51,8 @@ class AdminSystemStatusController(
             @param:JsonProperty("live_threads") val liveThreads: Int,
             @param:JsonProperty("peak_threads") val peakThreads: Int,
             @param:JsonProperty("daemon_threads") val daemonThreads: Int,
-            @param:JsonProperty("gc_collection_count") val gcCollectionCount: Long,
-            @param:JsonProperty("gc_collection_time_ms") val gcCollectionTimeMillis: Long,
+            @param:JsonProperty("gc_collection_count") val gcCollectionCount: Long?,
+            @param:JsonProperty("gc_collection_time_ms") val gcCollectionTimeMillis: Long?,
         )
 
         data class HttpData(

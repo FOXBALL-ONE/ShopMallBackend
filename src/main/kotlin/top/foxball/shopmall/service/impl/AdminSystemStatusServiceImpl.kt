@@ -1,7 +1,12 @@
 package top.foxball.shopmall.service.impl
 
-import io.micrometer.core.instrument.Statistic
+import io.micrometer.core.instrument.FunctionTimer
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Statistic
+import io.micrometer.core.instrument.TimeGauge
+import io.micrometer.core.instrument.Timer
+import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.health.actuate.endpoint.CompositeHealthDescriptor
 import org.springframework.boot.health.actuate.endpoint.HealthDescriptor
@@ -22,24 +27,45 @@ import top.foxball.shopmall.service.AdminSystemStatusService
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 @Service
-class AdminSystemStatusServiceImpl(
+class AdminSystemStatusServiceImpl private constructor(
     private val adminAccessService: AdminAccessService,
-    private val healthEndpoint: HealthEndpoint,
-    meterRegistry: MeterRegistry,
-    @Value($$"${spring.application.name:ShopMall}")
+    private val collectHealth: () -> HealthDescriptor?,
+    private val meterRegistry: MeterRegistry,
     private val applicationName: String,
 ) : AdminSystemStatusService {
+    @Autowired
+    constructor(
+        adminAccessService: AdminAccessService,
+        healthSampler: AdminHealthStatusSampler,
+        meterRegistry: MeterRegistry,
+        @Value("\${spring.application.name:ShopMall}") applicationName: String,
+    ) : this(adminAccessService, healthSampler::collect, meterRegistry, applicationName)
+
+    internal constructor(
+        adminAccessService: AdminAccessService,
+        healthEndpoint: HealthEndpoint,
+        meterRegistry: MeterRegistry,
+        applicationName: String,
+    ) : this(adminAccessService, healthEndpoint::health, meterRegistry, applicationName)
+
+    private val logger = LoggerFactory.getLogger(javaClass)
     private val metricsEndpoint = MetricsEndpoint(meterRegistry)
 
     override fun getStatus(adminId: Long): AdminSystemStatus {
         adminAccessService.requireAdmin(adminId)
         val collectionStartedAt = System.nanoTime()
 
-        val health = healthEndpoint.health()
+        val health = try {
+            collectHealth()
+        } catch (ex: Exception) {
+            logger.warn("Unable to collect the application health summary", ex)
+            null
+        }
         val healthComponents = mutableListOf<AdminHealthComponentStatus>()
         if (health is CompositeHealthDescriptor) {
             health.components.orEmpty().forEach { (id, component) ->
@@ -47,25 +73,27 @@ class AdminSystemStatusServiceImpl(
             }
         }
 
-        val processStartTime = metricValue("process.start.time")
+        val processStartTime = timeGaugeSeconds("process.start.time")
             ?.takeIf { it > 0 }
             ?.let { epochSeconds ->
                 Instant.ofEpochMilli((epochSeconds * 1_000).roundToLong())
                     .atZone(ZoneId.systemDefault())
                     .toLocalDateTime()
             }
-        val uptimeSeconds = nonNegativeLong(metricValue("process.uptime")) ?: 0
+        val uptimeSeconds = nonNegativeLong(timeGaugeSeconds("process.uptime")) ?: 0
 
-        val httpMetric = metricDescriptor("http.server.requests")
-        val requestCount = nonNegativeLong(sample(httpMetric, Statistic.COUNT)) ?: 0
-        val totalRequestTimeSeconds = sample(httpMetric, Statistic.TOTAL_TIME)
-        val statusTag = httpMetric?.availableTags?.firstOrNull { it.tag == "status" }
-        val serverErrorCount = statusTag?.values
-            .orEmpty()
-            .asSequence()
-            .filter { status -> status.length == 3 && status.startsWith('5') }
-            .sumOf { status -> metricValue("http.server.requests", Statistic.COUNT, listOf("status:$status")) ?: 0.0 }
-            .roundToLong()
+        val httpSamples = timerSamples("http.server.requests")
+        val requestCount = httpSamples.sumOf { it.count ?: 0L }
+        val serverErrorCount = httpSamples
+            .filter { it.status?.toIntOrNull() in 500..599 && it.status?.length == 3 }
+            .sumOf { it.count ?: 0L }
+        val gcSamples = timerSamples("jvm.gc.pause", independent = true)
+        val averageRequestMillis = if (requestCount > 0 && httpSamples.all { it.totalMillis != null }) {
+            nonNegativeDouble(httpSamples.sumOf { it.totalMillis ?: 0.0 } / requestCount)
+        } else {
+            null
+        }
+        val maxRequestMillis = httpSamples.mapNotNull { it.maxMillis }.maxOrNull()
 
         val databaseStatus = healthComponents
             .firstOrNull { it.id == "db" || it.id.startsWith("db.") }
@@ -101,10 +129,12 @@ class AdminSystemStatusServiceImpl(
             liveThreads = nonNegativeInt(metricValue("jvm.threads.live")) ?: 0,
             peakThreads = nonNegativeInt(metricValue("jvm.threads.peak")) ?: 0,
             daemonThreads = nonNegativeInt(metricValue("jvm.threads.daemon")) ?: 0,
-            gcCollectionCount = nonNegativeLong(metricValue("jvm.gc.pause", Statistic.COUNT)) ?: 0,
-            gcCollectionTimeMillis = nonNegativeLong(
-                metricValue("jvm.gc.pause", Statistic.TOTAL_TIME)?.times(1_000),
-            ) ?: 0,
+            gcCollectionCount = gcSamples.mapNotNull { it.count }
+                .takeIf { it.isNotEmpty() && it.size == gcSamples.size }
+                ?.let { counts -> runCatching { counts.reduce { sum, count -> Math.addExact(sum, count) } }.getOrNull() },
+            gcCollectionTimeMillis = gcSamples.mapNotNull { it.totalMillis }
+                .takeIf { it.isNotEmpty() && it.size == gcSamples.size }
+                ?.let { nonNegativeLong(it.sum()) },
         )
         val http = AdminHttpStatus(
             requestCount = requestCount,
@@ -113,12 +143,8 @@ class AdminSystemStatusServiceImpl(
                     ?: metricValue("http.server.requests.active"),
             ) ?: 0,
             serverErrorCount = serverErrorCount,
-            averageDurationMillis = if (requestCount > 0 && totalRequestTimeSeconds != null) {
-                totalRequestTimeSeconds * 1_000 / requestCount
-            } else {
-                null
-            },
-            maxDurationMillis = nonNegativeDouble(sample(httpMetric, Statistic.MAX))?.times(1_000),
+            averageDurationMillis = averageRequestMillis,
+            maxDurationMillis = maxRequestMillis,
         )
         val database = AdminDatabaseStatus(
             status = databaseStatus,
@@ -129,7 +155,7 @@ class AdminSystemStatusServiceImpl(
         )
 
         return AdminSystemStatus(
-            status = normalizedStatus(health.status.code),
+            status = normalizedStatus(health?.status?.code),
             generatedAt = LocalDateTime.now(),
             collectionDurationMillis = ((System.nanoTime() - collectionStartedAt) / 1_000_000.0).roundToLong(),
             application = application,
@@ -162,6 +188,82 @@ class AdminSystemStatusServiceImpl(
             healthComponents = healthComponents.sortedBy { it.id },
         )
     }
+
+    private fun timeGaugeSeconds(name: String): Double? = meterRegistry.find(name).gauges()
+        .mapNotNull { gauge ->
+            val value = runCatching {
+                if (gauge is TimeGauge) gauge.value(TimeUnit.SECONDS) else gauge.value()
+            }.getOrNull()
+            nonNegativeDouble(value)
+        }
+        .takeIf { it.isNotEmpty() }
+        ?.sum()
+
+    private fun timerSamples(name: String, independent: Boolean = false): List<TimerSample> =
+        meterRegistry.find(name).meters().mapNotNull { meter ->
+            val status = meter.id.getTag("status")
+            when (meter) {
+                is Timer -> readTimer(status, meter::count, { meter.totalTime(TimeUnit.MILLISECONDS) }, independent) {
+                    meter.max(TimeUnit.MILLISECONDS)
+                }
+                is FunctionTimer -> readTimer(
+                    status,
+                    { nonNegativeLong(meter.count()) },
+                    { meter.totalTime(TimeUnit.MILLISECONDS) },
+                    independent,
+                )
+                else -> null
+            }
+        }
+
+    private fun readTimer(
+        status: String?,
+        readCount: () -> Long?,
+        readTotalMillis: () -> Double,
+        independent: Boolean,
+        readMaxMillis: () -> Double? = { null },
+    ): TimerSample {
+        if (independent) {
+            // GC totals are independent. Keep retrying a changing reading, while preserving
+            // an unavailable field for the entire sample.
+            var count = runCatching(readCount).getOrNull()?.takeIf { it >= 0 }
+            var totalMillis = nonNegativeDouble(runCatching(readTotalMillis).getOrNull())
+            repeat(3) {
+                val confirmedCount = count?.let { runCatching(readCount).getOrNull()?.takeIf { it >= 0 } }
+                val confirmedTotal = totalMillis?.let { nonNegativeDouble(runCatching(readTotalMillis).getOrNull()) }
+                if (confirmedCount == count && confirmedTotal == totalMillis) {
+                    return TimerSample(count, totalMillis, null, status)
+                }
+                count = confirmedCount
+                totalMillis = confirmedTotal
+            }
+            return TimerSample(count, totalMillis, null, status)
+        }
+        // Micrometer exposes these as separate reads, including in Timer.takeSnapshot(). Validate
+        // both cumulative counters around the maximum and bound retries when the meter stays busy.
+        var count = runCatching(readCount).getOrNull()?.takeIf { it >= 0 }
+            ?: return TimerSample(null, null, null, status)
+        for (attempt in 1..3) {
+            val totalMillis = nonNegativeDouble(runCatching(readTotalMillis).getOrNull())
+            val maxMillis = nonNegativeDouble(runCatching(readMaxMillis).getOrNull())
+            val confirmedTotal = nonNegativeDouble(runCatching(readTotalMillis).getOrNull())
+            val confirmedCount = runCatching(readCount).getOrNull()?.takeIf { it >= 0 } ?: break
+            if (count == confirmedCount && totalMillis != null && totalMillis == confirmedTotal &&
+                (count > 0 || totalMillis == 0.0)
+            ) {
+                return TimerSample(count, totalMillis, maxMillis, status)
+            }
+            count = confirmedCount
+        }
+        return TimerSample(count, null, null, status)
+    }
+
+    private data class TimerSample(
+        val count: Long?,
+        val totalMillis: Double?,
+        val maxMillis: Double?,
+        val status: String?,
+    )
 
     private fun collectHealthComponents(
         id: String,

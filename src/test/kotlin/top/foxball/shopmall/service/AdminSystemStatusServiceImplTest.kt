@@ -81,7 +81,7 @@ class AdminSystemStatusServiceImplTest {
         assertEquals(0.12, status.system.processCpuUsage)
         assertEquals(400, status.system.diskFreeBytes)
         assertEquals(100, status.jvm.heapUsedBytes)
-        assertEquals(2, status.jvm.gcCollectionCount)
+        assertEquals(2L, status.jvm.gcCollectionCount)
         assertEquals(150, status.jvm.gcCollectionTimeMillis)
         assertEquals(3, status.http.requestCount)
         assertEquals(1, status.http.activeRequests)

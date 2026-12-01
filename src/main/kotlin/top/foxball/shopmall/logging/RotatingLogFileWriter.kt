@@ -21,14 +21,24 @@ import kotlin.concurrent.withLock
  * Owns one local process' log file group. It never opens an existing file for append, so every
  * process start gets a fresh file even when the wall clock collides at millisecond precision.
  */
-class RotatingLogFileWriter(
+class RotatingLogFileWriter internal constructor(
     private val properties: LoggingProperties,
     private val metrics: LoggingMetrics,
     private val statusManager: StatusManager?,
-    private val clock: Clock = Clock.systemUTC(),
+    private val clock: Clock,
+    private val openOutputStream: (Path) -> OutputStream,
 ) : LogFileSink {
+    constructor(
+        properties: LoggingProperties,
+        metrics: LoggingMetrics,
+        statusManager: StatusManager?,
+        clock: Clock = Clock.systemUTC(),
+    ) : this(properties, metrics, statusManager, clock, { path ->
+        Files.newOutputStream(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+    })
+
     private val lock = ReentrantLock()
-    private var output: OutputStream? = null
+    private var output: LogFileOutput? = null
     @Volatile
     private var activePath: Path? = null
     @Volatile
@@ -85,62 +95,86 @@ class RotatingLogFileWriter(
         if (records.isEmpty()) return FileBatchWriteResult(success = true, writtenEvents = 0, failedEvents = 0)
         lock.withLock {
             var writtenEvents = 0
+            var pendingSize = 0L
+
+            fun flushSegment(endIndex: Int) {
+                if (endIndex == writtenEvents) return
+                checkNotNull(output).flush()
+                activeSize += pendingSize
+                pendingSize = 0
+                lastWriteAt = records[endIndex - 1].occurredAt
+                metrics.activeFileSize(activeSize)
+                while (writtenEvents < endIndex) {
+                    val record = records[writtenEvents++]
+                    metrics.written(record.level, record.bytes.size, record.truncated)
+                }
+            }
+
             try {
-                records.forEach { record ->
+                records.forEachIndexed { index, record ->
                     val recordSize = record.bytes.size.toLong()
                     require(recordSize <= properties.maxFileSize.toBytes()) {
                         "A rendered record exceeds the configured maximum file size"
                     }
                     val date = record.occurredAt.toLocalDate()
-                    when {
-                        output == null -> openNewGroup(record.occurredAt, "recovery")
-                        activeDate != date -> openNewGroup(record.occurredAt, "date")
-                        formatterKey != null && formatterKey != record.templateKey -> rotate("format")
-                        activeSize > 0 && activeSize + recordSize > properties.maxFileSize.toBytes() -> rotate("size")
+                    val fileSize = activeSize + pendingSize
+                    val reason = when {
+                        output == null -> "recovery"
+                        activeDate != date -> "date"
+                        formatterKey != null && formatterKey != record.templateKey -> "format"
+                        fileSize > 0 && fileSize + recordSize > properties.maxFileSize.toBytes() -> "size"
+                        else -> null
                     }
-                    output!!.write(record.bytes)
-                    activeSize += recordSize
-                    lastWriteAt = record.occurredAt
+                    if (reason != null) {
+                        flushSegment(index)
+                        when (reason) {
+                            "format", "size" -> rotate(reason)
+                            else -> openNewGroup(record.occurredAt, reason)
+                        }
+                    }
+                    checkNotNull(output).write(record.bytes)
+                    pendingSize += recordSize
                     formatterKey = record.templateKey
-                    metrics.activeFileSize(activeSize)
-                    metrics.written(record.level, record.bytes.size, record.truncated)
-                    writtenEvents++
                 }
-                output!!.flush()
+                flushSegment(records.size)
                 lastError = null
                 return FileBatchWriteResult(success = true, writtenEvents = writtenEvents, failedEvents = 0)
             } catch (exception: Exception) {
+                val failedEvents = records.size - writtenEvents
                 lastError = exception.message ?: exception.javaClass.simpleName
-                metrics.writeFailed()
+                metrics.writeFailed(failedEvents)
                 statusManager?.add(ErrorStatus("ShopMall file logging failed: $lastError", this, exception))
-                closeOutput()
+                // An I/O error can leave a segment partially written. Closing must not resend its buffered bytes.
+                output?.discardPendingBytes()
+                runCatching { closeOutput() }
                 return FileBatchWriteResult(
                     success = false,
                     writtenEvents = writtenEvents,
-                    failedEvents = records.size - writtenEvents,
+                    failedEvents = failedEvents,
                 )
             }
         }
     }
 
     /** Diagnostic reads never wait behind a slow file write or flush. */
-    fun activeFile(): ActiveLogFile = ActiveLogFile(
-            relativePath = activePath?.let { properties.rootPath.relativize(it).toString().replace('\\', '/') },
-            sizeBytes = activeSize,
-            fileTime = groupTime,
-            rotationIndex = activePath?.let { rotationIndex },
+    fun activeFile(): ActiveLogFile {
+        val path = activePath
+        return ActiveLogFile(
+            relativePath = path?.let { properties.rootPath.relativize(it).toString().replace('\\', '/') },
+            sizeBytes = if (path == null) 0 else activeSize,
+            fileTime = path?.let { groupTime },
+            rotationIndex = path?.let { rotationIndex },
             lastWriteAt = lastWriteAt,
             lastError = lastError,
         )
+    }
 
     fun isActive(path: Path): Boolean =
         activePath?.toAbsolutePath()?.normalize() == path.toAbsolutePath().normalize()
 
     override fun close() {
         lock.withLock {
-            runCatching { output?.flush() }
-            runCatching { output?.close() }
-            output = null
+            runCatching { closeOutput() }
         }
     }
 
@@ -161,15 +195,13 @@ class RotatingLogFileWriter(
             val filename = "${candidateTime.format(FILE_TIME_FORMAT)}-0.log"
             val candidate = directory.resolve(filename)
             try {
-                output = BufferedOutputStream(
-                    Files.newOutputStream(candidate, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
-                )
-                activePath = candidate.toAbsolutePath().normalize()
+                output = LogFileOutput(openOutputStream(candidate))
                 groupTime = candidateTime
                 activeDate = date
                 rotationIndex = 0
                 activeSize = 0
                 formatterKey = null
+                activePath = candidate.toAbsolutePath().normalize()
                 metrics.activeFileSize(activeSize)
                 metrics.rotation(reason)
                 return
@@ -196,12 +228,10 @@ class RotatingLogFileWriter(
         while (true) {
             val candidate = directory.resolve("${currentGroupTime.format(FILE_TIME_FORMAT)}-$candidateIndex.log")
             try {
-                output = BufferedOutputStream(
-                    Files.newOutputStream(candidate, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
-                )
-                activePath = candidate.toAbsolutePath().normalize()
+                output = LogFileOutput(openOutputStream(candidate))
                 rotationIndex = candidateIndex
                 activeSize = 0
+                activePath = candidate.toAbsolutePath().normalize()
                 metrics.activeFileSize(activeSize)
                 metrics.rotation(reason)
                 return
@@ -212,9 +242,21 @@ class RotatingLogFileWriter(
     }
 
     private fun closeOutput() {
-        runCatching { output?.flush() }
-        runCatching { output?.close() }
+        val stream = output
         output = null
+        try {
+            stream?.close()
+        } finally {
+            // History readers can trust the final length once the path is no longer active.
+            activePath = null
+            if (stream != null) metrics.activeFileSize(0)
+        }
+    }
+
+    private class LogFileOutput(output: OutputStream) : BufferedOutputStream(output) {
+        fun discardPendingBytes() {
+            count = 0
+        }
     }
 
     /** Creates only missing path components and verifies each component without following links. */

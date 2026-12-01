@@ -26,6 +26,18 @@ class LoggingPropertiesTest {
     }
 
     @Test
+    fun `live buffer accepts the legacy lower bound without increasing its budget`() {
+        val maxRecordSize = DataSize.ofKilobytes(256)
+        val minimum = maxRecordSize.toBytes()
+
+        assertFailsWith<IllegalArgumentException> {
+            LoggingProperties(maxRecordSize = maxRecordSize, liveBufferBytes = minimum - 1)
+        }
+        assertEquals(minimum, LoggingProperties(maxRecordSize = maxRecordSize, liveBufferBytes = minimum).liveBufferBytes)
+        assertFailsWith<IllegalArgumentException> { LoggingProperties(liveBufferBytes = 512L * 1024 * 1024 + 1) }
+    }
+
+    @Test
     fun `file queue minimum includes rendered record overhead`() {
         val maxRecordBytes = DataSize.ofKilobytes(1).toBytes()
         val minimum = LoggingProperties.minimumFileQueueBytes(maxRecordBytes)

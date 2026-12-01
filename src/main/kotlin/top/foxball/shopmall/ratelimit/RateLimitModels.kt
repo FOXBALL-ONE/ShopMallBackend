@@ -32,6 +32,7 @@ data class UpdateRateLimitSettingsCommand(
     val anonymousRequestsPerMinute: Int,
     val excludedPaths: List<String>,
     val expectedVersion: Long,
+    val expectedSettingsId: String,
     val enabled: Boolean = true,
 )
 
@@ -41,6 +42,12 @@ sealed interface RateLimitSettingsUpdateResult {
     data class Conflict(val actualVersion: Long) : RateLimitSettingsUpdateResult
 }
 
+sealed interface RateLimitSettingsRecoveryResult {
+    data class Recovered(val settings: RateLimitSettings) : RateLimitSettingsRecoveryResult
+
+    data object Conflict : RateLimitSettingsRecoveryResult
+}
+
 data class RateLimitDecision(
     val allowed: Boolean,
     val limit: Int,
@@ -48,4 +55,7 @@ data class RateLimitDecision(
     val retryAfterSeconds: Long,
 )
 
-class RateLimitUnavailableException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+open class RateLimitUnavailableException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+internal class InvalidRateLimitSettingsException(cause: Throwable? = null) :
+    RateLimitUnavailableException("Stored rate-limit settings are invalid", cause)

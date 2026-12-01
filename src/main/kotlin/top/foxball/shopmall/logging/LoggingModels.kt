@@ -43,6 +43,7 @@ enum class LoggingSettingsSource {
 }
 
 enum class RuntimeLoggingStatus {
+    UNKNOWN,
     UP,
     DEGRADED,
 }
@@ -63,6 +64,7 @@ data class UpdateLoggingSettingsCommand(
     val loggerOverrides: List<String>,
     val outputTemplate: String,
     val expectedVersion: Long,
+    val expectedSettingsId: String,
 )
 
 sealed interface LoggingSettingsUpdateResult {
@@ -154,6 +156,7 @@ data class RuntimeLoggingSnapshot(
     val status: RuntimeLoggingStatus,
     val activeFile: ActiveLogFile,
     val lastError: String?,
+    internal val effectiveSettingsId: String = "default",
 )
 
 data class LoggingTemplatePreview(
@@ -180,6 +183,7 @@ data class HistoricalLogFile(
 data class HistoryFilePage(
     val files: List<HistoricalLogFile>,
     val nextCursor: Int?,
+    val nextAfterFile: String?,
 )
 
 data class HistoryLogLine(
@@ -195,6 +199,7 @@ data class HistoryContentPage(
     val lines: List<HistoryLogLine>,
     val nextOffset: Long,
     val eof: Boolean,
+    val truncatedTail: Boolean = false,
 )
 
 class LoggingUnavailableException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)

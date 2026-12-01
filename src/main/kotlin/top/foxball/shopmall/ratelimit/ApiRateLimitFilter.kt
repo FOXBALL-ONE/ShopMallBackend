@@ -5,6 +5,8 @@ import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
+import org.springframework.dao.QueryTimeoutException
+import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.http.HttpMethod
 import org.springframework.http.HttpStatus
 import org.springframework.security.core.context.SecurityContextHolder
@@ -20,6 +22,12 @@ class ApiRateLimitFilter(
     private val metrics: RateLimitMetrics,
 ) : OncePerRequestFilter() {
     private val log = LoggerFactory.getLogger(javaClass)
+    private val settingsOutage = incident("Redis is unavailable during settings read", "Redis settings read recovered")
+    private val decisionOutage = incident("Redis is unavailable during bucket decision", "Redis bucket decision recovered")
+    private val invalidSettings = incident("stored rate-limit settings are invalid", "stored rate-limit settings recovered")
+    private val failedSettingsRead = incident("settings read failed", "settings read recovered")
+    private val failedPathMatching = incident("exclusion matching failed", "exclusion matching recovered")
+    private val failedDecision = incident("bucket decision failed", "bucket decision recovered")
 
     override fun shouldNotFilterAsyncDispatch(): Boolean = true
 
@@ -36,15 +44,15 @@ class ApiRateLimitFilter(
             metrics.exclusion("fixed")
             return true
         }
-        // An authenticated administrator's long poll has its own small concurrency limit. Unknown
-        // or non-admin callers still enter the global limiter before Spring Security rejects them.
+        // The admin long poll has a separate concurrency limit. The admin status endpoint
+        // reads local diagnostics and must stay available during a rate-limit Redis outage.
         val authentication = SecurityContextHolder.getContext().authentication
         val authenticatedAdmin = authentication?.isAuthenticated == true &&
             authentication.authorities.any { authority -> authority.authority == "ROLE_ADMIN" }
-        if (authenticatedAdmin &&
-            request.method.equals(HttpMethod.GET.name(), ignoreCase = true) &&
-            path == "/admin/api/logs/live"
-        ) {
+        val adminDiagnostics = request.method == HttpMethod.GET.name() &&
+            (path == "/admin/api/logs/live" || path == "/admin/api/logs/status")
+        val adminRecovery = request.method == HttpMethod.PUT.name() && path == RECOVERY_PATH
+        if (authenticatedAdmin && (adminDiagnostics || adminRecovery)) {
             metrics.exclusion("fixed")
             return true
         }
@@ -62,10 +70,20 @@ class ApiRateLimitFilter(
     ) {
         val settings = try {
             settingsService.getSettings()
+        } catch (_: InvalidRateLimitSettingsException) {
+            settingsOutage.recordSuccess()
+            failedSettingsRead.recordSuccess()
+            invalidSettings.recordFailure()
+            metrics.error()
+            writeServiceUnavailable(response)
+            return
         } catch (exception: RuntimeException) {
-            failClosed(response, exception)
+            failClosed(response, exception, failedSettingsRead, settingsOutage)
             return
         }
+        settingsOutage.recordSuccess()
+        failedSettingsRead.recordSuccess()
+        invalidSettings.recordSuccess()
         if (!settings.enabled) {
             filterChain.doFilter(request, response)
             return
@@ -73,9 +91,10 @@ class ApiRateLimitFilter(
         val dynamicallyExcluded = try {
             settingsService.matchesExcludedPath(settings, request)
         } catch (exception: RuntimeException) {
-            failClosed(response, exception)
+            failClosed(response, exception, failedPathMatching)
             return
         }
+        failedPathMatching.recordSuccess()
         if (dynamicallyExcluded) {
             metrics.exclusion("dynamic")
             filterChain.doFilter(request, response)
@@ -95,9 +114,11 @@ class ApiRateLimitFilter(
             }
             rateLimitService.decide(identity, subject, limit)
         } catch (exception: RuntimeException) {
-            failClosed(response, exception)
+            failClosed(response, exception, failedDecision, decisionOutage)
             return
         }
+        decisionOutage.recordSuccess()
+        failedDecision.recordSuccess()
         if (decision.allowed) {
             response.setHeader(HEADER_LIMIT, decision.limit.toString())
             response.setHeader(HEADER_REMAINING, decision.remaining.toString())
@@ -137,15 +158,25 @@ class ApiRateLimitFilter(
         )
     }
 
-    private fun failClosed(response: HttpServletResponse, exception: RuntimeException) {
+    private fun failClosed(
+        response: HttpServletResponse,
+        exception: RuntimeException,
+        operationFailure: RateLimitIncidentLog,
+        redisOutage: RateLimitIncidentLog? = null,
+    ) {
         metrics.error()
-        if (exception is RateLimitUnavailableException) {
-            log.error("Global API rate limiter failed closed: {}", exception.message)
-        } else {
-            log.error("Unexpected global API rate limiter failure", exception)
+        val cause = if (exception is RateLimitUnavailableException) exception.cause else exception
+        when {
+            redisOutage != null && (cause is RedisConnectionFailureException || cause is QueryTimeoutException) ->
+                redisOutage.recordFailure()
+            exception is RateLimitUnavailableException -> operationFailure.recordFailure()
+            else -> operationFailure.recordFailure(exception)
         }
         writeServiceUnavailable(response)
     }
+
+    private fun incident(failure: String, recovery: String) =
+        RateLimitIncidentLog(log, "Global API rate limiter failed closed because $failure", "Global API rate limiter $recovery")
 
     private fun isManagedPath(path: String): Boolean =
         path == "/webhook" || hasManagedNamespace(path, "/api") || hasManagedNamespace(path, "/admin/api")
@@ -161,5 +192,6 @@ class ApiRateLimitFilter(
     private companion object {
         const val HEADER_LIMIT = "X-RateLimit-Limit"
         const val HEADER_REMAINING = "X-RateLimit-Remaining"
+        const val RECOVERY_PATH = "/admin/api/rate-limit-settings/recover"
     }
 }

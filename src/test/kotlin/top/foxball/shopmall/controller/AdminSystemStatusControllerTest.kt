@@ -76,8 +76,8 @@ class AdminSystemStatusControllerTest {
                     liveThreads = 24,
                     peakThreads = 31,
                     daemonThreads = 18,
-                    gcCollectionCount = 12,
-                    gcCollectionTimeMillis = 345,
+                    gcCollectionCount = null,
+                    gcCollectionTimeMillis = null,
                 ),
                 http = AdminHttpStatus(
                     requestCount = 200,
@@ -96,7 +96,11 @@ class AdminSystemStatusControllerTest {
                 redis = AdminRedisStatus(status = "UP"),
                 healthComponents = listOf(
                     AdminHealthComponentStatus(id = "db", status = "UP"),
-                    AdminHealthComponentStatus(id = "redis", status = "UP"),
+                    AdminHealthComponentStatus(
+                        id = "redis",
+                        status = "UP",
+                        details = mapOf("mode" to "cluster", "cluster_probe_scope" to "single_node", "slots_up" to "16384"),
+                    ),
                 ),
             ),
         )
@@ -110,9 +114,15 @@ class AdminSystemStatusControllerTest {
             .andExpect(jsonPath("$.data.application.uptime_seconds").value(3_600))
             .andExpect(jsonPath("$.data.system.disk_free_bytes").value(400))
             .andExpect(jsonPath("$.data.jvm.heap_used_bytes").value(100))
+            .andExpect(jsonPath("$.data.jvm.gc_collection_count").hasJsonPath())
+            .andExpect(jsonPath("$.data.jvm.gc_collection_count").value(null as Any?))
+            .andExpect(jsonPath("$.data.jvm.gc_collection_time_ms").hasJsonPath())
+            .andExpect(jsonPath("$.data.jvm.gc_collection_time_ms").value(null as Any?))
             .andExpect(jsonPath("$.data.http.server_error_count").value(3))
             .andExpect(jsonPath("$.data.database.active_connections").value(2))
             .andExpect(jsonPath("$.data.health_components[1].id").value("redis"))
+            .andExpect(jsonPath("$.data.health_components[1].details.cluster_probe_scope").value("single_node"))
+            .andExpect(jsonPath("$.data.health_components[1].details.slots_up").value("16384"))
 
         verify(systemStatusService).getStatus(99L)
     }

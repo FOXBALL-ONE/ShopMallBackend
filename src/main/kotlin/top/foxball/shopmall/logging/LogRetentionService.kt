@@ -7,6 +7,7 @@ import org.springframework.context.event.EventListener
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler
 import org.springframework.stereotype.Component
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -87,7 +88,13 @@ class LogRetentionService(
                     !isReparsePoint(path) &&
                     LogHistoryService.FILE_PATTERN.matches(path.fileName.toString()) &&
                     active != relativePath(path)
-            }.forEach { historyService.deleteIfNotBeingRead(it) }
+            }.forEach { path ->
+                try {
+                    historyService.deleteIfNotBeingRead(path)
+                } catch (exception: IOException) {
+                    log.warn("Unable to delete expired log {}: {}", relativePath(path), exception.message)
+                }
+            }
         }
         runCatching { Files.deleteIfExists(day) }
         runCatching { Files.deleteIfExists(day.parent) }

@@ -23,11 +23,9 @@ class RuntimeLoggingManager(
     private val writer = RotatingLogFileWriter(properties, metrics, loggerContext.statusManager)
     private val overriddenBaselineLevels = LinkedHashMap<String, ch.qos.logback.classic.Level?>()
     private var appender: ShopMallLogAppender? = null
-    @Volatile
+    private var settingsRevision = 0L
     private var appliedSettings: LoggingSettings = defaultSettings()
-    @Volatile
-    private var runtimeStatus = RuntimeLoggingStatus.UP
-    @Volatile
+    private var runtimeStatus = RuntimeLoggingStatus.UNKNOWN
     private var lastError: String? = null
 
     @PostConstruct
@@ -43,48 +41,52 @@ class RuntimeLoggingManager(
             loggerContext.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).addAppender(sink)
             appender = sink
             applyLocked(defaults)
+            runtimeStatus = RuntimeLoggingStatus.UNKNOWN
         }
     }
 
-    fun apply(settings: LoggingSettings) {
-        lock.withLock {
-            val current = appliedSettings
-            if (settings.settingsId == current.settingsId && settings.version < current.version) {
-                // A delayed Redis read or Pub/Sub callback must never roll a node back to an
-                // older snapshot that was already applied locally.
-                return@withLock
-            }
-            applyLocked(settings)
-        }
+    fun snapshot(): RuntimeLoggingSnapshot = lock.withLock {
+        RuntimeLoggingSnapshot(
+            effectiveVersion = appliedSettings.version,
+            status = runtimeStatus,
+            activeFile = writer.activeFile(),
+            lastError = lastError,
+            effectiveSettingsId = appliedSettings.settingsId,
+        )
     }
 
-    fun snapshot(): RuntimeLoggingSnapshot = RuntimeLoggingSnapshot(
-        effectiveVersion = appliedSettings.version,
-        status = runtimeStatus,
-        activeFile = writer.activeFile(),
-        lastError = lastError,
-    )
-
-    fun currentSettings(): LoggingSettings = appliedSettings
+    internal fun currentSettings(): LoggingSettings = lock.withLock { appliedSettings }
 
     @Scheduled(
         fixedDelayString = "\${shopmall.logging.reconcile-interval-millis:5000}",
         scheduler = LoggingConfig.LOGGING_TASK_SCHEDULER,
     )
     fun reconcile() {
+        val revision = lock.withLock { settingsRevision }
         try {
             val settings = settingsService.getSettings()
-            if (settings.settingsId != appliedSettings.settingsId || settings.version != appliedSettings.version) {
-                apply(settings)
-            } else {
-                // A transient Redis outage must not leave a healthy, already-applied snapshot
-                // permanently marked as degraded after the next successful reconciliation.
-                runtimeStatus = RuntimeLoggingStatus.UP
-                lastError = null
+            lock.withLock {
+                // Saves, scheduled pulls and Pub/Sub all reread Redis here. Discard any
+                // result if another pull has applied or confirmed a snapshot in the meantime.
+                if (revision != settingsRevision) return
+                val current = appliedSettings
+                if (settings.settingsId != current.settingsId || settings.version > current.version) {
+                    applyLocked(settings)
+                } else if (settings.version == current.version) {
+                    settingsRevision++
+                    runtimeStatus = RuntimeLoggingStatus.UP
+                    lastError = null
+                } else {
+                    runtimeStatus = RuntimeLoggingStatus.DEGRADED
+                    lastError = "Redis returned an older logging settings version"
+                }
             }
         } catch (exception: Exception) {
-            runtimeStatus = RuntimeLoggingStatus.DEGRADED
-            lastError = exception.message ?: exception.javaClass.simpleName
+            lock.withLock {
+                if (revision != settingsRevision) return
+                runtimeStatus = RuntimeLoggingStatus.DEGRADED
+                lastError = exception.message ?: exception.javaClass.simpleName
+            }
         }
     }
 
@@ -107,11 +109,13 @@ class RuntimeLoggingManager(
             root.level = settings.rootLevel.toLogbackLevel()
 
             appliedSettings.loggerLevels.keys.minus(settings.loggerLevels.keys).forEach { name ->
-                loggerContext.getLogger(name).level = overriddenBaselineLevels[name]
+                loggerContext.getLogger(name).level = overriddenBaselineLevels.remove(name)
             }
             settings.loggerLevels.forEach { (name, level) ->
                 val logger = loggerContext.getLogger(name)
-                overriddenBaselineLevels.putIfAbsent(name, logger.level)
+                if (!overriddenBaselineLevels.containsKey(name)) {
+                    overriddenBaselineLevels[name] = logger.level
+                }
                 logger.level = level.toLogbackLevel()
             }
 
@@ -119,6 +123,7 @@ class RuntimeLoggingManager(
             audit.level = LogLevel.INFO.toLogbackLevel()
             appender?.updateFormatter(formatter, settings.version)
             appliedSettings = settings
+            settingsRevision++
             runtimeStatus = RuntimeLoggingStatus.UP
             lastError = null
         } catch (exception: Exception) {

@@ -67,8 +67,8 @@ class LoggingMetrics(
         bytesWritten.increment(bytes.toDouble())
     }
 
-    fun writeFailed() {
-        failedEvents.increment()
+    fun writeFailed(eventCount: Int = 0) {
+        if (eventCount > 0) failedEvents.increment(eventCount.toDouble())
         fileErrors.increment()
     }
 

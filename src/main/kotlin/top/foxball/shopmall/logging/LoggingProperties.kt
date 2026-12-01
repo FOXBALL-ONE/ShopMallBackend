@@ -54,8 +54,8 @@ data class LoggingProperties(
         require(liveBufferEvents in 100..100_000) {
             "shopmall.logging.live-buffer-events must be between 100 and 100000"
         }
-        require(liveBufferBytes >= maxRecordSize.toBytes() && liveBufferBytes <= 512L * 1024 * 1024) {
-            "shopmall.logging.live-buffer-bytes must fit one record and must not exceed 512 MiB"
+        require(liveBufferBytes in maxRecordSize.toBytes()..(512L * 1024 * 1024)) {
+            "shopmall.logging.live-buffer-bytes must be at least max-record-size and must not exceed 512 MiB"
         }
         require(liveResponseBytes >= maxRecordSize.toBytes() && liveResponseBytes <= 64L * 1024 * 1024) {
             "shopmall.logging.live-response-bytes must fit one record and must not exceed 64 MiB"
@@ -112,6 +112,7 @@ data class LoggingProperties(
 
         internal const val ASYNC_EVENT_OVERHEAD_BYTES = 256L
         internal const val FILE_EVENT_OVERHEAD_BYTES = 128L
+        internal const val LIVE_EVENT_OVERHEAD_BYTES = 128L
         internal const val ESTIMATED_CHARACTER_BYTES = 2L
         internal const val MAX_LOGGER_CHARACTERS = 1_024
         internal const val MAX_THREAD_CHARACTERS = 256
@@ -125,5 +126,9 @@ data class LoggingProperties(
 
         internal fun minimumFileQueueBytes(maxRecordBytes: Long): Long =
             maxRecordBytes + FILE_EVENT_OVERHEAD_BYTES
+
+        internal fun liveEventBytes(encodedBytes: Long, renderedCharacters: Long, metadataCharacters: Int): Long =
+            LIVE_EVENT_OVERHEAD_BYTES + maxOf(encodedBytes, renderedCharacters * ESTIMATED_CHARACTER_BYTES) +
+                metadataCharacters * ESTIMATED_CHARACTER_BYTES
     }
 }

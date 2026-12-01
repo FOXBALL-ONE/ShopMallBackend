@@ -1,6 +1,8 @@
 package top.foxball.shopmall.logging
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.springframework.util.unit.DataSize
 import java.time.LocalDateTime
@@ -9,9 +11,29 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class LiveLogBufferTest {
+    @Test
+    fun `gap after collecting a batch counts only unread evicted events`() = runBlocking {
+        val properties = LoggingProperties(liveBufferEvents = 100, liveBatchWindowMillis = 1_000)
+        val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
+        val query = LiveLogQuery(null, null, LogLevel.INFO, null, null, 500, 0)
+        val bootId = buffer.poll(query).bootId
+        append(buffer, 1)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            buffer.poll(query.copy(bootId = bootId, afterSequence = 0, waitSeconds = 20))
+        }
+        for (index in 2..102) append(buffer, index)
+
+        val batch = pending.await()
+        assertTrue(batch.gap)
+        assertEquals(listOf(1L) + (3L..102L), batch.events.map { it.sequence })
+        assertEquals(102L, batch.nextSequence)
+        assertEquals(1L, batch.droppedCount)
+    }
+
     private fun append(
         buffer: LiveLogBuffer,
         index: Int,
@@ -44,7 +66,7 @@ class LiveLogBufferTest {
 
     @Test
     fun `first tail starts at the latest limit events and advances to latest sequence`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
         repeat(5) { index -> append(buffer, index) }
 
@@ -59,7 +81,7 @@ class LiveLogBufferTest {
 
     @Test
     fun `wrong boot id resets to the current tail and ignores stale cursor`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
         repeat(3) { index -> append(buffer, index) }
 
@@ -74,7 +96,7 @@ class LiveLogBufferTest {
 
     @Test
     fun `first tail does not report a gap when retained history starts after sequence one`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
         repeat(102) { index ->
             val text = "message-$index"
@@ -97,7 +119,7 @@ class LiveLogBufferTest {
 
     @Test
     fun `overflow reports a cursor gap and applies filters`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
         repeat(102) { index ->
             val text = "message-$index"
@@ -133,7 +155,7 @@ class LiveLogBufferTest {
 
     @Test
     fun `a cursor exactly at the retained boundary is not a gap`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
         repeat(102) { index -> append(buffer, index) }
 
@@ -147,7 +169,7 @@ class LiveLogBufferTest {
 
     @Test
     fun `filters advance the cursor across nonmatching events`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
         append(buffer, 0, LogLevel.INFO, "top.foxball.shopmall.service")
         append(buffer, 1, LogLevel.ERROR, "org.example")
@@ -202,8 +224,69 @@ class LiveLogBufferTest {
     }
 
     @Test
+    fun `an exact-fit buffer retains a maximum rendered event with maximum metadata`() = runBlocking {
+        val maxRecordSize = DataSize.ofKilobytes(1)
+        val minimumSize = LoggingProperties.liveEventBytes(
+            1_024, 1_023, LoggingProperties.MAX_LOGGER_CHARACTERS +
+                LoggingProperties.MAX_THREAD_CHARACTERS + LoggingProperties.MAX_REQUEST_ID_CHARACTERS,
+        )
+        val properties = LoggingProperties(maxRecordSize = maxRecordSize, liveBufferBytes = minimumSize)
+        val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
+        val record = LogRecord(
+            timestamp = LocalDateTime.of(2026, 8, 8, 12, 0),
+            level = LogLevel.INFO,
+            thread = "t".repeat(LoggingProperties.MAX_THREAD_CHARACTERS),
+            logger = "l".repeat(LoggingProperties.MAX_LOGGER_CHARACTERS),
+            requestId = "r".repeat(LoggingProperties.MAX_REQUEST_ID_CHARACTERS),
+            message = "x".repeat(1_024),
+            exception = "",
+        )
+        val rendered = RuntimeLogFormatter.compile(properties.defaultOutputTemplate)
+            .render(record, maxRecordSize.toBytes().toInt())
+        assertEquals(maxRecordSize.toBytes().toInt(), rendered.bytes.size)
+        buffer.append(record.timestamp, record.level, record.logger, record.thread, record.requestId, rendered, 1)
+        buffer.append(record.timestamp, record.level, record.logger, record.thread, record.requestId, rendered, 1)
+
+        val batch = buffer.poll(LiveLogQuery(null, 0, LogLevel.TRACE, null, null, 2, 0))
+
+        assertEquals(listOf(2L), batch.events.map { it.sequence })
+        assertEquals(rendered.text, batch.events.single().rendered)
+        assertEquals(minimumSize, batch.events.single().retainedBytes)
+        assertTrue(batch.gap)
+        assertEquals(1L, batch.droppedCount)
+    }
+
+    @Test
+    fun `legacy configured bytes remain a hard limit and oversized events expose a resumable gap`() = runBlocking {
+        val properties = LoggingProperties(liveBufferBytes = 262_144)
+        val registry = SimpleMeterRegistry()
+        val buffer = LiveLogBuffer(properties, LoggingMetrics(registry))
+        val timestamp = LocalDateTime.of(2026, 8, 8, 12, 0)
+        fun appendText(text: String) = buffer.append(
+            timestamp, LogLevel.INFO, "logger", "thread", null,
+            RenderedLogRecord(text, "$text\n".toByteArray(), false), 1,
+        )
+
+        appendText("before")
+        appendText("x".repeat(262_143))
+        val query = LiveLogQuery(null, 0, LogLevel.TRACE, null, null, 10, 0)
+        val gap = buffer.poll(query)
+        assertTrue(gap.gap)
+        assertEquals(2L, gap.droppedCount)
+        assertEquals(2L, gap.nextSequence)
+        assertTrue(gap.events.isEmpty())
+        assertEquals(0.0, registry.get("shopmall.logging.live_buffer_bytes").gauge().value())
+
+        appendText("after")
+        val resumed = buffer.poll(query.copy(bootId = gap.bootId, afterSequence = gap.nextSequence))
+        assertFalse(resumed.gap)
+        assertEquals("after", resumed.events.single().rendered)
+        assertEquals(3L, resumed.nextSequence)
+    }
+
+    @Test
     fun `empty buffer returns the initial cursor without a gap`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val buffer = LiveLogBuffer(properties, LoggingMetrics(SimpleMeterRegistry()))
 
         val batch = poll(buffer, LiveLogQuery(null, 0, LogLevel.TRACE, null, null, 20, 0))

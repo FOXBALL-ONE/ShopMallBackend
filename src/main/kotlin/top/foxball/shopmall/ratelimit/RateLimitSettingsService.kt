@@ -29,7 +29,6 @@ class RateLimitSettingsService(
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
     private val matcherCache = AtomicReference<CompiledMatchers?>(null)
-    private val lastInvalidSettingsFingerprint = AtomicReference<String?>(null)
 
     fun getSettings(adminId: Long): RateLimitSettings {
         adminAccessService.requireAdmin(adminId)
@@ -38,29 +37,25 @@ class RateLimitSettingsService(
 
     /** Reads the current snapshot used by the request filter. */
     fun getSettings(): RateLimitSettings {
-        val values = try {
-            redis.opsForHash<String, String>().multiGet(SETTINGS_KEY, SETTINGS_FIELDS)
+        val snapshot = try {
+            redis.execute(readSettingsScript, listOf(SETTINGS_KEY))
         } catch (exception: RuntimeException) {
             throw RateLimitUnavailableException("Unable to read rate-limit settings", exception)
         } ?: throw RateLimitUnavailableException("Redis returned no rate-limit settings result")
+        return parseSettingsSnapshot(snapshot)
+    }
 
-        if (values.size != SETTINGS_FIELDS.size) {
-            throw RateLimitUnavailableException("Redis returned an incomplete rate-limit settings result")
-        }
-        if (values.all { it == null }) {
-            val exists = try {
-                redis.hasKey(SETTINGS_KEY)
-            } catch (exception: RuntimeException) {
-                throw RateLimitUnavailableException("Unable to verify rate-limit settings", exception)
-            }
-            if (!exists) return defaultSettings()
+    private fun parseSettingsSnapshot(snapshot: List<*>): RateLimitSettings {
+        if (snapshot.size == 1 && snapshot.first() == READ_RESULT_ABSENT) return defaultSettings()
+        if (snapshot.size != SETTINGS_FIELDS.size + 1 || snapshot.first() != READ_RESULT_STORED) {
+            throw InvalidRateLimitSettingsException()
         }
 
         return try {
-            parseStoredSettings(values)
+            val fields = SETTINGS_FIELDS.zip(snapshot.drop(1).map { it as String? }).toMap()
+            parseStoredSettings(fields)
         } catch (exception: Exception) {
-            logInvalidStoredSettings(exception)
-            throw RateLimitUnavailableException("Stored rate-limit settings are invalid", exception)
+            throw InvalidRateLimitSettingsException(exception)
         }
     }
 
@@ -78,6 +73,7 @@ class RateLimitSettingsService(
                 "and ${RateLimitProperties.MAX_REQUESTS_PER_MINUTE}"
         }
         require(command.expectedVersion >= 0) { "expected_version must not be negative" }
+        require(command.expectedSettingsId.isNotBlank()) { "expected_settings_id must not be blank" }
 
         val normalizedPaths = RateLimitPathRules.normalize(command.excludedPaths)
         val previous = getSettings()
@@ -95,6 +91,7 @@ class RateLimitSettingsService(
                 UUID.randomUUID().toString(),
                 updatedAt,
                 adminId.toString(),
+                command.expectedSettingsId,
             )
         } catch (exception: RuntimeException) {
             throw RateLimitUnavailableException("Unable to update rate-limit settings", exception)
@@ -156,9 +153,11 @@ class RateLimitSettingsService(
         adminId: Long,
         enabled: Boolean,
         expectedVersion: Long,
+        expectedSettingsId: String,
     ): RateLimitSettingsUpdateResult {
         adminAccessService.requireAdmin(adminId)
         require(expectedVersion >= 0) { "expected_version must not be negative" }
+        require(expectedSettingsId.isNotBlank()) { "expected_settings_id must not be blank" }
 
         val previous = getSettings()
         val defaults = defaultSettings()
@@ -175,6 +174,7 @@ class RateLimitSettingsService(
                 UUID.randomUUID().toString(),
                 updatedAt,
                 adminId.toString(),
+                expectedSettingsId,
             )
         } catch (exception: RuntimeException) {
             throw RateLimitUnavailableException("Unable to update API rate-limit switch", exception)
@@ -241,6 +241,83 @@ class RateLimitSettingsService(
         }
     }
 
+    fun recoverSettings(
+        adminId: Long,
+        enabled: Boolean,
+        authenticatedRequestsPerMinute: Int,
+        anonymousRequestsPerMinute: Int,
+        excludedPaths: List<String>,
+        confirmReplacement: Boolean,
+    ): RateLimitSettingsRecoveryResult {
+        adminAccessService.requireAdmin(adminId)
+        require(confirmReplacement) { "confirm_replacement must be true" }
+        require(authenticatedRequestsPerMinute in RateLimitProperties.MIN_REQUESTS_PER_MINUTE..RateLimitProperties.MAX_REQUESTS_PER_MINUTE) {
+            "authenticated_requests_per_minute must be between ${RateLimitProperties.MIN_REQUESTS_PER_MINUTE} and ${RateLimitProperties.MAX_REQUESTS_PER_MINUTE}"
+        }
+        require(anonymousRequestsPerMinute in RateLimitProperties.MIN_REQUESTS_PER_MINUTE..RateLimitProperties.MAX_REQUESTS_PER_MINUTE) {
+            "anonymous_requests_per_minute must be between ${RateLimitProperties.MIN_REQUESTS_PER_MINUTE} and ${RateLimitProperties.MAX_REQUESTS_PER_MINUTE}"
+        }
+        val normalizedPaths = RateLimitPathRules.normalize(excludedPaths)
+        val snapshot = try {
+            redis.execute(readSettingsScript, listOf(SETTINGS_KEY), RECOVERY_SNAPSHOT)
+        } catch (exception: RuntimeException) {
+            throw RateLimitUnavailableException("Unable to read rate-limit recovery snapshot", exception)
+        } ?: throw RateLimitUnavailableException("Redis returned no rate-limit recovery snapshot")
+        val fingerprint = snapshot.firstOrNull() as? String
+            ?: throw RateLimitUnavailableException("Redis returned an invalid rate-limit recovery snapshot")
+        try {
+            parseSettingsSnapshot(snapshot.drop(1))
+            return RateLimitSettingsRecoveryResult.Conflict
+        } catch (_: InvalidRateLimitSettingsException) {
+            // The write script will atomically check that the observed invalid snapshot still exists.
+        }
+
+        val rawPaths = normalizedPaths.joinToString("\n")
+        val settingsId = UUID.randomUUID().toString()
+        val updatedAt = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+        val result = try {
+            redis.execute(
+                recoverSettingsScript,
+                listOf(SETTINGS_KEY),
+                enabled.toString(),
+                authenticatedRequestsPerMinute.toString(),
+                anonymousRequestsPerMinute.toString(),
+                rawPaths,
+                settingsId,
+                updatedAt,
+                adminId.toString(),
+                fingerprint,
+            )
+        } catch (exception: RuntimeException) {
+            throw RateLimitUnavailableException("Unable to recover rate-limit settings", exception)
+        } ?: throw RateLimitUnavailableException("Redis returned no rate-limit recovery result")
+        if (result == UPDATE_RESULT_CONFLICT) return RateLimitSettingsRecoveryResult.Conflict
+        val parts = result.split('|', limit = 3)
+        if (parts.size != 3 || parts[0] != UPDATE_RESULT_UPDATED) {
+            throw RateLimitUnavailableException("Redis returned an invalid rate-limit recovery result")
+        }
+        val version = parts[1].toLongOrNull()?.takeIf { it > 0 }
+            ?: throw RateLimitUnavailableException("Redis returned an invalid recovered rate-limit version")
+        val persistedId = parts[2].takeIf { it == settingsId }
+            ?: throw RateLimitUnavailableException("Redis returned an invalid recovered rate-limit generation")
+        val settings = RateLimitSettings(
+            enabled = enabled,
+            windowSeconds = properties.windowSeconds,
+            authenticatedRequestsPerMinute = authenticatedRequestsPerMinute,
+            anonymousRequestsPerMinute = anonymousRequestsPerMinute,
+            excludedPaths = normalizedPaths,
+            version = version,
+            source = RateLimitSettingsSource.REDIS,
+            updatedAt = LocalDateTime.parse(updatedAt, DateTimeFormatter.ISO_LOCAL_DATE_TIME),
+            updatedBy = adminId,
+            settingsId = persistedId,
+            excludedPathsRaw = rawPaths,
+        )
+        metrics.settingsUpdated()
+        log.warn("Rate-limit settings recovered by administrator {} at version {}", adminId, version)
+        return RateLimitSettingsRecoveryResult.Recovered(settings)
+    }
+
     /** Returns true only for a valid current request path and a configured Spring PathPattern match. */
     fun matchesExcludedPath(settings: RateLimitSettings, request: HttpServletRequest): Boolean {
         val rawPath = request.requestURI.removePrefix(request.contextPath)
@@ -280,27 +357,26 @@ class RateLimitSettingsService(
         )
     }
 
-    private fun parseStoredSettings(values: List<String?>): RateLimitSettings {
-        val byField = SETTINGS_FIELDS.zip(values).toMap()
+    private fun parseStoredSettings(fields: Map<String, String?>): RateLimitSettings {
         // Hashes written before the runtime switch was introduced are safe to treat as enabled.
         // This preserves enforcement and lets the next successful admin update persist the field.
-        val enabled = byField.getValue(ENABLED_FIELD)?.let(::parseEnabled) ?: true
-        val authenticated = parseQuota(byField.getValue(AUTHENTICATED_FIELD), AUTHENTICATED_FIELD)
-        val anonymous = parseQuota(byField.getValue(ANONYMOUS_FIELD), ANONYMOUS_FIELD)
-        val rawPaths = byField.getValue(EXCLUDED_PATHS_FIELD)
+        val enabled = fields[ENABLED_FIELD]?.let(::parseEnabled) ?: true
+        val authenticated = parseQuota(fields[AUTHENTICATED_FIELD], AUTHENTICATED_FIELD)
+        val anonymous = parseQuota(fields[ANONYMOUS_FIELD], ANONYMOUS_FIELD)
+        val rawPaths = fields[EXCLUDED_PATHS_FIELD]
             ?: throw IllegalArgumentException("Missing $EXCLUDED_PATHS_FIELD")
         val paths = RateLimitPathRules.parseStored(rawPaths)
-        val settingsId = byField.getValue(SETTINGS_ID_FIELD)
+        val settingsId = fields[SETTINGS_ID_FIELD]
             ?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
             ?: throw IllegalArgumentException("Missing or invalid $SETTINGS_ID_FIELD")
-        val version = byField.getValue(VERSION_FIELD)
+        val version = fields[VERSION_FIELD]
             ?.toLongOrNull()
             ?.takeIf { it > 0 }
             ?: throw IllegalArgumentException("Missing or invalid $VERSION_FIELD")
-        val updatedAtRaw = byField.getValue(UPDATED_AT_FIELD)
+        val updatedAtRaw = fields[UPDATED_AT_FIELD]
             ?: throw IllegalArgumentException("Missing $UPDATED_AT_FIELD")
         val updatedAt = LocalDateTime.parse(updatedAtRaw, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
-        val updatedBy = byField.getValue(UPDATED_BY_FIELD)
+        val updatedBy = fields[UPDATED_BY_FIELD]
             ?.toLongOrNull()
             ?.takeIf { it > 0 }
             ?: throw IllegalArgumentException("Missing or invalid $UPDATED_BY_FIELD")
@@ -349,13 +425,6 @@ class RateLimitSettingsService(
         return replacement
     }
 
-    private fun logInvalidStoredSettings(exception: Exception) {
-        val fingerprint = "${exception::class.qualifiedName}:${exception.message}"
-        if (lastInvalidSettingsFingerprint.getAndSet(fingerprint) != fingerprint) {
-            log.error("Stored rate-limit settings are invalid: {}", exception.message)
-        }
-    }
-
     private data class CompiledMatchers(
         val settingsId: String,
         val version: Long,
@@ -379,9 +448,13 @@ class RateLimitSettingsService(
         const val UPDATED_AT_FIELD = "updated_at"
         const val UPDATED_BY_FIELD = "updated_by"
         const val DEFAULT_SETTINGS_ID = "default"
+        const val READ_RESULT_ABSENT = "0"
+        const val READ_RESULT_STORED = "1"
+        const val READ_RESULT_INVALID = "E"
         const val UPDATE_RESULT_UPDATED = "1"
         const val UPDATE_RESULT_CONFLICT = "0"
         const val ENABLED_UPDATE_RESULT_PARTS = 9
+        const val RECOVERY_SNAPSHOT = "recovery"
 
         val SETTINGS_FIELDS = listOf(
             ENABLED_FIELD,
@@ -392,6 +465,33 @@ class RateLimitSettingsService(
             VERSION_FIELD,
             UPDATED_AT_FIELD,
             UPDATED_BY_FIELD,
+        )
+
+        val readSettingsSnapshotLua =
+            """
+                local function readSettingsSnapshot()
+                    local kind = redis.call('TYPE', KEYS[1]).ok
+                    if kind == 'none' then return {'$READ_RESULT_ABSENT'}, kind end
+                    if kind ~= 'hash' then return {'$READ_RESULT_INVALID'}, kind end
+                    local fields = redis.call('HMGET', KEYS[1], ${SETTINGS_FIELDS.joinToString(", ") { "'$it'" }})
+                    table.insert(fields, 1, '$READ_RESULT_STORED')
+                    return fields, kind
+                end
+
+                local function fingerprint(snapshot, kind)
+                    return redis.sha1hex(cmsgpack.pack({kind, snapshot}))
+                end
+            """.trimIndent()
+
+        val readSettingsScript = DefaultRedisScript(
+            readSettingsSnapshotLua + "\n" + """
+                local snapshot, kind = readSettingsSnapshot()
+                if ARGV[1] == '$RECOVERY_SNAPSHOT' then
+                    table.insert(snapshot, 1, fingerprint(snapshot, kind))
+                end
+                return snapshot
+            """.trimIndent(),
+            List::class.java,
         )
 
         val updateSettingsScript = DefaultRedisScript(
@@ -406,11 +506,12 @@ class RateLimitSettingsService(
                     if not actual or actual < 1 or not settingsId then return 'E' end
                 else
                     actual = 0
-                    settingsId = ARGV[6]
+                    settingsId = '$DEFAULT_SETTINGS_ID'
                 end
-                if actual ~= tonumber(ARGV[1]) then
+                if actual ~= tonumber(ARGV[1]) or settingsId ~= ARGV[9] then
                     return '0|' .. actual
                 end
+                if exists == 0 then settingsId = ARGV[6] end
 
                 local nextVersion = actual + 1
                 redis.call('HSET', KEYS[1],
@@ -446,14 +547,15 @@ class RateLimitSettingsService(
                     end
                 else
                     actual = 0
-                    settingsId = ARGV[6]
+                    settingsId = '$DEFAULT_SETTINGS_ID'
                     authenticated = ARGV[3]
                     anonymous = ARGV[4]
                     rawPaths = ARGV[5]
                 end
-                if actual ~= tonumber(ARGV[1]) then
+                if actual ~= tonumber(ARGV[1]) or settingsId ~= ARGV[9] then
                     return '0|' .. actual
                 end
+                if exists == 0 then settingsId = ARGV[6] end
 
                 local nextVersion = actual + 1
                 if exists == 1 then
@@ -476,6 +578,33 @@ class RateLimitSettingsService(
                 return table.concat({
                     '1', nextVersion, settingsId, ARGV[2], authenticated, anonymous, rawPaths, ARGV[7], ARGV[8]
                 }, '|')
+            """.trimIndent(),
+            String::class.java,
+        )
+
+        val recoverSettingsScript = DefaultRedisScript(
+            readSettingsSnapshotLua + "\n" + """
+                local snapshot, kind = readSettingsSnapshot()
+                if kind == 'none' or fingerprint(snapshot, kind) ~= ARGV[8] then
+                    return '$UPDATE_RESULT_CONFLICT'
+                end
+                local rawVersion = kind == 'hash' and redis.call('HGET', KEYS[1], '$VERSION_FIELD')
+                local previous = rawVersion and string.match(rawVersion, '^%d+$') and tonumber(rawVersion)
+                local nextVersion = '1'
+                if previous and previous > 0 and previous < 9007199254740991 then
+                    nextVersion = string.format('%.0f', previous + 1)
+                end
+                redis.call('DEL', KEYS[1])
+                redis.call('HSET', KEYS[1],
+                    'enabled', ARGV[1],
+                    'authenticated_requests_per_minute', ARGV[2],
+                    'anonymous_requests_per_minute', ARGV[3],
+                    'excluded_paths', ARGV[4],
+                    'settings_id', ARGV[5],
+                    'version', nextVersion,
+                    'updated_at', ARGV[6],
+                    'updated_by', ARGV[7])
+                return '1|' .. nextVersion .. '|' .. ARGV[5]
             """.trimIndent(),
             String::class.java,
         )

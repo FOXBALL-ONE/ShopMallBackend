@@ -26,8 +26,8 @@ data class AdminJvmStatus(
     val liveThreads: Int,
     val peakThreads: Int,
     val daemonThreads: Int,
-    val gcCollectionCount: Long,
-    val gcCollectionTimeMillis: Long,
+    val gcCollectionCount: Long?,
+    val gcCollectionTimeMillis: Long?,
 )
 
 data class AdminHttpStatus(

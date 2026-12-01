@@ -30,26 +30,16 @@ class LoggingSettingsService(
 
     fun getSettings(): LoggingSettings {
         val values = try {
-            redis.opsForHash<String, String>().multiGet(SETTINGS_KEY, SETTINGS_FIELDS)
+            redis.opsForHash<String, String>().entries(SETTINGS_KEY)
         } catch (exception: RuntimeException) {
             throw LoggingUnavailableException("Unable to read logging settings", exception)
         } ?: throw LoggingUnavailableException("Redis returned no logging settings result")
-        if (values.size != SETTINGS_FIELDS.size) {
-            throw LoggingUnavailableException("Redis returned an incomplete logging settings result")
-        }
-        if (values.all { it == null }) {
-            val exists = try {
-                redis.hasKey(SETTINGS_KEY)
-            } catch (exception: RuntimeException) {
-                throw LoggingUnavailableException("Unable to verify logging settings", exception)
-            }
-            if (!exists) {
-                lastInvalidSettingsFingerprint.set(null)
-                return defaultSettings()
-            }
+        if (values.isEmpty()) {
+            lastInvalidSettingsFingerprint.set(null)
+            return defaultSettings()
         }
         return try {
-            parseStoredSettings(SETTINGS_FIELDS.zip(values).toMap()).also {
+            parseStoredSettings(values).also {
                 lastInvalidSettingsFingerprint.set(null)
             }
         } catch (exception: Exception) {
@@ -67,6 +57,10 @@ class LoggingSettingsService(
     ): LoggingSettingsUpdateResult {
         adminAccessService.requireAdmin(adminId)
         require(command.expectedVersion >= 0) { "expected_version must not be negative" }
+        require(command.expectedSettingsId == DEFAULT_SETTINGS_ID ||
+            runCatching { UUID.fromString(command.expectedSettingsId).toString() == command.expectedSettingsId }.getOrDefault(false)) {
+            "expected_settings_id must be a UUID or default"
+        }
         val rootLevel = LogLevel.parse(command.rootLevel)
         val overrides = parseOverrides(command.loggerOverrides)
         RuntimeLogFormatter.compile(command.outputTemplate)
@@ -88,6 +82,7 @@ class LoggingSettingsService(
                 UUID.randomUUID().toString(),
                 updatedAt,
                 adminId.toString(),
+                command.expectedSettingsId,
             )
         } catch (exception: RuntimeException) {
             throw LoggingUnavailableException("Unable to update logging settings", exception)
@@ -156,8 +151,8 @@ class LoggingSettingsService(
         settingsId = DEFAULT_SETTINGS_ID,
     )
 
-    private fun parseStoredSettings(values: Map<String, String?>): LoggingSettings {
-        val rawOverrides = values.getValue(LOGGER_LEVELS_FIELD)
+    private fun parseStoredSettings(values: Map<String, String>): LoggingSettings {
+        val rawOverrides = values[LOGGER_LEVELS_FIELD]
             ?: throw IllegalArgumentException("Missing $LOGGER_LEVELS_FIELD")
         val node = objectMapper.readTree(rawOverrides)
         require(node.isObject) { "$LOGGER_LEVELS_FIELD must be a JSON object" }
@@ -165,19 +160,19 @@ class LoggingSettingsService(
             name to LogLevel.parse(levelNode.asString())
         }
         validateLoggerOverrides(overrides)
-        val rootLevel = LogLevel.parse(values.getValue(ROOT_LEVEL_FIELD) ?: throw IllegalArgumentException("Missing root level"))
-        val outputTemplate = values.getValue(OUTPUT_TEMPLATE_FIELD)
+        val rootLevel = LogLevel.parse(values[ROOT_LEVEL_FIELD] ?: throw IllegalArgumentException("Missing root level"))
+        val outputTemplate = values[OUTPUT_TEMPLATE_FIELD]
             ?: throw IllegalArgumentException("Missing output template")
         RuntimeLogFormatter.compile(outputTemplate)
-        val settingsId = values.getValue(SETTINGS_ID_FIELD)
+        val settingsId = values[SETTINGS_ID_FIELD]
             ?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
             ?: throw IllegalArgumentException("Missing or invalid settings_id")
-        val version = values.getValue(VERSION_FIELD)?.toLongOrNull()?.takeIf { it > 0 }
+        val version = values[VERSION_FIELD]?.toLongOrNull()?.takeIf { it > 0 }
             ?: throw IllegalArgumentException("Missing or invalid version")
-        val updatedAt = values.getValue(UPDATED_AT_FIELD)
+        val updatedAt = values[UPDATED_AT_FIELD]
             ?.let { LocalDateTime.parse(it, DateTimeFormatter.ISO_LOCAL_DATE_TIME) }
             ?: throw IllegalArgumentException("Missing updated_at")
-        val updatedBy = values.getValue(UPDATED_BY_FIELD)?.toLongOrNull()?.takeIf { it > 0 }
+        val updatedBy = values[UPDATED_BY_FIELD]?.toLongOrNull()?.takeIf { it > 0 }
             ?: throw IllegalArgumentException("Missing or invalid updated_by")
         return LoggingSettings(
             rootLevel = rootLevel,
@@ -240,15 +235,6 @@ class LoggingSettingsService(
         private const val UPDATE_RESULT_CONFLICT = "0"
         private const val MAX_LOGGER_OVERRIDES = 50
         private val LOGGER_NAME_PATTERN = Regex("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*")
-        private val SETTINGS_FIELDS = listOf(
-            ROOT_LEVEL_FIELD,
-            LOGGER_LEVELS_FIELD,
-            OUTPUT_TEMPLATE_FIELD,
-            SETTINGS_ID_FIELD,
-            VERSION_FIELD,
-            UPDATED_AT_FIELD,
-            UPDATED_BY_FIELD,
-        )
         private val updateSettingsScript = DefaultRedisScript(
             """
                 local exists = redis.call('EXISTS', KEYS[1])
@@ -258,9 +244,11 @@ class LoggingSettingsService(
                     actual = tonumber(redis.call('HGET', KEYS[1], 'version'))
                     settingsId = redis.call('HGET', KEYS[1], 'settings_id')
                     if not actual or actual < 1 or not settingsId then return 'E' end
+                    if settingsId ~= ARGV[8] then return '0|' .. actual end
                 else
                     actual = 0
                     settingsId = ARGV[5]
+                    if ARGV[8] ~= '$DEFAULT_SETTINGS_ID' then return '0|0' end
                 end
                 if actual ~= tonumber(ARGV[1]) then return '0|' .. actual end
                 local nextVersion = actual + 1

@@ -3,9 +3,11 @@ package top.foxball.shopmall.logging
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.io.TempDir
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDateTime
@@ -13,6 +15,7 @@ import java.time.ZoneId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RotatingLogFileWriterTest {
@@ -74,6 +77,75 @@ class RotatingLogFileWriterTest {
         writer.write(line, timestamp, "template-b", LogLevel.ERROR)
         assertEquals(1, writer.activeFile().rotationIndex)
         writer.close()
+    }
+
+    @Test
+    fun `writer keeps the file active until the stream has finished closing`() {
+        val properties = LoggingProperties(storagePath = temporaryDirectory.toString())
+        val timestamp = LocalDateTime.parse("2026-08-08T19:25:14.238")
+        lateinit var writer: RotatingLogFileWriter
+        var pathDuringClose: String? = null
+        writer = RotatingLogFileWriter(properties, LoggingMetrics(SimpleMeterRegistry()), null, Clock.systemUTC()) { path ->
+            object : FilterOutputStream(Files.newOutputStream(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                override fun close() {
+                    pathDuringClose = writer.activeFile().relativePath
+                    super.close()
+                }
+            }
+        }
+        writer.use {
+            val line = RenderedLogRecord("line", "line\n".toByteArray(), false)
+            writer.write(line, timestamp, "template-a", LogLevel.INFO)
+        }
+
+        assertEquals("2026/08/08/${timestamp.format(RotatingLogFileWriter.FILE_TIME_FORMAT)}-0.log", pathDuringClose)
+        assertNull(writer.activeFile().relativePath)
+    }
+
+    @Test
+    fun `a flush failure counts only confirmed segments and does not resend buffered bytes`() {
+        val properties = LoggingProperties(storagePath = temporaryDirectory.toString())
+        val registry = SimpleMeterRegistry()
+        val timestamp = LocalDateTime.parse("2026-08-08T19:25:14.238")
+        var streamsOpened = 0
+        var failingWrites = 0
+        var failedPath: Path? = null
+        RotatingLogFileWriter(properties, LoggingMetrics(registry), null, Clock.systemUTC()) { path ->
+            val stream = Files.newOutputStream(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            if (++streamsOpened == 2) {
+                failedPath = path
+                object : FilterOutputStream(stream) {
+                    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                        failingWrites++
+                        throw IOException("fixture: flush write failed")
+                    }
+                }
+            } else {
+                stream
+            }
+        }.use { writer ->
+            val first = FileLogRecord("first\n".toByteArray(), false, timestamp, "template-a", LogLevel.INFO)
+            val second = FileLogRecord("second\n".toByteArray(), false, timestamp, "template-b", LogLevel.INFO)
+            val third = FileLogRecord("third\n".toByteArray(), false, timestamp, "template-b", LogLevel.INFO)
+
+            val result = writer.writeBatch(listOf(first, second, third))
+
+            assertEquals(FileBatchWriteResult(false, 1, 2), result)
+            assertEquals(1, failingWrites)
+            val failedFile = writer.activeFile()
+            assertEquals(0L, failedFile.sizeBytes)
+            assertNull(failedFile.relativePath)
+            assertEquals("fixture: flush write failed", failedFile.lastError)
+            assertEquals(0L, Files.size(requireNotNull(failedPath)))
+            assertEquals(first.bytes.size.toDouble(), registry.counter("shopmall.logging.bytes_written").count())
+            assertEquals(2.0, registry.counter(
+                "shopmall.logging.events", "level", "unknown", "outcome", "failed",
+            ).count())
+
+            assertEquals(FileBatchWriteResult(true, 1, 0), writer.writeBatch(listOf(third)))
+            assertNull(writer.activeFile().lastError)
+            assertEquals(third.bytes.size.toLong(), writer.activeFile().sizeBytes)
+        }
     }
 
     @Test

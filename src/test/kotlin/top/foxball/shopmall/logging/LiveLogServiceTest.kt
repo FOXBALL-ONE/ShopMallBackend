@@ -21,7 +21,7 @@ class LiveLogServiceTest {
 
     @Test
     fun `poll requires admin access and accepts the documented boundary values`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val metrics = LoggingMetrics(SimpleMeterRegistry())
         val adminAccess = mock(AdminAccessService::class.java)
         val buffer = LiveLogBuffer(properties, metrics)
@@ -52,7 +52,7 @@ class LiveLogServiceTest {
 
     @Test
     fun `poll rejects OFF and values outside the live query bounds`() {
-        val properties = LoggingProperties(liveBufferEvents = 100, liveBufferBytes = 256 * 1024)
+        val properties = LoggingProperties(liveBufferEvents = 100)
         val metrics = LoggingMetrics(SimpleMeterRegistry())
         val service = LiveLogService(
             mock(AdminAccessService::class.java),
@@ -107,7 +107,6 @@ class LiveLogServiceTest {
     fun `poll limiter releases permits after success rejection and failure`() {
         val properties = LoggingProperties(
             liveBufferEvents = 100,
-            liveBufferBytes = 256 * 1024,
             liveMaxNodePolls = 1,
             liveMaxAdminPolls = 1,
         )

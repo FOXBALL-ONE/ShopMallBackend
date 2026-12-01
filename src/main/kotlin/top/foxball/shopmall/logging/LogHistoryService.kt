@@ -62,20 +62,43 @@ class LogHistoryService(
         summaries
     }
 
-    suspend fun listFiles(adminId: Long, date: LocalDate, cursor: Int, limit: Int): HistoryFilePage =
-        withContext(historyIoDispatcher) {
+    suspend fun listFiles(
+        adminId: Long,
+        date: LocalDate,
+        cursor: Int,
+        limit: Int,
+        afterFile: String? = null,
+    ): HistoryFilePage = withContext(historyIoDispatcher) {
         adminAccessService.requireAdmin(adminId)
         validateReadableDate(date)
         require(cursor >= 0) { "cursor must not be negative" }
         require(limit in 1..500) { "limit must be between 1 and 500" }
+        val boundary = afterFile?.let {
+            val match = requireNotNull(FILE_PATTERN.matchEntire(it)) { "Invalid after_file" }
+            val time = runCatching {
+                LocalDateTime.parse(match.groupValues[1], RotatingLogFileWriter.FILE_TIME_FORMAT)
+            }.getOrNull()
+            val rotation = match.groupValues[2].toIntOrNull()
+            require(time != null && time.toLocalDate() == date && rotation != null) { "Invalid after_file" }
+            time to rotation
+        }
         val files = scanDateFiles(date).sortedWith(
             compareByDescending<HistoricalLogFile> { it.fileTime }.thenByDescending { it.rotationIndex },
         )
-        val page = files.drop(cursor).take(limit)
+        val start = if (boundary == null) cursor else {
+            files.indexOfFirst { file ->
+                file.fileTime < boundary.first ||
+                    (file.fileTime == boundary.first && file.rotationIndex < boundary.second)
+            }.takeIf { it >= 0 } ?: files.size
+        }
+        val page = files.drop(start).take(limit)
+        // Keep the numeric offset for callers using the legacy API.
+        val nextCursor = (start + page.size).takeIf { page.isNotEmpty() && it < files.size }
         metrics.historyRead("success")
         HistoryFilePage(
             files = page,
-            nextCursor = (cursor + page.size).takeIf { it < files.size },
+            nextCursor = nextCursor,
+            nextAfterFile = nextCursor?.let { page.last().filename },
         )
     }
 
@@ -114,22 +137,24 @@ class LogHistoryService(
             val lines = ArrayList<HistoryLogLine>(limit)
             var position = startOffset
             var eof = true
-            RandomAccessFile(path.toFile(), "r").use { file ->
+            var reachedPartialTail = false
+            val (active, finalSize) = RandomAccessFile(path.toFile(), "r").use { file ->
                 val reader = BufferedLogLineReader(file, size, startOffset)
                 while (reader.position < size) {
                     val lineStart = reader.position
-                    val bytes = reader.readLine()
+                    // A page can carry one complete long line. Later lines must fit the remaining budget.
+                    val maxLineBytes = if (lineStart == startOffset) {
+                        MAX_HISTORY_LINE_BYTES
+                    } else {
+                        MAX_READ_BYTES - (lineStart - startOffset).toInt()
+                    }
+                    val bytes = reader.readLine(maxLineBytes)
                     if (bytes == null) {
+                        reachedPartialTail = reader.position == size
                         eof = false
-                        position = lineStart
                         break
                     }
                     position = reader.position
-                    if (position - startOffset > MAX_READ_BYTES && lines.isNotEmpty()) {
-                        position = lineStart
-                        eof = false
-                        break
-                    }
                     val text = bytes.toString(StandardCharsets.UTF_8)
                     if (needle.isEmpty() || text.contains(needle, ignoreCase = true)) {
                         lines += HistoryLogLine(lineStart, position, text)
@@ -139,15 +164,21 @@ class LogHistoryService(
                         break
                     }
                 }
+                val active = runtimeLoggingManager.snapshot().activeFile.relativePath == relativePath(path)
+                // A rotation can finish writing the last record after the read's length snapshot.
+                active to if (active) size else file.length()
             }
+            val grewDuringRotation = finalSize > size
+            val truncatedTail = reachedPartialTail && !active && !grewDuringRotation
             metrics.historyRead("success")
             HistoryContentPage(
                 filename = path.name,
-                fileSizeBytes = size,
-                active = runtimeLoggingManager.snapshot().activeFile.relativePath == relativePath(path),
+                fileSizeBytes = finalSize,
+                active = active,
                 lines = lines,
-                nextOffset = position,
-                eof = eof,
+                nextOffset = if (truncatedTail) size else position,
+                eof = (eof && !grewDuringRotation) || truncatedTail,
+                truncatedTail = truncatedTail,
             )
         }
     }
@@ -268,21 +299,40 @@ class LogHistoryService(
     }
 
     private fun tailStartOffset(path: Path, size: Long, limit: Int): Long {
-        if (size == 0L) return 0
-        val searchBytes = min(size, MAX_TAIL_SCAN_BYTES.toLong())
-        val start = size - searchBytes
+        val scanStart = (size - MAX_HISTORY_LINE_BYTES).coerceAtLeast(0)
+        var newestLineEnd = 0L
+        var firstLineStart = scanStart
+        var completeLines = 0
         RandomAccessFile(path.toFile(), "r").use { reader ->
-            reader.seek(start)
-            val bytes = ByteArray(searchBytes.toInt())
-            reader.readFully(bytes)
-            var newlines = 0
-            for (index in bytes.indices.reversed()) {
-                if (bytes[index] == '\n'.code.toByte() && ++newlines > limit) {
-                    return start + index + 1
+            val buffer = ByteArray(READ_BUFFER_BYTES)
+            var end = size
+            while (end > scanStart) {
+                val length = min(buffer.size.toLong(), end - scanStart).toInt()
+                val start = end - length
+                reader.seek(start)
+                reader.readFully(buffer, 0, length)
+                for (index in length - 1 downTo 0) {
+                    if (buffer[index] != '\n'.code.toByte()) continue
+                    val boundary = start + index + 1
+                    if (newestLineEnd == 0L) {
+                        // Ignore a trailing partial line when choosing the tail window.
+                        newestLineEnd = boundary
+                    } else {
+                        if (completeLines > 0 && newestLineEnd - boundary > MAX_READ_BYTES) {
+                            return firstLineStart
+                        }
+                        firstLineStart = boundary
+                        if (++completeLines == limit) return firstLineStart
+                    }
                 }
+                end = start
             }
         }
-        return start
+        return if (scanStart == 0L && (completeLines == 0 || newestLineEnd <= MAX_READ_BYTES)) {
+            0
+        } else {
+            firstLineStart
+        }
     }
 
     /** A client cursor is trusted only as a byte position, never as a line boundary. */
@@ -321,7 +371,7 @@ class LogHistoryService(
             reader.seek(startOffset)
         }
 
-        fun readLine(): ByteArray? {
+        fun readLine(maxLineBytes: Int): ByteArray? {
             val output = ByteArrayOutputStream()
             while (position < snapshotSize) {
                 if (bufferIndex >= bufferLimit) {
@@ -340,17 +390,13 @@ class LogHistoryService(
                 }
                 if (newlineIndex >= 0) {
                     val length = newlineIndex - bufferIndex
-                    if (output.size() + length > MAX_READ_BYTES) {
-                        throw IllegalArgumentException("A log line exceeds the history read limit")
-                    }
+                    if (output.size() + length >= maxLineBytes) return null
                     output.write(buffer, bufferIndex, length)
                     bufferIndex = newlineIndex + 1
                     position += length + 1L
                     return output.toByteArray()
                 }
-                if (output.size() + available > MAX_READ_BYTES) {
-                    throw IllegalArgumentException("A log line exceeds the history read limit")
-                }
+                if (output.size() + available >= maxLineBytes) return null
                 output.write(buffer, bufferIndex, available)
                 bufferIndex += available
                 position += available
@@ -383,11 +429,11 @@ class LogHistoryService(
     companion object {
         const val MAX_QUERY_LENGTH = 128
         const val MAX_READ_BYTES = 1_024 * 1_024
-        const val MAX_TAIL_SCAN_BYTES = 1_024 * 1_024
         const val READ_BUFFER_BYTES = 16 * 1_024
         const val WINDOWS_REPARSE_POINT = 0x400
         const val NANOS_PER_MILLISECOND = 1_000_000
         private const val HISTORY_IO_PARALLELISM = 4
+        private val MAX_HISTORY_LINE_BYTES = LoggingProperties.MAX_FILE_SIZE_BYTES.toInt()
         val FILE_PATTERN = Regex("(\\d{8}T\\d{6}\\.\\d{3})-(0|[1-9]\\d*)\\.log")
         val YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy")
         val MONTH_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM")

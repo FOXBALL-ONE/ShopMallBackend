@@ -26,10 +26,12 @@ import top.foxball.shopmall.logging.LoggingSettingsService
 import top.foxball.shopmall.logging.LoggingSettingsUpdateResult
 import top.foxball.shopmall.logging.RuntimeLoggingManager
 import top.foxball.shopmall.logging.UpdateLoggingSettingsCommand
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.util.UUID
 
 /** @folder 管理端/日志中心 */
 @Validated
@@ -42,7 +44,46 @@ class AdminLogController(
     private val liveLogService: LiveLogService,
     private val historyService: LogHistoryService,
     private val builder: ResponseBuilder,
+    private val adminAccessService: AdminAccessService,
 ) {
+    // A new process must restart history paging, even when it reuses the configured instance name.
+    private val historySource = UUID.randomUUID().toString()
+
+    /** @api 获取本机日志写入与配置同步状态 */
+    @GetMapping("/status")
+    fun getStatus(@AuthenticationPrincipal adminId: Long): ResponseEntity<Response> {
+        data class Response(
+            @param:JsonProperty("effective_version") val effectiveVersion: Long,
+            @param:JsonProperty("runtime_status") val runtimeStatus: String,
+            @param:JsonProperty("runtime_error") val runtimeError: String?,
+            @param:JsonProperty("instance_id") val instanceId: String,
+            @param:JsonProperty("storage_path") val storagePath: String,
+            @param:JsonProperty("time_zone") val timeZone: String,
+            @param:JsonProperty("max_file_size_bytes") val maxFileSizeBytes: Long,
+            @param:JsonProperty("retention_days") val retentionDays: Int,
+            @param:JsonProperty("active_file") val activeFile: String?,
+            @param:JsonProperty("active_file_size_bytes") val activeFileSizeBytes: Long,
+            @param:JsonProperty("last_file_error") val lastFileError: String?,
+        )
+
+        adminAccessService.requireAdmin(adminId)
+        val runtime = runtimeLoggingManager.snapshot()
+        val rs = Response(
+            effectiveVersion = runtime.effectiveVersion,
+            runtimeStatus = runtime.status.name,
+            runtimeError = runtime.lastError,
+            instanceId = properties.instanceId,
+            storagePath = properties.rootPath.toString(),
+            timeZone = properties.timeZone,
+            maxFileSizeBytes = properties.maxFileSize.toBytes(),
+            retentionDays = properties.retentionDays,
+            activeFile = runtime.activeFile.relativePath,
+            activeFileSizeBytes = runtime.activeFile.sizeBytes,
+            lastFileError = runtime.activeFile.lastError,
+        )
+        return builder.ok().header("Cache-Control", requireNotNull(CacheControl.noStore().headerValue)).data(rs).build()
+    }
+
     /** @api 获取日志运行设置及本机输出状态 */
     @GetMapping("/settings")
     fun getSettings(
@@ -61,8 +102,10 @@ class AdminLogController(
             val source: String,
             @param:JsonProperty("updated_at") val updatedAt: LocalDateTime?,
             @param:JsonProperty("updated_by") val updatedBy: Long?,
+            @param:JsonProperty("settings_id") val settingsId: String,
             @param:JsonProperty("effective_version") val effectiveVersion: Long,
             @param:JsonProperty("runtime_status") val runtimeStatus: String,
+            @param:JsonProperty("runtime_error") val runtimeError: String?,
             @param:JsonProperty("instance_id") val instanceId: String,
             @param:JsonProperty("storage_path") val storagePath: String,
             @param:JsonProperty("time_zone") val timeZone: String,
@@ -83,8 +126,10 @@ class AdminLogController(
             source = settings.source.name,
             updatedAt = settings.updatedAt,
             updatedBy = settings.updatedBy,
+            settingsId = settings.settingsId,
             effectiveVersion = runtime.effectiveVersion,
             runtimeStatus = runtime.status.name,
+            runtimeError = runtime.lastError,
             instanceId = properties.instanceId,
             storagePath = properties.rootPath.toString(),
             timeZone = properties.timeZone,
@@ -92,7 +137,7 @@ class AdminLogController(
             retentionDays = properties.retentionDays,
             activeFile = runtime.activeFile.relativePath,
             activeFileSizeBytes = runtime.activeFile.sizeBytes,
-            lastFileError = runtime.activeFile.lastError ?: runtime.lastError,
+            lastFileError = runtime.activeFile.lastError,
         )
         return builder.ok().data(rs).build()
     }
@@ -121,6 +166,7 @@ class AdminLogController(
         @RequestParam("logger_override", required = false) loggerOverrides: List<String>?,
         @RequestParam("output_template") @Size(min = 1, max = 1024) outputTemplate: String,
         @RequestParam("expected_version") @Min(0) expectedVersion: Long,
+        @RequestParam("expected_settings_id") expectedSettingsId: String,
     ): ResponseEntity<Response> {
         data class ConflictResponse(
             @param:JsonProperty("actual_version") val actualVersion: Long,
@@ -132,6 +178,7 @@ class AdminLogController(
         )
 
         data class Response(
+            @param:JsonProperty("saved_settings_active") val savedSettingsActive: Boolean,
             @param:JsonProperty("root_level") val rootLevel: String,
             @param:JsonProperty("logger_overrides") val loggerOverrides: List<LoggerOverrideData>,
             @param:JsonProperty("output_template") val outputTemplate: String,
@@ -139,8 +186,10 @@ class AdminLogController(
             val source: String,
             @param:JsonProperty("updated_at") val updatedAt: LocalDateTime?,
             @param:JsonProperty("updated_by") val updatedBy: Long?,
+            @param:JsonProperty("settings_id") val settingsId: String,
             @param:JsonProperty("effective_version") val effectiveVersion: Long,
             @param:JsonProperty("runtime_status") val runtimeStatus: String,
+            @param:JsonProperty("runtime_error") val runtimeError: String?,
             @param:JsonProperty("instance_id") val instanceId: String,
             @param:JsonProperty("storage_path") val storagePath: String,
             @param:JsonProperty("time_zone") val timeZone: String,
@@ -156,6 +205,7 @@ class AdminLogController(
             loggerOverrides = loggerOverrides ?: emptyList(),
             outputTemplate = outputTemplate,
             expectedVersion = expectedVersion,
+            expectedSettingsId = expectedSettingsId,
         )
         val result = settingsService.updateSettings(adminId, command)
         if (result is LoggingSettingsUpdateResult.Conflict) {
@@ -166,7 +216,8 @@ class AdminLogController(
                 .build()
         }
         val settings = (result as LoggingSettingsUpdateResult.Updated).settings
-        runtimeLoggingManager.apply(settings)
+        // The saved snapshot may be stale by the time the Redis write result arrives.
+        runtimeLoggingManager.reconcile()
         val runtime = runtimeLoggingManager.snapshot()
         org.slf4j.LoggerFactory.getLogger("top.foxball.shopmall.logging.audit").info(
             "Logging settings updated by administrator {}: root_level={}, logger_overrides={}, version={}",
@@ -176,6 +227,7 @@ class AdminLogController(
             settings.version,
         )
         val rs = Response(
+            savedSettingsActive = runtime.effectiveSettingsId == settings.settingsId && runtime.effectiveVersion == settings.version,
             rootLevel = settings.rootLevel.name,
             loggerOverrides = settings.loggerLevels.map { (name, level) -> LoggerOverrideData(name, level.name) },
             outputTemplate = settings.outputTemplate,
@@ -183,8 +235,10 @@ class AdminLogController(
             source = settings.source.name,
             updatedAt = settings.updatedAt,
             updatedBy = settings.updatedBy,
+            settingsId = settings.settingsId,
             effectiveVersion = runtime.effectiveVersion,
             runtimeStatus = runtime.status.name,
+            runtimeError = runtime.lastError,
             instanceId = properties.instanceId,
             storagePath = properties.rootPath.toString(),
             timeZone = properties.timeZone,
@@ -192,7 +246,7 @@ class AdminLogController(
             retentionDays = properties.retentionDays,
             activeFile = runtime.activeFile.relativePath,
             activeFileSizeBytes = runtime.activeFile.sizeBytes,
-            lastFileError = runtime.activeFile.lastError ?: runtime.lastError,
+            lastFileError = runtime.activeFile.lastError,
         )
         return builder.ok().data(rs).build()
     }
@@ -207,7 +261,7 @@ class AdminLogController(
         @RequestParam("logger_prefix", required = false) @Size(max = 200) loggerPrefix: String?,
         @RequestParam("query", required = false) @Size(max = 128) query: String?,
         @RequestParam("limit", defaultValue = "200") @Min(1) @Max(500) limit: Int,
-        @RequestParam("wait_seconds", defaultValue = "20") @Min(0) @Max(20) waitSeconds: Int,
+        @RequestParam("wait_seconds", required = false) @Min(0) @Max(20) waitSeconds: Int?,
     ): ResponseEntity<Response> {
         data class EventData(
             val sequence: Long,
@@ -240,7 +294,7 @@ class AdminLogController(
                 loggerPrefix = loggerPrefix?.takeIf { it.isNotBlank() },
                 query = query?.takeIf { it.isNotBlank() },
                 limit = limit,
-                waitSeconds = waitSeconds,
+                waitSeconds = waitSeconds ?: properties.liveMaxWaitSeconds,
             ),
         )
         val rs = Response(
@@ -280,10 +334,13 @@ class AdminLogController(
             @param:JsonProperty("size_bytes") val sizeBytes: Long,
         )
 
-        data class Response(val dates: List<DateData>)
+        data class Response(
+            @param:JsonProperty("history_source") val historySource: String,
+            val dates: List<DateData>,
+        )
 
         val dates = historyService.listDates(adminId, fromDate, toDate)
-        val rs = Response(dates.map { date -> DateData(date.date, date.fileCount, date.sizeBytes) })
+        val rs = Response(historySource, dates.map { date -> DateData(date.date, date.fileCount, date.sizeBytes) })
         return builder.ok().header("Cache-Control", requireNotNull(CacheControl.noStore().headerValue)).data(rs).build()
     }
 
@@ -293,6 +350,7 @@ class AdminLogController(
         @AuthenticationPrincipal adminId: Long,
         @RequestParam("date") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) date: LocalDate,
         @RequestParam("cursor", defaultValue = "0") @Min(0) cursor: Int,
+        @RequestParam("after_file", required = false) @Size(max = 34) afterFile: String?,
         @RequestParam("limit", defaultValue = "100") @Min(1) @Max(500) limit: Int,
     ): ResponseEntity<Response> {
         data class FileData(
@@ -306,12 +364,16 @@ class AdminLogController(
         )
 
         data class Response(
+            @param:JsonProperty("history_source") val historySource: String,
             val files: List<FileData>,
+            @param:JsonProperty("applied_after_file") val appliedAfterFile: String?,
             @param:JsonProperty("next_cursor") val nextCursor: Int?,
+            @param:JsonProperty("next_after_file") val nextAfterFile: String?,
         )
 
-        val page = historyService.listFiles(adminId, date, cursor, limit)
+        val page = historyService.listFiles(adminId, date, cursor, limit, afterFile)
         val rs = Response(
+            historySource = historySource,
             files = page.files.map { file ->
                 FileData(
                     date = file.date,
@@ -323,7 +385,9 @@ class AdminLogController(
                     active = file.active,
                 )
             },
+            appliedAfterFile = afterFile,
             nextCursor = page.nextCursor,
+            nextAfterFile = page.nextAfterFile,
         )
         return builder.ok().header("Cache-Control", requireNotNull(CacheControl.noStore().headerValue)).data(rs).build()
     }
@@ -347,12 +411,14 @@ class AdminLogController(
         )
 
         data class Response(
+            @param:JsonProperty("history_source") val historySource: String,
             val filename: String,
             @param:JsonProperty("file_size_bytes") val fileSizeBytes: Long,
             val active: Boolean,
             val lines: List<LineData>,
             @param:JsonProperty("next_offset") val nextOffset: Long,
             val eof: Boolean,
+            @param:JsonProperty("truncated_tail") val truncatedTail: Boolean,
         )
 
         val page: HistoryContentPage = historyService.readContent(
@@ -366,12 +432,14 @@ class AdminLogController(
             limit = limit,
         )
         val rs = Response(
+            historySource = historySource,
             filename = page.filename,
             fileSizeBytes = page.fileSizeBytes,
             active = page.active,
             lines = page.lines.map { line -> LineData(line.offset, line.nextOffset, line.text) },
             nextOffset = page.nextOffset,
             eof = page.eof,
+            truncatedTail = page.truncatedTail,
         )
         return builder.ok().header("Cache-Control", requireNotNull(CacheControl.noStore().headerValue)).data(rs).build()
     }
