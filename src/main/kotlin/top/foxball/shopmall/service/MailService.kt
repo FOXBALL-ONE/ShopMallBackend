@@ -20,9 +20,19 @@ interface MailService {
 
     /**
      * 校验 [email] 的验证码：验证码、[userAgent]、[userId] 必须与签发时完全一致。
-     * 通过后立即删除该验证码（一次性使用）。任一不匹配或已过期抛
+     * 通过后执行 [beforeConsume] 的业务预检。事务内先预占验证码，提交后消费，回滚后释放；
+     * 无事务时直接消费。任一不匹配或已过期抛
      * [top.foxball.shopmall.handler.VerificationCodeInvalidException]；
      * 校验失败次数达上限抛 [top.foxball.shopmall.handler.VerificationCodeRateLimitException]。
      */
+    fun verifyCode(
+        email: String,
+        code: String,
+        userAgent: String,
+        userId: Long?,
+        beforeConsume: () -> Unit,
+    )
+
+    /** 校验成功后立即消费验证码。 */
     fun verifyCode(email: String, code: String, userAgent: String, userId: Long?)
 }

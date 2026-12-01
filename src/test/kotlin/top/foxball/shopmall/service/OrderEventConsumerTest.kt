@@ -25,8 +25,8 @@ import top.foxball.shopmall.config.OrderProperties
 import top.foxball.shopmall.service.impl.OrderEventConsumer
 import top.foxball.shopmall.service.impl.OutboxClaimFailure
 import top.foxball.shopmall.service.impl.OutboxMessageHandler
-import top.foxball.shopmall.service.impl.ShipmentDeliveryFailure
-import top.foxball.shopmall.service.impl.ShipmentOutboxLease
+import top.foxball.shopmall.service.impl.OutboxDeliveryFailure
+import top.foxball.shopmall.service.impl.OutboxDeliveryLease
 import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -158,13 +158,14 @@ class OrderEventConsumerTest {
     @Test
     fun `consumer stores only exception class and acknowledges a failure scheduled for retry`() {
         val record = streamRecord(mapOf("outboxId" to "44"))
-        doThrow(IllegalStateException("secret provider payload and customer email"))
+        val lease = OutboxDeliveryLease("3-0")
+        doThrow(OutboxDeliveryFailure(lease, IllegalStateException("provider unavailable")))
             .`when`(handler).handle(44, "", 0, "", "3-0")
-        `when`(handler.recordFailure(44, "IllegalStateException", null)).thenReturn(false)
+        `when`(handler.recordFailure(44, "IllegalStateException", lease)).thenReturn(false)
 
         consumer.poll()
 
-        verify(handler).recordFailure(44, "IllegalStateException", null)
+        verify(handler).recordFailure(44, "IllegalStateException", lease)
         verify(operations).acknowledge("order:events", "order-consumer-group", record.id)
         verify(operations, never()).add(
             ArgumentMatchers.eq("order:events:dead"),
@@ -177,13 +178,14 @@ class OrderEventConsumerTest {
     fun `exhausted failure adds a dead letter without the exception message`() {
         val values = mapOf("outboxId" to "44", "aggregateId" to "0", "aggregateType" to "PAYMENT", "eventType" to "STRIPE_WEBHOOK")
         val record = streamRecord(values)
-        doThrow(IllegalArgumentException("sensitive failure details"))
+        val lease = OutboxDeliveryLease("3-0")
+        doThrow(OutboxDeliveryFailure(lease, IllegalArgumentException("provider response invalid")))
             .`when`(handler).handle(44, "PAYMENT", 0, "STRIPE_WEBHOOK", "3-0")
-        `when`(handler.recordFailure(44, "IllegalArgumentException", null)).thenReturn(true)
+        `when`(handler.recordFailure(44, "IllegalArgumentException", lease)).thenReturn(true)
 
         consumer.poll()
 
-        verify(handler).recordFailure(44, "IllegalArgumentException", null)
+        verify(handler).recordFailure(44, "IllegalArgumentException", lease)
         verify(operations).add(
             ArgumentMatchers.eq("order:events:dead"),
             ArgumentMatchers.eq(values),
@@ -195,9 +197,10 @@ class OrderEventConsumerTest {
     @Test
     fun `failure recording outage leaves stream entry pending for reclaim`() {
         val record = streamRecord(mapOf("outboxId" to "44"))
-        doThrow(IllegalStateException("SMTP unavailable"))
+        val lease = OutboxDeliveryLease("3-0")
+        doThrow(OutboxDeliveryFailure(lease, IllegalStateException("SMTP unavailable")))
             .`when`(handler).handle(44, "", 0, "", "3-0")
-        `when`(handler.recordFailure(44, "IllegalStateException", null))
+        `when`(handler.recordFailure(44, "IllegalStateException", lease))
             .thenThrow(IllegalStateException("database unavailable"))
 
         consumer.poll()
@@ -231,8 +234,8 @@ class OrderEventConsumerTest {
             "eventType" to "SHIPMENT_DISPATCHED",
         )
         val record = streamRecord(values)
-        val lease = ShipmentOutboxLease("3-0")
-        doThrow(ShipmentDeliveryFailure(lease, IllegalStateException("SMTP unavailable")))
+        val lease = OutboxDeliveryLease("3-0")
+        doThrow(OutboxDeliveryFailure(lease, IllegalStateException("SMTP unavailable")))
             .`when`(handler).handle(44, "SHIPMENT", 30, "SHIPMENT_DISPATCHED", "3-0")
         `when`(handler.recordFailure(44, "IllegalStateException", lease)).thenReturn(false)
 

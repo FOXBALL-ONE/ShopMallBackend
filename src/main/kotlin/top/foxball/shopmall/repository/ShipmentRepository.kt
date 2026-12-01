@@ -28,7 +28,9 @@ private const val CURRENT_SHIPMENT_TASK_ERROR =
         "and e.status in ('DEAD', 'NEEDS_REPLAY') " +
         "and ((e.eventType = 'SHIPMENT_LABEL_REQUESTED' and s.trackingNo is null " +
         "and s.status in ('LABEL_PENDING', 'CANCEL_PENDING')) " +
-        "or (e.eventType = 'SHIPMENT_CANCEL_REQUESTED' and s.status = 'CANCEL_PENDING')) " +
+        "or (e.eventType = 'SHIPMENT_CANCEL_REQUESTED' and s.status = 'CANCEL_PENDING') " +
+        "or (e.eventType = 'SHIPMENT_DISPATCHED' and s.status in ('IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED') " +
+        "and exists (select o.id from OrderEntity o where o.id = s.orderId and o.status <> 'DELETED'))) " +
         "and $IS_LATEST_SHIPMENT_TASK)"
 
 interface ShipmentIdentity {

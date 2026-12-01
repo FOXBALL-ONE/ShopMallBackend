@@ -41,7 +41,7 @@ class ShoppingCartConditionalRemovalIntegrationTest @Autowired constructor(
     private val transactions = TransactionTemplate(transactionManager)
 
     @Test
-    fun `conditional delete reads the latest committed quantity preserves ownership and is repeatable`() {
+    fun `legacy and stale cleanup preserve an edited line while matching and manual deletes still work`() {
         val fixture = requireNotNull(transactions.execute {
             val suffix = UUID.randomUUID().toString().replace("-", "").take(12)
             val customer = User(email = "$suffix@example.test", username = suffix, password = "encoded-password")
@@ -65,15 +65,21 @@ class ShoppingCartConditionalRemovalIntegrationTest @Autowired constructor(
         })
         val (customerId, otherId, itemId, variantId) = fixture
 
-        // Another tab commits its quantity change after the order captured quantity 2.
+        val original = service.getCart(customerId).items.single()
+        val originalUpdatedAt = assertNotNull(original.updatedAt)
         service.updateItem(customerId, itemId, 3)
-        assertEquals(3, assertNotNull(service.removeItem(customerId, itemId, 2)).items.single().quantity)
-        assertEquals(3, service.getCart(customerId).items.single().quantity)
-        assertFailsWith<ForbiddenException> { service.removeItem(otherId, itemId, 3) }
-        assertEquals(3, service.getCart(customerId).items.single().quantity)
+        service.updateItem(customerId, itemId, original.quantity)
+        val restored = service.getCart(customerId).items.single()
+        val restoredUpdatedAt = assertNotNull(restored.updatedAt)
 
-        assertTrue(assertNotNull(service.removeItem(customerId, itemId, 3)).items.isEmpty())
-        assertTrue(assertNotNull(service.removeItem(customerId, itemId, 3)).items.isEmpty())
+        assertTrue(originalUpdatedAt != restoredUpdatedAt)
+        assertEquals(restored, assertNotNull(service.removeItem(customerId, itemId, original.quantity)).items.single())
+        assertEquals(restored, assertNotNull(service.removeItem(customerId, itemId, original.quantity, originalUpdatedAt)).items.single())
+        assertFailsWith<ForbiddenException> { service.removeItem(otherId, itemId, original.quantity) }
+        assertEquals(restored, service.getCart(customerId).items.single())
+
+        assertTrue(assertNotNull(service.removeItem(customerId, itemId, restored.quantity, restoredUpdatedAt)).items.isEmpty())
+        assertTrue(assertNotNull(service.removeItem(customerId, itemId, restored.quantity, restoredUpdatedAt)).items.isEmpty())
         assertTrue(service.getCart(customerId).items.isEmpty())
 
         val replacement = service.addItem(customerId, variantId, 2).items.single()

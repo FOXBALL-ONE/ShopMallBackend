@@ -7,9 +7,9 @@ import jakarta.validation.constraints.Email
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Pattern
 import jakarta.validation.constraints.Size
-import org.springframework.format.annotation.DateTimeFormat
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
+import org.springframework.transaction.annotation.Transactional
 import org.springframework.validation.annotation.Validated
 import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
@@ -23,6 +23,7 @@ import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
 import top.foxball.shopmall.entity.jdbc.LengthUnit
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.entity.jdbc.WeightUnit
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.service.MailService
 import top.foxball.shopmall.service.UserService
 import top.foxball.shopmall.shared.Response
@@ -30,6 +31,7 @@ import top.foxball.shopmall.shared.ResponseBuilder
 import java.math.BigDecimal
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.format.DateTimeParseException
 import java.util.UUID
 
 /**
@@ -53,9 +55,10 @@ class UserController(
      * @param marketingConsent 是否同意营销信息
      */
     @PostMapping("/api/users/Register")
+    @Transactional
     fun createUser(
         @RequestHeader("User-Agent", required = false) userAgent: String?,
-        @RequestParam("email") @NotBlank @Email email: String,
+        @RequestParam("email") @NotBlank @Email @Size(max = 100) email: String,
         @RequestParam("username") @NotBlank @Size(min = 3, max = 50) username: String,
         @RequestParam("password") @NotBlank @Size(min = 8, max = 72) password: String,
         @RequestParam("verification_code") @NotBlank @Pattern(regexp = "^\\d{6}$") verificationCode: String,
@@ -81,7 +84,10 @@ class UserController(
             val createdAt: LocalDateTime?,
         )
 
-        mailService.verifyCode(email, verificationCode, userAgent.orEmpty(), null)
+        if ('@' in username) throw ParamErrorException("用户名不能包含 @")
+        mailService.verifyCode(email, verificationCode, userAgent.orEmpty(), null) {
+            userService.requireAvailableRegistrationIdentity(username, email)
+        }
         val user = userService.createUser(
             User(
                 email = email,
@@ -542,11 +548,11 @@ class UserController(
      * @param id 用户 ID
      * @param firstName 名
      * @param lastName 姓
-     * @param phone 电话
-     * @param avatar 头像
+     * @param phone 电话，传空字符串清空，省略时保留
+     * @param avatar 头像，传空字符串清空，省略时保留
      * @param locale 语言区域
      * @param currency 币种
-     * @param birthday 生日
+     * @param birthday ISO-8601 生日，传空字符串清空，省略时保留
      * @param bust 胸围
      * @param waist 腰围
      * @param hip 臀围
@@ -565,11 +571,11 @@ class UserController(
         @AuthenticationPrincipal currentUserId: Long,
         @RequestParam("first_name", required = false) @Size(max = 50) firstName: String?,
         @RequestParam("last_name", required = false) @Size(max = 50) lastName: String?,
-        @RequestParam("phone", required = false) @Pattern(regexp = "^\\+[1-9]\\d{7,14}$") phone: String?,
+        @RequestParam("phone", required = false) @Pattern(regexp = "^(?:\\+[1-9]\\d{7,14})?$") phone: String?,
         @RequestParam("avatar", required = false) @Size(max = 512) avatar: String?,
         @RequestParam("locale", required = false) @Size(max = 16) locale: String?,
         @RequestParam("currency", required = false) @Size(max = 3) currency: String?,
-        @RequestParam("birthday", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) birthday: LocalDate?,
+        @RequestParam("birthday", required = false) birthday: String?,
         @RequestParam("bust", required = false) @DecimalMin("0.01") @Digits(integer = 4, fraction = 2) bust: BigDecimal?,
         @RequestParam("waist", required = false) @DecimalMin("0.01") @Digits(integer = 4, fraction = 2) waist: BigDecimal?,
         @RequestParam("hip", required = false) @DecimalMin("0.01") @Digits(integer = 4, fraction = 2) hip: BigDecimal?,
@@ -602,14 +608,19 @@ class UserController(
         )
 
         if (id != currentUserId) return builder.forbidden().message("只能更新自己的用户信息").build()
+        val birthdayValue = try {
+            birthday?.takeIf(String::isNotEmpty)?.let(LocalDate::parse)
+        } catch (_: DateTimeParseException) {
+            throw ParamErrorException("生日必须使用 ISO-8601 日期格式（如 2000-01-31）")
+        }
         val updated = userService.updateProfile(id) { user ->
             firstName?.let { user.firstName = it }
             lastName?.let { user.lastName = it }
-            phone?.let { user.phone = it }
-            avatar?.let { user.avatar = it }
+            phone?.let { user.phone = it.ifEmpty { null } }
+            avatar?.let { user.avatar = it.ifEmpty { null } }
             locale?.let { user.locale = it }
             currency?.let { user.currency = it }
-            birthday?.let { user.birthday = it }
+            if (birthday != null) user.birthday = birthdayValue
             bust?.let { user.bust = it }
             waist?.let { user.waist = it }
             hip?.let { user.hip = it }

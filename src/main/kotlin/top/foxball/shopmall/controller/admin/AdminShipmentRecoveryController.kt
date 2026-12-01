@@ -33,6 +33,7 @@ class AdminShipmentRecoveryController(
             @param:JsonProperty("task_status") val taskStatus: String?,
             @param:JsonProperty("last_error_code") val lastErrorCode: String?,
             @param:JsonProperty("task_type") val taskType: String?,
+            @param:JsonProperty("mail_review_task_ids") val mailReviewTaskIds: List<Long>,
         )
 
         val status = shipmentRecoveryService.get(adminId, shipmentNo)
@@ -41,6 +42,7 @@ class AdminShipmentRecoveryController(
             taskStatus = status.taskStatus?.name,
             lastErrorCode = status.lastErrorCode,
             taskType = status.taskType,
+            mailReviewTaskIds = status.mailReviewTaskIds,
         )
         return builder.ok().data(rs).build()
     }
@@ -60,6 +62,7 @@ class AdminShipmentRecoveryController(
             @param:JsonProperty("task_status") val taskStatus: String?,
             @param:JsonProperty("last_error_code") val lastErrorCode: String?,
             @param:JsonProperty("task_type") val taskType: String?,
+            @param:JsonProperty("mail_review_task_ids") val mailReviewTaskIds: List<Long>,
         )
 
         val status = shipmentRecoveryService.retry(adminId, shipmentNo, reason)
@@ -68,6 +71,7 @@ class AdminShipmentRecoveryController(
             taskStatus = status.taskStatus?.name,
             lastErrorCode = status.lastErrorCode,
             taskType = status.taskType,
+            mailReviewTaskIds = status.mailReviewTaskIds,
         )
         return builder.ok().data(rs).build()
     }

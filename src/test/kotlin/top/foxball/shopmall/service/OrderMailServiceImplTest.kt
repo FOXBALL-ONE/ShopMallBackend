@@ -365,6 +365,36 @@ class OrderMailServiceImplTest {
         verify(mailSender).send(message)
     }
 
+    @Test
+    fun `persisted Alipay refund and legacy notice both render the Alipay reference in each mail part`() {
+        val trade = "synthetic-alipay-trade"
+        val attempt = "synthetic-alipay-refund"
+        val amount = BigDecimal("55.00")
+        val order = OrderEntity(
+            id = 42, orderNo = "ORDER-ALIPAY-42", customerId = 3, totalAmount = amount,
+            currency = "CNY", paymentProvider = "alipay", alipayTradeNo = trade,
+        )
+        `when`(orderRepository.findById(42)).thenReturn(Optional.of(order))
+        `when`(userRepository.findById(3)).thenReturn(
+            Optional.of(User(id = 3, email = "customer@example.invalid", username = "customer")),
+        )
+        val notice = PaymentRefundNotice(
+            42, attempt, PaymentRefund(attempt, trade, PaymentAmount(amount, "CNY"), PaymentRefundStatus.SUCCEEDED),
+            null, LocalDateTime.parse("2026-11-29T08:00:00"), null, null, paymentProvider = "alipay",
+        )
+        listOf(notice, notice.copy(paymentProvider = null)).forEach { refundNotice ->
+            val message = MimeMessage(Session.getInstance(Properties()))
+            `when`(mailSender.createMimeMessage()).thenReturn(message)
+            service.sendRefundConfirmation(refundNotice)
+            message.saveChanges()
+            val bodies = textParts(message.content)
+            assertEquals(2, bodies.size)
+            assertTrue(bodies.all { "CNY 55.00" in it && attempt in it && "Alipay refund request number" in it })
+            assertFalse(bodies.any { "Stripe" in it })
+            verify(mailSender).send(message)
+        }
+    }
+
     private fun textParts(content: Any?): List<String> = when (content) {
         is String -> listOf(content)
         is Multipart -> (0 until content.count).flatMap { index -> textParts(content.getBodyPart(index).content) }

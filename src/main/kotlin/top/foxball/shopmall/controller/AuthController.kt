@@ -142,7 +142,7 @@ class AuthController(
      */
     @PostMapping("/api/auth/verification-code")
     fun sendRegistrationCode(
-        @RequestParam("email") @NotBlank @Email email: String,
+        @RequestParam("email") @NotBlank @Email @Size(max = 100) email: String,
         @RequestHeader("User-Agent", required = false) userAgent: String?,
         request: HttpServletRequest,
     ): ResponseEntity<Response> {

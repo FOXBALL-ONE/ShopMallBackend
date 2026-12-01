@@ -21,6 +21,7 @@ import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.SupportTicketRequestInProgressException
+import top.foxball.shopmall.handler.SupportTicketResultUnknownException
 import top.foxball.shopmall.handler.SupportTicketStatusException
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
@@ -80,11 +81,12 @@ class SupportTicketServiceImpl(
                 actorId = customerId,
                 clientKey = idempotencyKey,
                 fingerprint = fingerprint,
+                replayOnly = command.replayOnly,
             )
         ) {
             is SupportTicketRequestProtection.Acquisition.Completed ->
                 supportTicketRepository.findByIdAndCustomerId(acquisition.resultId, customerId)?.toView()
-                    ?: throw IdempotencyConflictException("工单幂等结果不存在，请更换 Idempotency-Key")
+                    ?: throw SupportTicketResultUnknownException()
 
             SupportTicketRequestProtection.Acquisition.Pending -> throw SupportTicketRequestInProgressException()
             is SupportTicketRequestProtection.Acquisition.Acquired -> {
@@ -515,12 +517,13 @@ class SupportTicketServiceImpl(
                 actorId = senderId,
                 clientKey = idempotencyKey,
                 fingerprint = fingerprint,
+                replayOnly = command.replayOnly,
             )
         ) {
             is SupportTicketRequestProtection.Acquisition.Completed -> {
                 val message = supportTicketMessageRepository.findByIdAndTicket_Id(acquisition.resultId, ticketId)
                 if (message == null || message.senderId != senderId || message.senderType != senderType) {
-                    throw IdempotencyConflictException("工单消息幂等结果不存在，请更换 Idempotency-Key")
+                    throw SupportTicketResultUnknownException()
                 }
                 val attachments = supportTicketMessageAttachmentRepository.findAllWithFileByMessageIds(
                     listOf(requireNotNull(message.id)),

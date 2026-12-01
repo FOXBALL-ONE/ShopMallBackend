@@ -19,10 +19,7 @@ import java.net.URLEncoder
 import java.net.URISyntaxException
 import java.nio.charset.StandardCharsets
 
-/**
- * Sends a minimal dispatch notice. The outbox owner controls retries and concurrent deduplication.
- * SMTP acceptance followed by a process failure before outbox acknowledgement can still cause a repeat.
- */
+/** Prepares a dispatch notice before the outbox records the SMTP attempt. */
 @Service
 class ShipmentDispatchNotification(
     private val mailSender: JavaMailSender,
@@ -41,28 +38,37 @@ class ShipmentDispatchNotification(
     private val templateToken = Regex("\\{\\{[a-z_]+}}")
 
     fun send(shipmentId: Long) {
-        if (!enabled) return
+        val send = prepare(shipmentId, null) ?: return
+        try {
+            send()
+        } catch (ex: Exception) {
+            throw IllegalStateException("Unable to send dispatch notification for shipment $shipmentId", ex)
+        }
+    }
+
+    fun prepare(shipmentId: Long, attemptId: String?): (() -> Unit)? {
+        if (!enabled) return null
 
         val shipment = shipmentRepository.findById(shipmentId).orElseThrow {
             IllegalStateException("Cannot send dispatch notification for missing shipment $shipmentId")
         }
-        if (shipment.status in setOf(ShipmentStatus.CANCELLED, ShipmentStatus.DELETED)) return
+        if (shipment.status in setOf(ShipmentStatus.CANCELLED, ShipmentStatus.DELETED)) return null
         if (shipment.status !in setOf(
                 ShipmentStatus.IN_TRANSIT,
                 ShipmentStatus.OUT_FOR_DELIVERY,
                 ShipmentStatus.DELIVERED,
             )
-        ) return
+        ) return null
 
         val order = orderRepository.findById(shipment.orderId).orElseThrow {
             IllegalStateException("Cannot send dispatch notification for missing order ${shipment.orderId}")
         }
-        if (order.status == OrderStatus.DELETED) return
+        if (order.status == OrderStatus.DELETED) return null
 
         val customer = userRepository.findById(order.customerId).orElseThrow {
             IllegalStateException("Cannot send dispatch notification for missing customer ${order.customerId}")
         }
-        if (customer.status == Status.DELETED) return
+        if (customer.status == Status.DELETED) return null
 
         data class DispatchCopy(
             val language: String,
@@ -153,7 +159,7 @@ class ShipmentDispatchNotification(
             trackingUrl?.let { appendLine("${copy.trackingLink}: $it") }
         }
 
-        try {
+        val message = try {
             val message = mailSender.createMimeMessage()
             MimeMessageHelper(message, true, "UTF-8").apply {
                 setTo(customer.email)
@@ -161,9 +167,12 @@ class ShipmentDispatchNotification(
                 setSubject("${properties.subjectPrefix} | ${copy.subject} · ${order.orderNo}")
                 setText(text, html)
             }
-            mailSender.send(message)
+            attemptId?.let { message.setHeader("X-Outbox-Attempt-Id", it) }
+            message.saveChanges()
+            message
         } catch (ex: Exception) {
-            throw IllegalStateException("Unable to send dispatch notification for shipment ${shipment.shipmentNo}", ex)
+            throw IllegalStateException("Unable to prepare dispatch notification for shipment ${shipment.shipmentNo}", ex)
         }
+        return { mailSender.send(message) }
     }
 }

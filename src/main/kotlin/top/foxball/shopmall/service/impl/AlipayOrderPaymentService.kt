@@ -20,6 +20,7 @@ import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.AlipayWebhookEventRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
 import top.foxball.shopmall.service.AdminOrderPaymentView
 import top.foxball.shopmall.service.DomainEventPublisher
@@ -52,6 +53,7 @@ import java.util.HexFormat
 @Service
 class AlipayOrderPaymentService(
     private val orders: OrderRepository,
+    private val adminAccess: AdminAccessService,
     private val items: OrderItemRepository,
     private val notices: AlipayWebhookEventRepository,
     private val inventory: PaymentInventoryService,
@@ -421,6 +423,7 @@ class AlipayOrderPaymentService(
         if (trade != null && !tradeMatches(candidate, trade)) {
             throw OrderStatusException("支付宝交易、金额或币种与订单不匹配")
         }
+        // 已核验的收款证据按系统对账记录，不使用管理员关单身份。
         if (trade?.status == TRADE_CLOSED && trade.hasPaymentEvidence) observe(candidate, trade)
         if (trade?.hasPaymentEvidence == true || trade?.status in PAID_STATES) {
             throw OrderStatusException("支付宝交易有收款记录，请核验收款或退款")
@@ -433,6 +436,7 @@ class AlipayOrderPaymentService(
         }
 
         return requireNotNull(transactions.execute {
+            adminAccess.requireAdminForUpdate(adminId)
             val order = orders.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
             if (order.paymentRevision != candidate.paymentRevision) {
                 throw OrderStatusException("核验期间订单支付状态已变化，请刷新后重新核验")
@@ -601,6 +605,7 @@ class AlipayOrderPaymentService(
         val notice = PaymentRefundNotice(
             orderId, attempt, PaymentRefund(attempt, tradeNo, PaymentAmount(amount, "CNY"), PaymentRefundStatus.SUCCEEDED),
             order.refundRequestedAt, order.refundedAt, order.refundReason, order.refundReasonDetail,
+            paymentProvider = "alipay",
         )
         events.publishInTx("ORDER", orderId, "REFUND_CONFIRMED", PaymentRefundNoticeCodec.encode(notice))
         if (applyRefundInventory) {

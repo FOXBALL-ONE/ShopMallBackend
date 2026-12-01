@@ -3,6 +3,8 @@ package top.foxball.shopmall.service
 import org.springframework.stereotype.Service
 import top.foxball.shopmall.entity.jdbc.AttributeScope
 import top.foxball.shopmall.entity.jdbc.AttributeValueType
+import top.foxball.shopmall.entity.jdbc.MAX_PRODUCT_ATTRIBUTES
+import top.foxball.shopmall.entity.jdbc.MAX_VARIANT_ATTRIBUTES
 import top.foxball.shopmall.entity.jdbc.ProductAttribute
 import top.foxball.shopmall.entity.jdbc.ProductAttributeDefinition
 import top.foxball.shopmall.entity.jdbc.ProductVariantAttribute
@@ -19,17 +21,22 @@ class AttributeValidationService(
         existing: Collection<ProductAttribute> = emptyList(),
     ): List<ProductAttribute> {
         val definitions = definitions(typeId, AttributeScope.PRODUCT)
-        return validateCodesAndValues(definitions, values.map { it.code to it.value }, existing.map { it.code to it.value }, 30)
-            .map { ProductAttribute(it.first, it.second) }
+        return validateCodesAndValues(
+            definitions, values.map { it.code to it.value }, existing.map { it.code to it.value }, MAX_PRODUCT_ATTRIBUTES,
+        ).map { ProductAttribute(it.first, it.second) }
     }
 
     fun validateVariant(
         typeId: Long,
         values: Collection<ProductVariantAttribute>,
         existing: Collection<ProductVariantAttribute> = emptyList(),
+        preserveExistingSpec: Boolean = false,
     ): List<ProductVariantAttribute> {
         val definitions = definitions(typeId, AttributeScope.VARIANT)
-        val normalized = validateCodesAndValues(definitions, values.map { it.code to it.value }, existing.map { it.code to it.value }, 20)
+        val normalized = validateCodesAndValues(
+            definitions, values.map { it.code to it.value }, existing.map { it.code to it.value }, MAX_VARIANT_ATTRIBUTES,
+            preserveExistingSpec,
+        )
         return normalized.map { ProductVariantAttribute(it.first, it.second) }
     }
 
@@ -43,6 +50,7 @@ class AttributeValidationService(
         values: List<Pair<String, String>>,
         existing: List<Pair<String, String>>,
         maxCount: Int,
+        preserveExistingSpec: Boolean = false,
     ): List<Pair<String, String>> {
         if (values.size > maxCount) throw ParamErrorException("属性数量不能超过 $maxCount 个")
         val normalizedCodes = values.map { it.first.trim().lowercase() to it.second.trim() }
@@ -82,13 +90,18 @@ class AttributeValidationService(
             }
             code to value
         }
-        definitions.values.filter { it.active && it.required }.forEach { definition ->
-            if (normalizedValues.none { it.first == definition.code }) throw ParamErrorException("缺少必填属性: ${definition.code}")
-        }
         val retained = existing.filter { (code, _) ->
             definitions[code]?.active == false && normalizedValues.none { it.first == code }
         }
-        if (normalizedValues.size + retained.size > maxCount) throw ParamErrorException("属性数量不能超过 $maxCount 个")
-        return normalizedValues + retained
+        val result = normalizedValues + retained
+        val resultByCode = result.toMap()
+        // 存量 SKU 维持完整规格时，允许继续缺少后来设为必填的属性。
+        if (!preserveExistingSpec || resultByCode != originalValues) {
+            definitions.values.filter { it.active && it.required }.forEach { definition ->
+                if (definition.code !in resultByCode) throw ParamErrorException("缺少必填属性: ${definition.code}")
+            }
+        }
+        if (result.size > maxCount) throw ParamErrorException("属性数量不能超过 $maxCount 个")
+        return result
     }
 }

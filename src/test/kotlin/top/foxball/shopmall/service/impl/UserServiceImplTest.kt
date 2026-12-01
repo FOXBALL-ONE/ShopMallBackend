@@ -14,7 +14,6 @@ import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.UserStatusException
 import top.foxball.shopmall.repository.AnnouncementUserStateRepository
-import top.foxball.shopmall.repository.CustomerReviewRepository
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderIdempotencyRepository
 import top.foxball.shopmall.repository.OrderRepository
@@ -24,6 +23,7 @@ import top.foxball.shopmall.repository.SupportTicketMessageRepository
 import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.AdminAccessService
+import top.foxball.shopmall.service.CustomerReviewService
 import top.foxball.shopmall.service.FileService
 import top.foxball.shopmall.service.SupportRoleAuthorizationStore
 import org.springframework.security.crypto.password.PasswordEncoder
@@ -43,7 +43,7 @@ class UserServiceImplTest {
     private val orderRepository = mock(OrderRepository::class.java)
     private val logisticsIdempotencyRepository = mock(LogisticsIdempotencyRepository::class.java)
     private val orderIdempotencyRepository = mock(OrderIdempotencyRepository::class.java)
-    private val customerReviewRepository = mock(CustomerReviewRepository::class.java)
+    private val customerReviewService = mock(CustomerReviewService::class.java)
     private val announcementUserStateRepository = mock(AnnouncementUserStateRepository::class.java)
     private val supportTicketRepository = mock(SupportTicketRepository::class.java)
     private val supportTicketMessageRepository = mock(SupportTicketMessageRepository::class.java)
@@ -58,7 +58,7 @@ class UserServiceImplTest {
         orderRepository,
         logisticsIdempotencyRepository,
         orderIdempotencyRepository,
-        customerReviewRepository,
+        customerReviewService,
         announcementUserStateRepository,
         supportTicketRepository,
         supportTicketMessageRepository,
@@ -69,22 +69,23 @@ class UserServiceImplTest {
     )
 
     @Test
-    fun `deleting a user marks it deleted and revokes sessions without removing related data`() {
+    fun `deleting a user persists the revoked session version with the deleted state`() {
         val user = User(id = 42, status = Status.ACTIVE, enabled = true)
         `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
 
         assertTrue(service.deleteUserById(42))
 
-        val order = inOrder(userRepository, loginTokenAuthentication)
+        val order = inOrder(userRepository)
         order.verify(userRepository).findByIdForUpdate(42)
         order.verify(userRepository).save(user)
-        order.verify(loginTokenAuthentication).revokeAll(42)
+        assertEquals(1L, user.authVersion)
+        verifyNoInteractions(loginTokenAuthentication)
         assertEquals(Status.DELETED, user.status)
         assertEquals(false, user.enabled)
     }
 
     @Test
-    fun `password update encodes password saves user and revokes all sessions`() {
+    fun `administrator password update persists a new account session version`() {
         val user = User(id = 42)
         `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
         `when`(passwordEncoder.encode("new-password")).thenReturn("encoded-password")
@@ -92,10 +93,11 @@ class UserServiceImplTest {
         assertTrue(service.updatePassword(42, "new-password"))
 
         assertEquals("encoded-password", user.password)
-        val order = inOrder(passwordEncoder, userRepository, loginTokenAuthentication)
+        val order = inOrder(passwordEncoder, userRepository)
         order.verify(passwordEncoder).encode("new-password")
         order.verify(userRepository).save(user)
-        order.verify(loginTokenAuthentication).revokeAll(42)
+        assertEquals(1L, user.authVersion)
+        verifyNoInteractions(loginTokenAuthentication)
     }
 
     @Test
@@ -116,11 +118,11 @@ class UserServiceImplTest {
 
         assertTrue(service.deleteUsersByIds(listOf(5, 9, 5)))
 
-        val order = inOrder(userRepository, loginTokenAuthentication)
+        val order = inOrder(userRepository)
         order.verify(userRepository).findAllByIdInForUpdate(listOf(5, 9))
         order.verify(userRepository).saveAll(listOf(first, second))
-        order.verify(loginTokenAuthentication).revokeAll(5)
-        order.verify(loginTokenAuthentication).revokeAll(9)
+        assertEquals(listOf(1L, 1L), listOf(first.authVersion, second.authVersion))
+        verifyNoInteractions(loginTokenAuthentication)
         assertEquals(listOf(Status.DELETED, Status.DELETED), listOf(first.status, second.status))
         assertEquals(listOf(false, false), listOf(first.enabled, second.enabled))
         verify(userRepository).findAllByIdInForUpdate(listOf(5, 9))
@@ -206,7 +208,8 @@ class UserServiceImplTest {
 
         service.updateUsers(listOf(42)) { it.role = Role.CUSTOMER }
 
-        verify(loginTokenAuthentication).revokeAll(42)
+        assertEquals(1L, previous.authVersion)
+        verifyNoInteractions(loginTokenAuthentication)
     }
 
     @Test
@@ -219,7 +222,8 @@ class UserServiceImplTest {
             it.status = Status.INACTIVE
         }
 
-        verify(loginTokenAuthentication).revokeAll(42)
+        assertEquals(1L, previous.authVersion)
+        verifyNoInteractions(loginTokenAuthentication)
     }
 
     @Test
@@ -242,7 +246,7 @@ class UserServiceImplTest {
             address1 = "2 Second St",
         )
         val user = User(id = 42, deliveryAddress = mutableListOf(previousDefault, target))
-        `when`(userRepository.findWithDeliveryAddressById(42)).thenReturn(user)
+        `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
 
         val result = service.saveDefaultDeliveryAddress(42, target.copy(id = UUID.randomUUID(), isDefault = true))
 
@@ -263,7 +267,7 @@ class UserServiceImplTest {
             isDefault = true,
         )
         val user = User(id = 42, deliveryAddress = mutableListOf(previousDefault))
-        `when`(userRepository.findWithDeliveryAddressById(42)).thenReturn(user)
+        `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
 
         val result = service.saveDefaultDeliveryAddress(
             42,
@@ -315,7 +319,7 @@ class UserServiceImplTest {
             shoppingCartRepository,
             logisticsIdempotencyRepository,
             orderIdempotencyRepository,
-            customerReviewRepository,
+            customerReviewService,
             announcementUserStateRepository,
             supportTicketRepository,
             supportTicketMessageRepository,

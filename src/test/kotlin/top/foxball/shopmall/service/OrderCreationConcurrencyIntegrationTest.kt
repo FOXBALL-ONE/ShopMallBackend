@@ -42,13 +42,17 @@ import top.foxball.shopmall.entity.jdbc.ProductVariant
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.User
+import top.foxball.shopmall.entity.jdbc.customerFacingStatus
 import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.InsufficientStockException
 import top.foxball.shopmall.handler.OrderProcessingException
+import top.foxball.shopmall.handler.OrderStatusException
+import top.foxball.shopmall.handler.OrderWindowLimitException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.handler.UserDisabledException
 import top.foxball.shopmall.repository.OrderIdempotencyRepository
+import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ProductRepository
@@ -56,10 +60,12 @@ import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.AdminProductServiceImpl
+import top.foxball.shopmall.service.impl.CustomerReviewServiceImpl
 import top.foxball.shopmall.service.impl.CheckoutQuoteConflictException
 import top.foxball.shopmall.service.impl.CheckoutQuoteService
 import top.foxball.shopmall.service.impl.OrderServiceImpl
 import top.foxball.shopmall.service.impl.OrderTimeoutProcessor
+import top.foxball.shopmall.service.impl.PaymentTaskServiceImpl
 import top.foxball.shopmall.service.impl.ProductVariantServiceImpl
 import top.foxball.shopmall.service.impl.ShoppingCartServiceImpl
 import top.foxball.shopmall.service.impl.UserServiceImpl
@@ -82,6 +88,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -100,10 +107,12 @@ import kotlin.test.assertTrue
     OrderIdempotencyService::class,
     OrderServiceImpl::class,
     OrderTimeoutProcessor::class,
+    PaymentTaskServiceImpl::class,
     ProductVariantServiceImpl::class,
     ShoppingCartServiceImpl::class,
     SupportRoleAuthorizationStore::class,
     UserServiceImpl::class,
+    CustomerReviewServiceImpl::class,
 )
 class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
     private val adminProductService: AdminProductService,
@@ -113,6 +122,7 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
     private val productVariantService: ProductVariantService,
     private val userService: UserService,
     private val orderRepository: OrderRepository,
+    private val orderItemRepository: OrderItemRepository,
     private val outboxRepository: OutboxEventRepository,
     private val idempotencyRepository: OrderIdempotencyRepository,
     private val productRepository: ProductRepository,
@@ -121,6 +131,8 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
     private val userRepository: UserRepository,
     private val entityManager: EntityManager,
     private val clock: Clock,
+    private val orderProperties: OrderProperties,
+    private val paymentTasks: PaymentTaskService,
     transactionManager: PlatformTransactionManager,
 ) {
     @MockitoBean
@@ -510,18 +522,67 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
     }
 
     @Test
+    fun `DB replay still finds the same customer order after completed fulfillment is archived`() {
+        val fixture = createFixture()
+        stubRedisAcquisition()
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val placed = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key)
+        val orderId = requireNotNull(placed.order.id)
+        transactions.executeWithoutResult {
+            val order = requireNotNull(orderRepository.lockById(orderId))
+            order.status = OrderStatus.COMPLETED
+            order.paymentStatus = OrderPaymentStatus.PAID
+        }
+        val adminId = saveAdmin()
+        assertEquals(OrderStatus.DELETED, orderService.delete(adminId, placed.order.orderNo).status)
+        val stockAfterFirstOrder = variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume
+        // Redis still returns its pending value, so the retry has to find the persisted binding.
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(false)
+
+        val replayed = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key)
+
+        assertEquals(orderId, replayed.order.id)
+        assertEquals(OrderStatus.COMPLETED, replayed.order.customerFacingStatus)
+        assertEquals(placed.items.single().id, replayed.items.single().id)
+        assertEquals(listOf(orderId), orderRepository.findIdsByCustomerIdIn(listOf(fixture.customerId)))
+        assertEquals(stockAfterFirstOrder, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
+    }
+
+    @Test
+    fun `recent archived cancellation still limits issuing a key and submitting with an existing key`() {
+        val fixture = createFixture()
+        `when`(redis.execute<String>(any(), any<List<String>>(), any(), any())).thenReturn("ACQUIRED")
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val first = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key).order
+        orderService.cancel(fixture.customerId, first.orderNo, null)
+        assertEquals(OrderStatus.DELETED, orderService.delete(saveAdmin(), first.orderNo).status)
+
+        stubQuoteStorage() // Redis has no unconsumed key for the issuance precheck.
+        val keyService = OrderIdempotencyKeyService(redis, orderProperties, clock, orderRepository)
+        val issuance = assertFailsWith<OrderWindowLimitException> {
+            transactions.executeWithoutResult { keyService.issue(fixture.customerId) }
+        }
+        assertTrue(issuance.retryAfterSeconds > 0)
+
+        val secondKey = UUID.randomUUID().toString()
+        `when`(issuedKeys.isValidFor(fixture.customerId, secondKey)).thenReturn(true)
+        val submission = assertFailsWith<OrderWindowLimitException> {
+            orderService.placeOrder(fixture.customerId, fixture.command, secondKey)
+        }
+        assertTrue(submission.retryAfterSeconds > 0)
+        assertNull(idempotencyRepository.findByCustomerIdAndIdempotencyKey(fixture.customerId, secondKey))
+        assertEquals(listOf(requireNotNull(first.id)), orderRepository.findIdsByCustomerIdIn(listOf(fixture.customerId)))
+    }
+
+    @Test
     fun `positive adjustment reserves room for cancellation of an existing order`() {
         val fixture = createFixture(warehouseVolumes = listOf(Int.MAX_VALUE))
         stubRedisAcquisition()
         `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
         val order = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key).order
-        val suffix = UUID.randomUUID().toString().take(8)
-        val operator = userRepository.saveAndFlush(User(
-            username = "inventory-$suffix", email = "inventory-$suffix@example.test",
-            password = "encoded-password", role = Role.ADMIN,
-        ))
+        val adminId = saveAdmin()
         assertFailsWith<ParamErrorException> {
-            adminProductService.adjustStock(fixture.variantId, 1, "Receiving", requireNotNull(operator.id), "near-limit")
+            adminProductService.adjustStock(fixture.variantId, 1, "Receiving", adminId, "near-limit")
         }
         assertEquals(OrderStatus.CANCELLED, orderService.cancel(fixture.customerId, order.orderNo, null).order.status)
         assertEquals(Int.MAX_VALUE, variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume)
@@ -554,6 +615,51 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
         assertEquals(fixture.command.items.single().quantity, data.quantity)
         assertEquals(listOf(OrderStockMovementKind.ORDER_RESERVATION),
             adminProductService.listOrderStockMovements(fixture.variantId, 0, 10).content.map { it.kind })
+    }
+
+    @Test
+    fun `an archived order keeps its item history until failed restock is resolved`() {
+        val fixture = createFixture(warehouseVolumes = listOf(Int.MAX_VALUE))
+        stubRedisAcquisition()
+        `when`(issuedKeys.isValidFor(fixture.customerId, fixture.key)).thenReturn(true)
+        val placed = orderService.placeOrder(fixture.customerId, fixture.command, fixture.key)
+        val order = placed.order
+        val orderId = requireNotNull(order.id)
+        val itemId = requireNotNull(placed.items.single().id)
+        transactions.executeWithoutResult {
+            variantRepository.findById(fixture.variantId).orElseThrow().warehouseVolume = Int.MAX_VALUE
+        }
+        orderService.cancel(fixture.customerId, order.orderNo, null)
+        val review = outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+            "ORDER", orderId, PaymentInventoryReview.EVENT_TYPE,
+        ).single()
+        val reviewId = requireNotNull(review.id)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, review.status)
+        val adminId = saveAdmin()
+        assertTrue(orderService.getAdmin(adminId, order.orderNo).capabilities.canDelete)
+        assertEquals(OrderStatus.DELETED, orderService.delete(adminId, order.orderNo).status)
+
+        val blocked = orderService.getAdmin(adminId, order.orderNo)
+        assertFalse(blocked.capabilities.canPermanentlyDelete)
+        assertTrue(blocked.capabilities.deletionBlockReason.orEmpty().contains("库存差异"))
+        assertEquals(
+            blocked.capabilities,
+            orderService.listAdmin(adminId, AdminOrderQuery(customerId = fixture.customerId)).content.single().adminCapabilities,
+        )
+        assertEquals(
+            blocked.capabilities.deletionBlockReason,
+            assertFailsWith<OrderStatusException> { orderService.permanentlyDelete(adminId, order.orderNo) }.message,
+        )
+        assertEquals(placed.items.single().productSnapshot, blocked.items.single().productSnapshot)
+        assertTrue(orderRepository.existsById(orderId))
+        assertTrue(orderItemRepository.existsById(itemId))
+
+        assertTrue(PaymentInventoryReview.isResolved(paymentTasks.resolveInventoryReview(adminId, reviewId, "已核对实物库存")))
+        assertTrue(orderService.getAdmin(adminId, order.orderNo).capabilities.canPermanentlyDelete)
+        orderService.permanentlyDelete(adminId, order.orderNo)
+        assertFalse(orderRepository.existsById(orderId))
+        assertFalse(orderItemRepository.existsById(itemId))
+        assertTrue(outboxRepository.existsById(reviewId))
     }
 
     @Test
@@ -680,6 +786,14 @@ class OrderCreationConcurrencyIntegrationTest @Autowired constructor(
                 deliveryAddress = mutableListOf(address),
             ),
         )
+    }
+
+    private fun saveAdmin(): Long {
+        val suffix = UUID.randomUUID().toString().take(8)
+        return requireNotNull(userRepository.saveAndFlush(User(
+            username = "order-admin-$suffix", email = "order-admin-$suffix@example.test",
+            password = "encoded-password", role = Role.ADMIN,
+        )).id)
     }
 
     enum class CatalogChange { DELIST, SOFT_DELETE, DISABLE_SKU }

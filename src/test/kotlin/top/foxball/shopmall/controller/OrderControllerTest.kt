@@ -124,6 +124,35 @@ class OrderControllerTest {
     }
 
     @Test
+    fun `replaying a completed archived order returns the same status as customer detail`() {
+        authenticate(7L)
+        val addressId = UUID.randomUUID()
+        val command = PlaceOrderCommand(items = listOf(OrderLineCommand(40, 1)), addressId = addressId)
+        val view = orderView().also {
+            it.order.status = OrderStatus.DELETED
+            it.order.deletedPreviousStatus = OrderStatus.COMPLETED
+            it.order.paymentStatus = OrderPaymentStatus.PAID
+        }
+        `when`(orderService.placeOrder(7L, command, "archived-order-key")).thenReturn(view)
+        `when`(orderService.getCustomer(7L, view.order.orderNo)).thenReturn(view)
+
+        mockMvc.perform(get("/api/orders/${view.order.orderNo}"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.status").value("COMPLETED"))
+        mockMvc.perform(
+            post("/api/orders")
+                .header("Idempotency-Key", "archived-order-key")
+                .param("variant_ids", "40")
+                .param("quantities", "1")
+                .param("address_id", addressId.toString()),
+        )
+            .andExpect(status().isCreated)
+            .andExpect(jsonPath("$.data.order_no").value(view.order.orderNo))
+            .andExpect(jsonPath("$.data.status").value("COMPLETED"))
+            .andExpect(jsonPath("$.data.payment_status").value("PAID"))
+    }
+
+    @Test
     fun `matching terminal submission replay exposes an explicit conflict error`() {
         authenticate(7L)
         val addressId = UUID.randomUUID()

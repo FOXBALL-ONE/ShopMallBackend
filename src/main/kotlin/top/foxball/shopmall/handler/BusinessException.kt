@@ -60,6 +60,17 @@ class AnnouncementVersionConflictException(
     message: String = "公告已被其他操作更新，请刷新后重试",
 ) : BusinessException(HttpStatus.CONFLICT, message)
 
+class CustomerReviewVersionConflictException(
+    message: String = "评价内容已更新，请重新查看后审核",
+) : BusinessException(HttpStatus.CONFLICT, message)
+
+class SupportTicketResultUnknownException :
+    BusinessException(HttpStatus.CONFLICT, "无法确认上次工单提交的结果，请先核对工单或会话") {
+    companion object {
+        const val ERROR = "SUPPORT_TICKET_RESULT_UNKNOWN"
+    }
+}
+
 class VerificationCodeInvalidException(
     message: String = "验证码错误或已过期"
 ) : BusinessException(HttpStatus.BAD_REQUEST, message)
@@ -71,6 +82,9 @@ class EmailSendFailedException(
 class PasswordResetTokenInvalidException(
     message: String = "密码重置链接无效、已过期或已被使用"
 ) : BusinessException(HttpStatus.BAD_REQUEST, message)
+
+class PasswordResetUnavailableException :
+    BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "暂时无法重置密码，请在链接有效期内使用原邮件重试")
 
 class VerificationCodeRateLimitException(
     message: String = "验证码发送过于频繁，请稍后再试"

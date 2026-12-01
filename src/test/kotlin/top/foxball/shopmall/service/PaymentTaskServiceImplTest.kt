@@ -1,11 +1,13 @@
 package top.foxball.shopmall.service
 
+import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.ArgumentCaptor
 import org.mockito.Mockito.doThrow
+import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
@@ -35,7 +37,7 @@ class PaymentTaskServiceImplTest {
     private val auditRepository = mock(PaymentTaskReplayAuditRepository::class.java)
     private val access = mock(AdminAccessService::class.java)
     private val clock = Clock.fixed(Instant.parse("2026-11-21T08:09:10Z"), ZoneId.of("Asia/Shanghai"))
-    private val service = PaymentTaskServiceImpl(repository, auditRepository, access, clock)
+    private val service = PaymentTaskServiceImpl(repository, auditRepository, access, clock, mock(EntityManager::class.java))
 
     @ParameterizedTest
     @EnumSource(value = OutboxEvent.Status::class, names = ["DEAD", "NEEDS_REPLAY"])
@@ -60,8 +62,10 @@ class PaymentTaskServiceImplTest {
         assertEquals(status, audit.value.previousStatus)
         assertEquals(8, audit.value.previousAttempts)
         assertEquals(event.lastReplayedAt, audit.value.replayedAt)
-        verify(repository).lockById(7)
-        verify(access).requireAdmin(99)
+        inOrder(access, repository).apply {
+            verify(access).requireAdminForUpdate(99)
+            verify(repository).lockById(7)
+        }
     }
 
     @ParameterizedTest
@@ -99,9 +103,25 @@ class PaymentTaskServiceImplTest {
         verifyNoInteractions(auditRepository)
     }
 
+    @ParameterizedTest
+    @EnumSource(MailReviewOutcome::class)
+    fun `ordinary mail retry cannot create an audit using a reserved review marker`(outcome: MailReviewOutcome) {
+        val event = task(OutboxEvent.Status.DEAD).apply { eventType = "PAID" }
+
+        val error = assertFailsWith<IllegalArgumentException> {
+            service.retry(99, 7, "  ${outcome.auditMarker} 已检查发件服务")
+        }
+
+        kotlin.test.assertContains(requireNotNull(error.message), outcome.auditMarker)
+        assertEquals(OutboxEvent.Status.DEAD, event.status)
+        assertEquals(8, event.attempts)
+        assertNull(event.lastReplayedAt)
+        verifyNoInteractions(auditRepository)
+    }
+
     @Test
     fun `unrelated tasks and missing tasks cannot be replayed`() {
-        listOf("ORDER" to "PAID", "SHIPMENT" to "REFUND_CONFIRMED", "PAYMENT" to "OTHER").forEach { (type, eventType) ->
+        listOf("ORDER" to "SHIPPED", "SHIPMENT" to "REFUND_CONFIRMED", "PAYMENT" to "OTHER").forEach { (type, eventType) ->
             task(OutboxEvent.Status.DEAD).apply {
                 aggregateType = type
                 this.eventType = eventType
@@ -142,27 +162,29 @@ class PaymentTaskServiceImplTest {
     }
 
     @Test
-    fun `default listing requests both failure statuses and explicit status is forwarded`() {
+    fun `listing preserves the explicit delivery status`() {
         val pageable = PageRequest.of(0, 20)
-        `when`(repository.findPaymentTasks(PaymentTaskScope.orderEventTypes, PaymentTaskScope.failedStatuses, pageable))
-            .thenReturn(Page.empty(pageable))
         `when`(repository.findPaymentTasks(PaymentTaskScope.orderEventTypes, setOf(OutboxEvent.Status.SENT), pageable))
             .thenReturn(Page.empty(pageable))
 
-        service.list(99, 0, 20, null)
         service.list(99, 0, 20, OutboxEvent.Status.SENT)
 
-        verify(repository).findPaymentTasks(PaymentTaskScope.orderEventTypes, PaymentTaskScope.failedStatuses, pageable)
         verify(repository).findPaymentTasks(PaymentTaskScope.orderEventTypes, setOf(OutboxEvent.Status.SENT), pageable)
     }
 
     @Test
     fun `every operation requires an active administrator before accessing tasks`() {
         doThrow(ForbiddenException()).`when`(access).requireAdmin(99)
+        doThrow(ForbiddenException()).`when`(access).requireAdminForUpdate(99)
 
         assertFailsWith<ForbiddenException> { service.list(99, 0, 20, null) }
         assertFailsWith<ForbiddenException> { service.summary(99) }
+        assertFailsWith<ForbiddenException> { service.mailReviewHistory(99, 7, 0, 20) }
         assertFailsWith<ForbiddenException> { service.retry(99, 7, "重试") }
+        assertFailsWith<ForbiddenException> { service.resolveInventoryReview(99, 7, "结案") }
+        assertFailsWith<ForbiddenException> {
+            service.reviewMail(99, 7, MailReviewOutcome.DELIVERY_CONFIRMED, "a".repeat(64), true, "已核实")
+        }
 
         verifyNoInteractions(repository, auditRepository)
     }

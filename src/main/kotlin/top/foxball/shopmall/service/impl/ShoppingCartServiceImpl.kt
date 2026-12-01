@@ -1,30 +1,35 @@
 package top.foxball.shopmall.service.impl
 
+import jakarta.persistence.EntityManager
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.CartItem
-import top.foxball.shopmall.entity.jdbc.ShoppingCart
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.entity.jdbc.ShoppingCart
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.InsufficientStockException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.ResourceNotFoundException
+import top.foxball.shopmall.repository.ProductRepository
+import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShoppingCartRepository
 import top.foxball.shopmall.repository.UserRepository
-import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.service.ShoppingCartItemView
 import top.foxball.shopmall.service.ShoppingCartService
 import top.foxball.shopmall.service.ShoppingCartView
 import top.foxball.shopmall.service.ShoppingCartVariantAttribute
 import java.math.BigDecimal
+import java.time.LocalDateTime
 
 @Service
 @Transactional(readOnly = true)
 class ShoppingCartServiceImpl(
     private val shoppingCartRepository: ShoppingCartRepository,
     private val productVariantRepository: ProductVariantRepository,
+    private val productRepository: ProductRepository,
     private val userRepository: UserRepository,
+    private val entityManager: EntityManager,
 ) : ShoppingCartService {
     override fun getCart(customerId: Long): ShoppingCartView =
         shoppingCartRepository.findDetailedByCustomerId(customerId)?.let(::toView) ?: emptyCart(customerId)
@@ -32,10 +37,16 @@ class ShoppingCartServiceImpl(
     @Transactional
     override fun addItem(customerId: Long, variantId: Long, quantity: Int): ShoppingCartView {
         validateQuantity(quantity)
+        val productId = productVariantRepository.findProductIdById(variantId)
+            ?: throw ResourceNotFoundException("SKU 不存在")
+        // 下单先锁用户再锁商品，商品归档先锁商品再锁购物车。
+        val customer = userRepository.findByIdForUpdate(customerId) ?: throw ResourceNotFoundException("用户不存在")
+        productRepository.findByIdForUpdate(productId)
+            ?: throw ResourceNotFoundException("SKU 不存在")
         val variant = productVariantRepository.findDetailedById(variantId)
             ?: throw ResourceNotFoundException("SKU 不存在")
         ensurePurchasable(variant, quantity)
-        val cart = findOrCreateLockedCart(customerId)
+        val cart = findLockedCart(customerId) ?: ShoppingCart(customer = customer)
         val item = cart.items.firstOrNull { it.variant?.id == variantId }
         if (item == null) {
             if (cart.items.size >= MAX_CART_LINES) throw ParamErrorException("购物车最多保存 $MAX_CART_LINES 种商品")
@@ -52,7 +63,7 @@ class ShoppingCartServiceImpl(
     @Transactional
     override fun updateItem(customerId: Long, itemId: Long, quantity: Int): ShoppingCartView? {
         validateQuantity(quantity)
-        val cart = shoppingCartRepository.findByCustomerIdForUpdate(customerId) ?: run {
+        val cart = findLockedCart(customerId) ?: run {
             requireItemOwner(customerId, itemId)
             return null
         }
@@ -66,9 +77,15 @@ class ShoppingCartServiceImpl(
     }
 
     @Transactional
-    override fun removeItem(customerId: Long, itemId: Long, expectedQuantity: Int?): ShoppingCartView? {
+    override fun removeItem(
+        customerId: Long,
+        itemId: Long,
+        expectedQuantity: Int?,
+        expectedUpdatedAt: LocalDateTime?,
+    ): ShoppingCartView? {
         if (expectedQuantity != null && expectedQuantity < 1) throw ParamErrorException("预期商品数量必须是正整数")
-        val cart = shoppingCartRepository.findByCustomerIdForUpdate(customerId) ?: run {
+        if (expectedUpdatedAt != null && expectedQuantity == null) throw ParamErrorException("预期更新时间必须与预期商品数量一起提供")
+        val cart = findLockedCart(customerId) ?: run {
             requireItemOwner(customerId, itemId)
             return if (expectedQuantity == null) null else emptyCart(customerId)
         }
@@ -76,14 +93,16 @@ class ShoppingCartServiceImpl(
             requireItemOwner(customerId, itemId)
             return if (expectedQuantity == null) null else toView(cart)
         }
-        if (expectedQuantity != null && item.quantity != expectedQuantity) return toView(cart)
+        if (expectedQuantity != null &&
+            (expectedUpdatedAt == null || item.quantity != expectedQuantity || item.updatedAt != expectedUpdatedAt)
+        ) return toView(cart)
         cart.remove(item)
         return toView(shoppingCartRepository.saveAndFlush(cart))
     }
 
     @Transactional
     override fun clearCart(customerId: Long): ShoppingCartView {
-        val cart = shoppingCartRepository.findByCustomerIdForUpdate(customerId) ?: return emptyCart(customerId)
+        val cart = findLockedCart(customerId) ?: return emptyCart(customerId)
         cart.clear()
         return toView(shoppingCartRepository.saveAndFlush(cart))
     }
@@ -139,10 +158,13 @@ class ShoppingCartServiceImpl(
         }
     }
 
-    private fun findOrCreateLockedCart(customerId: Long): ShoppingCart {
-        shoppingCartRepository.findByCustomerIdForUpdate(customerId)?.let { return it }
-        val customer = userRepository.findByIdForUpdate(customerId) ?: throw ResourceNotFoundException("用户不存在")
-        return shoppingCartRepository.findByCustomerIdForUpdate(customerId) ?: ShoppingCart(customer = customer)
+    private fun findLockedCart(customerId: Long): ShoppingCart? {
+        val cartId = shoppingCartRepository.lockCartIdByCustomerId(customerId) ?: return null
+        val itemIds = shoppingCartRepository.findItemIdsByCartId(cartId)
+        // 清除本购物车的一级缓存，也涵盖在集合之外单独加载的明细。数据库行锁由当前事务继续持有。
+        entityManager.detach(entityManager.getReference(ShoppingCart::class.java, cartId))
+        itemIds.forEach { itemId -> entityManager.detach(entityManager.getReference(CartItem::class.java, itemId)) }
+        return checkNotNull(shoppingCartRepository.findDetailedByCustomerId(customerId))
     }
 
     private fun requireItemOwner(customerId: Long, itemId: Long) {

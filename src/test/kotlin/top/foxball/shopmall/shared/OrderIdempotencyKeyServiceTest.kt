@@ -4,13 +4,9 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
-import org.springframework.data.domain.PageImpl
-import org.springframework.data.domain.PageRequest
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.ValueOperations
 import top.foxball.shopmall.config.OrderProperties
-import top.foxball.shopmall.entity.jdbc.OrderEntity
-import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.handler.OrderWindowLimitException
 import top.foxball.shopmall.repository.OrderRepository
 import java.time.Clock
@@ -48,8 +44,7 @@ class OrderIdempotencyKeyServiceTest {
             ),
         ).thenReturn("issued-key")
         `when`(redis.getExpire("order:key:5")).thenReturn(600L)
-        `when`(orderRepository.findByCustomerIdOrderByCreatedAtDesc(5, PageRequest.of(0, 1)))
-            .thenReturn(PageImpl(emptyList(), PageRequest.of(0, 1), 0))
+        `when`(orderRepository.findLatestCreationTime(5)).thenReturn(null)
 
         val issued = service.issue(5)
 
@@ -71,8 +66,7 @@ class OrderIdempotencyKeyServiceTest {
     @Test
     fun `issue rejects when the latest order falls inside the creation window`() {
         `when`(values.get("order:key:5")).thenReturn(null)
-        `when`(orderRepository.findByCustomerIdOrderByCreatedAtDesc(5, PageRequest.of(0, 1)))
-            .thenReturn(PageImpl(listOf(recentOrder(clock.instant().minusSeconds(60))), PageRequest.of(0, 1), 1))
+        `when`(orderRepository.findLatestCreationTime(5)).thenReturn(clock.instant().minusSeconds(60))
 
         val ex = assertFailsWith<OrderWindowLimitException> { service.issue(5) }
 
@@ -82,8 +76,7 @@ class OrderIdempotencyKeyServiceTest {
     @Test
     fun `issue passes when the latest order predates the creation window`() {
         `when`(values.get("order:key:5")).thenReturn(null)
-        `when`(orderRepository.findByCustomerIdOrderByCreatedAtDesc(5, PageRequest.of(0, 1)))
-            .thenReturn(PageImpl(listOf(recentOrder(clock.instant().minusSeconds(600))), PageRequest.of(0, 1), 1))
+        `when`(orderRepository.findLatestCreationTime(5)).thenReturn(clock.instant().minusSeconds(600))
         `when`(
             redis.execute<String>(
                 any(),
@@ -140,12 +133,4 @@ class OrderIdempotencyKeyServiceTest {
 
         assertFalse(service.consume(5, "stale-key"))
     }
-
-    private fun recentOrder(createdAt: Instant): OrderEntity = OrderEntity(
-        id = 1,
-        orderNo = "ORDER-1",
-        customerId = 5,
-        status = OrderStatus.PENDING_PAYMENT,
-        createdAt = createdAt,
-    )
 }

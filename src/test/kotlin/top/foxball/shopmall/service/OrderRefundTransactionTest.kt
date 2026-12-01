@@ -45,6 +45,7 @@ import top.foxball.shopmall.service.impl.OrderTimeoutProcessor
 import top.foxball.shopmall.service.impl.OrderTimeoutScheduler
 import top.foxball.shopmall.service.impl.OutboxRelayScheduler
 import top.foxball.shopmall.service.impl.OutboxMessageHandler
+import top.foxball.shopmall.service.impl.OutboxDeliveryLease
 import top.foxball.shopmall.service.impl.ShipmentMaintenanceScheduler
 import top.foxball.shopmall.service.impl.ShipmentTrackingScheduler
 import top.foxball.shopmall.service.payMent.PaymentAmount
@@ -263,7 +264,14 @@ class OrderRefundTransactionTest {
             outboxRepository.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc("ORDER", id, eventType),
         )
         val exhaustedId = requireNotNull(exhausted.id)
-        repeat(orderProperties.outboxMaxAttempts) { outboxHandler.recordFailure(exhaustedId, "ProviderUnavailable") }
+        repeat(orderProperties.outboxMaxAttempts) { attempt ->
+            val lease = OutboxDeliveryLease("41-$attempt")
+            val task = outboxRepository.findById(exhaustedId).orElseThrow()
+            task.status = OutboxEvent.Status.SENT
+            task.lastErrorCode = lease.value
+            outboxRepository.saveAndFlush(task)
+            outboxHandler.recordFailure(exhaustedId, "ProviderUnavailable", lease)
+        }
         assertEquals(OutboxEvent.Status.NEEDS_REPLAY, outboxRepository.findById(exhaustedId).orElseThrow().status)
 
         orderService.refund(99, order.orderNo, "duplicate request", null)
@@ -289,9 +297,17 @@ class OrderRefundTransactionTest {
         `when`(stripeService.listPaymentRefunds(intent)).thenReturn(emptyList(), listOf(providerRefund))
         `when`(paymentIntentCoordinator.refund(intent, attemptKey)).thenReturn(Refund().apply {
             this.id = providerRefund.refund.providerRefundId
+            paymentIntent = intent
+            amount = providerRefund.refund.amount.value.movePointRight(2).longValueExact()
+            currency = providerRefund.refund.amount.currency.lowercase()
+            status = "pending"
+            metadata = mapOf("refundAttemptKey" to attemptKey)
         })
-        outboxHandler.handle(recoveryId, "ORDER", id, eventType)
-        outboxHandler.handle(recoveryId, "ORDER", id, eventType)
+        recovery.status = OutboxEvent.Status.SENT
+        recovery.lastErrorCode = "OUTBOX_SENT:42-0"
+        outboxRepository.saveAndFlush(recovery)
+        outboxHandler.handle(recoveryId, "ORDER", id, eventType, "42-0")
+        outboxHandler.handle(recoveryId, "ORDER", id, eventType, "42-0")
         verify(paymentIntentCoordinator).refund(intent, attemptKey)
         assertEquals(providerRefund.refund.providerRefundId, orderRepository.findById(id).orElseThrow().stripeRefundId)
 
@@ -302,14 +318,21 @@ class OrderRefundTransactionTest {
         val newAttempt = assertNotNull(orderService.refund(99, order.orderNo, null, null).order.refundAttemptKey)
         assertNotEquals(attemptKey, newAttempt)
 
-        outboxHandler.handle(exhaustedId, "ORDER", id, eventType)
+        outboxHandler.handle(exhaustedId, "ORDER", id, eventType, "41-0")
 
-        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, outboxRepository.findById(exhaustedId).orElseThrow().status)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, outboxRepository.findById(exhaustedId).orElseThrow().status)
         verify(stripeService, times(2)).listPaymentRefunds(intent)
         verify(paymentIntentCoordinator, never()).refund(intent, newAttempt)
         val current = orderRepository.findById(id).orElseThrow()
         assertEquals(newAttempt, current.refundAttemptKey)
         assertNull(current.stripeRefundId)
+        val originalNotice = outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+            "ORDER", id, "REFUND_REQUESTED_NOTICE",
+        ).single()
+        val snapshot = PaymentRefundNoticeCodec.decode(originalNotice.payload)
+        assertEquals(attemptKey, snapshot.refundAttemptKey)
+        assertEquals(providerRefund.refund.providerRefundId, snapshot.refund.providerRefundId)
+        assertEquals(providerRefund.refund.amount, snapshot.refund.amount)
     }
 
     @Test

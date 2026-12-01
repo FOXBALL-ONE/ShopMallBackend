@@ -26,6 +26,7 @@ class PaymentRefundNoticeCodecTest {
         confirmedAt = LocalDateTime.parse("2026-11-21T09:11:12.987654321"),
         reason = "退款 \"原因\" & <details>",
         reasonDetail = "第一行\nsecond line\\path",
+        paymentProvider = "stripe",
     )
 
     @Test
@@ -37,6 +38,13 @@ class PaymentRefundNoticeCodecTest {
         assertEquals("12345678901234567890.1234500", root.get("refund").get("amount").get("value").asString())
         assertEquals("2026-11-21T09:10:11.123456789", root.get("requestedAt").asString())
         assertEquals("2026-11-21T09:11:12.987654321", root.get("confirmedAt").asString())
+        assertEquals("stripe", root.get("paymentProvider").asString())
+    }
+
+    @Test
+    fun `codec reads refund snapshots saved before the payment provider field`() {
+        val payload = PaymentRefundNoticeCodec.encode(notice).replace("\"paymentProvider\":\"stripe\",", "")
+        assertEquals(notice.copy(paymentProvider = null), PaymentRefundNoticeCodec.decode(payload))
     }
 
     @Test

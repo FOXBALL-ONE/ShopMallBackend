@@ -28,7 +28,7 @@ interface AuthService {
      *
      * 除当前密码外，还需通过 [verificationCode] 完成邮箱验证：验证码须绑定到当前 [userId] 与发起请求的
      * [userAgent]（由 [MailService] 校验），作为修改密码的额外因子。验证码先于密码校验，
-     * 以免密码比对成为"密码是否正确"的探测口。
+     * 以免密码比对成为"密码是否正确"的探测口。密码变更提交后消费验证码，回滚后未过期的验证码可以重试。
      */
     fun changePassword(
         userId: Long,

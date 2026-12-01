@@ -135,7 +135,7 @@ class FileServiceImplTest {
             publicLink.signature,
         )
 
-        assertEquals(diskPath, result.path)
+        assertEquals("payload", result.resource.inputStream.bufferedReader().use { it.readText() })
 
         val wrongOwnerLink = signer.sign(stored.id, "user:43", 300)
         assertFailsWith<top.foxball.shopmall.handler.ResourceNotFoundException> {
@@ -230,7 +230,7 @@ class FileServiceImplTest {
         Mockito.`when`(repository.findAllByIdInAndOwnerId(listOf(stored.id), 42)).thenReturn(listOf(stored))
         Mockito.`when`(repository.findReferencedTicketAttachmentIds(listOf(stored.id))).thenReturn(setOf(stored.id))
 
-        assertEquals(diskPath, service.openAuthorizedFile(stored).path)
+        assertEquals("payload", service.openAuthorizedFile(stored).resource.inputStream.bufferedReader().use { it.readText() })
         assertFailsWith<ForbiddenException> { service.createDownloadLinks(42, listOf(stored.id)) }
         assertFailsWith<ForbiddenException> { service.createDownloadLinks(42, listOf(stored.id), "public") }
         for (scope in listOf("support-ticket", "user:42", "public", "role:admin")) {

@@ -18,6 +18,7 @@ import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.TrackSource
+import top.foxball.shopmall.entity.jdbc.hasRemoteLabelEvidence
 import top.foxball.shopmall.config.LogisticsProperties
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
@@ -346,6 +347,9 @@ class ShipmentServiceImpl(
         }
         if (shipment.shippedAt != null || shipment.deliveredAt != null) {
             throw ShipmentStatusException("已发货或签收的运单必须保留履约记录")
+        }
+        if (shipment.hasRemoteLabelEvidence()) {
+            throw ShipmentStatusException("已生成远程面单的运单必须保留承运商货权核查记录")
         }
 
         val shipmentId = requireNotNull(shipment.id)
@@ -699,6 +703,11 @@ class ShipmentServiceImpl(
         val shipment = lockShipment(shipmentIdentity.shipmentId) ?: return
         if (shipment.trackingNoNormalized != normalizedTrackingNo) return
         if (shipment.status == ShipmentStatus.DELETED) {
+            if (shipment.hasRemoteLabelEvidence()) {
+                // 归档运单继续保留承运商轨迹，供退款和拒付核对实物去向。
+                shipmentTrackRepository.insertOnConflictDoNothing(shipmentIdentity.shipmentId, event, source)
+                return
+            }
             logger.warn(
                 "Ignoring tracking event {} for logically deleted shipment {}",
                 event.carrierEventId,

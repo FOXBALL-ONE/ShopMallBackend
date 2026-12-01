@@ -14,6 +14,7 @@ import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.transaction.PlatformTransactionManager
 import tools.jackson.databind.JsonNode
 import tools.jackson.module.kotlin.jacksonObjectMapper
+import top.foxball.shopmall.config.FileConfig
 import top.foxball.shopmall.controller.ProductController
 import top.foxball.shopmall.entity.jdbc.CareInstruction
 import top.foxball.shopmall.entity.jdbc.MaterialComponent
@@ -46,7 +47,7 @@ import kotlin.test.assertTrue
 )
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
-@Import(ProductServiceImpl::class, ProductVariantServiceImpl::class, AttributeValidationService::class, OptionSignatureService::class)
+@Import(FileConfig::class, ProductServiceImpl::class, ProductVariantServiceImpl::class, AttributeValidationService::class, OptionSignatureService::class)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class ProductDetailAndVariantVersionIntegrationTest @Autowired constructor(
     private val products: ProductRepository,

@@ -319,7 +319,7 @@ class OrderController(
             id = requireNotNull(order.id),
             orderNo = order.orderNo,
             customerId = order.customerId,
-            status = order.status.name,
+            status = order.customerFacingStatus.name,
             paymentStatus = order.paymentStatus.name,
             itemsSubtotal = order.itemsSubtotal,
             shippingFee = order.shippingFee,

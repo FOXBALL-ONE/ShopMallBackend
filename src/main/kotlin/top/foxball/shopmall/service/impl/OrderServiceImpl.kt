@@ -64,6 +64,7 @@ import top.foxball.shopmall.service.OrderRefundView
 import top.foxball.shopmall.service.OrderService
 import top.foxball.shopmall.service.OrderStockMovementKind
 import top.foxball.shopmall.service.OrderView
+import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.PlaceOrderCommand
 import top.foxball.shopmall.service.QuoteOrderCommand
@@ -850,9 +851,14 @@ class OrderServiceImpl(
         val order = orderRepository.lockByOrderNo(orderNo) ?: throw OrderNotFoundException()
         deletionBlockReason(order, permanent = true)?.let { throw OrderStatusException(it) }
         val orderId = requireNotNull(order.id)
+        val orderIds = listOf(orderId)
         deletionRelationshipBlockReason(
-            hasShipments = orderRepository.findIdsWithShipments(listOf(orderId)).isNotEmpty(),
-            hasSupportTickets = orderRepository.findIdsWithSupportTickets(listOf(orderId)).isNotEmpty(),
+            hasShipments = orderRepository.findIdsWithShipments(orderIds).isNotEmpty(),
+            hasSupportTickets = orderRepository.findIdsWithSupportTickets(orderIds).isNotEmpty(),
+            hasOpenInventoryReviews = orderRepository.findIdsWithOpenInventoryReviews(
+                orderIds, PaymentInventoryReview.EVENT_TYPE,
+            ).isNotEmpty(),
+            hasUnclosedOrderMail = orderRepository.findIdsWithUnclosedOrderMail(orderIds).isNotEmpty(),
         )?.let { throw OrderStatusException(it) }
         orderItemRepository.deleteAllByOrderId(orderId)
         orderRepository.delete(order)
@@ -872,10 +878,19 @@ class OrderServiceImpl(
         else orderRepository.findIdsWithShipments(eligibleIds).toSet()
         val withSupportTickets = if (eligibleIds.isEmpty()) emptySet()
         else orderRepository.findIdsWithSupportTickets(eligibleIds).toSet()
+        val withOpenInventoryReviews = if (eligibleIds.isEmpty()) emptySet()
+        else orderRepository.findIdsWithOpenInventoryReviews(eligibleIds, PaymentInventoryReview.EVENT_TYPE).toSet()
+        val withUnclosedOrderMail = if (eligibleIds.isEmpty()) emptySet()
+        else orderRepository.findIdsWithUnclosedOrderMail(eligibleIds).toSet()
         return orders.associate { order ->
             val id = requireNotNull(order.id)
             val archived = order.status == OrderStatus.DELETED
-            val reason = blockReasons[id] ?: deletionRelationshipBlockReason(id in withShipments, id in withSupportTickets)
+            val reason = blockReasons[id] ?: deletionRelationshipBlockReason(
+                hasShipments = id in withShipments,
+                hasSupportTickets = id in withSupportTickets,
+                hasOpenInventoryReviews = id in withOpenInventoryReviews,
+                hasUnclosedOrderMail = id in withUnclosedOrderMail,
+            )
             id to AdminOrderCapabilities(
                 fulfillmentPending = id in pending,
                 canDelete = !archived && reason == null,
@@ -912,18 +927,26 @@ class OrderServiceImpl(
         return when {
             order.deletedPreviousStatus in FULFILLED_STATUSES || order.refundPreviousStatus in FULFILLED_STATUSES ||
                 order.shippedAt != null || order.deliveredAt != null -> "订单已有履约历史，不能永久删除"
-            order.paymentStatus != OrderPaymentStatus.REFUNDED &&
-                (order.stripeCheckoutSessionId != null || order.paymentIntentId != null ||
-                    order.alipayStartedAt != null || order.alipayTradeNo != null) ->
-                "有关联支付记录的取消订单需保留，不能永久删除"
+            order.stripeCheckoutSessionId != null || order.paymentIntentId != null || order.stripeRefundId != null ||
+                order.alipayStartedAt != null || order.alipayTradeNo != null ||
+                order.alipayRefundObservedAt != null || order.alipayObservedRefundNo != null ||
+                (order.paymentProvider == "alipay" && order.refundAttemptKey != null) ->
+                "订单有关联渠道支付或退款记录，需保留用于资金对账"
             else -> null
         }
     }
 
-    private fun deletionRelationshipBlockReason(hasShipments: Boolean, hasSupportTickets: Boolean): String? =
+    private fun deletionRelationshipBlockReason(
+        hasShipments: Boolean,
+        hasSupportTickets: Boolean,
+        hasOpenInventoryReviews: Boolean,
+        hasUnclosedOrderMail: Boolean,
+    ): String? =
         when {
-            hasShipments -> "订单仍有关联运单，请先永久删除关联运单"
+            hasShipments -> "订单仍有关联运单。请在运单管理中查看删除资格。已有发货、签收或远程面单证据的运单及关联订单需保留"
             hasSupportTickets -> "订单仍有关联售后工单，不能永久删除"
+            hasOpenInventoryReviews -> "订单仍有待核查的库存差异，请先完成人工结案"
+            hasUnclosedOrderMail -> "订单仍有未结案的付款或退款邮件，需保留至通知处理完成"
             else -> null
         }
 
@@ -943,11 +966,7 @@ class OrderServiceImpl(
     }
 
     private fun enforceCreationWindow(customerId: Long) {
-        val latest = orderRepository.findByCustomerIdOrderByCreatedAtDesc(
-            customerId,
-            PageRequest.of(0, 1),
-        ).content.firstOrNull() ?: return
-        val latestCreatedAt = requireNotNull(latest.createdAt)
+        val latestCreatedAt = orderRepository.findLatestCreationTime(customerId) ?: return
         val elapsedSeconds = java.time.Duration.between(latestCreatedAt, clock.instant()).seconds
         val windowSeconds = orderProperties.creationWindowMinutes * 60
         if (elapsedSeconds < windowSeconds) {

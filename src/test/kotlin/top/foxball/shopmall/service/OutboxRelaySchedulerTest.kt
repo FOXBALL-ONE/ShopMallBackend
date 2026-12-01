@@ -5,6 +5,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.slf4j.LoggerFactory
 import org.springframework.dao.QueryTimeoutException
@@ -75,7 +76,7 @@ class OutboxRelaySchedulerTest {
     }
 
     @Test
-    fun `successful delivery clears the old code and retains replay metadata and payload`() {
+    fun `successful delivery replaces the old code with its token and retains replay metadata and payload`() {
         val event = relayEvent().apply {
             lastErrorCode = "OUTBOX_RELAY_FAILED"
             lastReplayedBy = 99
@@ -92,7 +93,7 @@ class OutboxRelaySchedulerTest {
 
         assertEquals(OutboxEvent.Status.SENT, event.status)
         assertEquals(clock.instant(), event.nextAttemptAt)
-        assertNull(event.lastErrorCode)
+        assertEquals("OUTBOX_SENT:1-0", event.lastErrorCode)
         assertEquals(99L, event.lastReplayedBy)
         assertEquals(java.time.LocalDateTime.now(clock), event.lastReplayedAt)
         assertEquals("""{"refundAttemptKey":"original-attempt"}""", event.payload)
@@ -126,6 +127,34 @@ class OutboxRelaySchedulerTest {
         assertEquals(OutboxEvent.Status.PENDING, event.status)
         assertEquals(1, event.attempts)
         assertEquals("OUTBOX_RELAY_FAILED", event.lastErrorCode)
+    }
+
+    @Test
+    fun `expired mail preparations consume their retry budget and remain safe to replay after exhaustion`() {
+        val event = relayEvent().apply {
+            aggregateType = "ORDER"
+            eventType = "PAID"
+            status = OutboxEvent.Status.SENT
+            lastErrorCode = "OUTBOX_MPRE:1-0"
+        }
+
+        scheduler.relay()
+
+        assertEquals(1, event.attempts)
+        assertEquals(OutboxEvent.Status.PENDING, event.status)
+        assertEquals("OUTBOX_RETRY:1-0:MAIL_PRE", event.lastErrorCode)
+        assertEquals(clock.instant().plusSeconds(2), event.nextAttemptAt)
+        // 模拟退避后投递，第二个工作者也未在租期内完成准备。
+        event.status = OutboxEvent.Status.SENT
+        event.lastErrorCode = "OUTBOX_MPRE:2-0"
+        scheduler.relay()
+
+        assertEquals(2, event.attempts)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        assertEquals(OutboxMailReview.PREPARATION_ERROR, event.lastErrorCode)
+        assertNull(event.nextAttemptAt)
+        assertNull(OutboxMailReview.replayBlockReason(event))
+        verifyNoInteractions(redis)
     }
 
     private fun relayEvent(): OutboxEvent = OutboxEvent(id = 7).also {

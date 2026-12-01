@@ -2,6 +2,7 @@ package top.foxball.shopmall.service
 
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentRefund
 import top.foxball.shopmall.service.payMent.PaymentRefundStatus
@@ -17,15 +18,19 @@ data class PaymentRefundNotice(
     val confirmedAt: LocalDateTime?,
     val reason: String?,
     val reasonDetail: String?,
+    val paymentProvider: String? = null,
 )
 
 object PaymentRefundNoticeCodec {
     private val mapper = JsonMapper()
+    const val UNRECOVERABLE_ERROR_CODE = "REFUND_NOTICE_SNAPSHOT_UNRECOVERABLE"
+    const val HISTORICAL_DELIVERY_UNVERIFIED_ERROR_CODE = "REFUND_NOTICE_HISTORICAL_DELIVERY_UNVERIFIED"
 
     fun encode(notice: PaymentRefundNotice): String = mapper.writeValueAsString(
         mapOf(
             "orderId" to notice.orderId,
             "refundAttemptKey" to notice.refundAttemptKey,
+            "paymentProvider" to notice.paymentProvider,
             "refund" to mapOf(
                 "providerRefundId" to notice.refund.providerRefundId,
                 "providerPaymentId" to notice.refund.providerPaymentId,
@@ -75,7 +80,40 @@ object PaymentRefundNoticeCodec {
             },
             reason = optionalText(root, "reason"),
             reasonDetail = optionalText(root, "reasonDetail"),
+            paymentProvider = optionalText(root, "paymentProvider"),
         )
+    }
+
+    fun decodeForDelivery(payload: String, orderId: Long, eventType: String): PaymentRefundNotice = try {
+        decode(payload).also { notice ->
+            require(notice.orderId == orderId) { "Refund notice orderId does not match the outbox aggregate" }
+            require(notice.refund.providerRefundId.isNotBlank() && notice.refund.providerPaymentId.isNotBlank())
+            require(notice.paymentProvider == null || notice.paymentProvider == "stripe" || notice.paymentProvider == "alipay") {
+                "Refund notice has an unsupported payment provider"
+            }
+            require(eventType != "REFUND_CONFIRMED" || notice.refund.status == PaymentRefundStatus.SUCCEEDED) {
+                "Refund confirmation requires a succeeded refund"
+            }
+        }
+    } catch (ex: Exception) {
+        throw InvalidRefundNoticeSnapshotException(ex)
+    }
+
+    fun replayBlockReason(event: OutboxEvent): String? {
+        if (event.aggregateType != "ORDER" || event.eventType !in setOf("REFUND_REQUESTED_NOTICE", "REFUND_CONFIRMED")) {
+            return null
+        }
+        val reason = if (event.lastErrorCode == HISTORICAL_DELIVERY_UNVERIFIED_ERROR_CODE) {
+            "历史退款通知的投递结果未知，已暂停自动重试。"
+        } else {
+            try {
+                decodeForDelivery(event.payload, event.aggregateId, event.eventType)
+                return null
+            } catch (_: InvalidRefundNoticeSnapshotException) {
+                "退款通知缺少可核验的退款快照，无法重试。"
+            }
+        }
+        return "$reason 请核对支付渠道的退款编号、金额、状态及邮件投递记录，再登记处理结论。"
     }
 
     private fun requiredText(node: JsonNode, field: String): String =
@@ -88,3 +126,5 @@ object PaymentRefundNoticeCodec {
         return value.asString()
     }
 }
+
+class InvalidRefundNoticeSnapshotException(cause: Exception) : IllegalArgumentException("Invalid refund notice snapshot", cause)

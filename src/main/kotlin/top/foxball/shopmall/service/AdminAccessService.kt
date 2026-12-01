@@ -11,6 +11,7 @@ import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.TokenInvalidException
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.shared.RefreshTokenStore
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.util.UUID
@@ -21,6 +22,7 @@ class AdminAccessService(
     private val userRepository: UserRepository,
     @Value("\${SUPPORT_STAFF_ACCOUNTS:}") configuredSupportAccounts: String = "",
     private val authorizationStore: SupportRoleAuthorizationStore? = null,
+    private val refreshTokenStore: RefreshTokenStore? = null,
 ) {
     internal val databaseEnabled: Boolean = authorizationStore?.databaseEnabled == true
 
@@ -82,9 +84,10 @@ class AdminAccessService(
 
     /** 在工单写事务中锁定顾客账号并重新核对发起请求的会话。 */
     fun requireCustomerForWrite(customerId: Long) {
-        if (!databaseEnabled) return
         val user = userRepository.findByIdForUpdate(customerId) ?: throw TokenInvalidException()
-        requireCurrentSessionForUpdate(user)
+        if (databaseEnabled || SecurityContextHolder.getContext().authentication != null) {
+            requireCurrentSessionForUpdate(user)
+        }
         if (sessionRole(user) != "CUSTOMER") {
             throw ForbiddenException("仅普通客户可以执行此操作")
         }
@@ -145,18 +148,19 @@ class AdminAccessService(
             claims.role != null && claims.authVersion != null &&
                 claims.authVersion == currentAuthorizationVersion(claims.userId)
         } else {
-            claims.authVersion == null && claims.supportGrant == supportGrant(user)
+            claims.authVersion == null && claims.environmentAuthVersion == user.authVersion &&
+                claims.supportGrant == supportGrant(user)
         }
     }
 
     /** 对已持有用户行锁的请求操作者复核过滤器认证时的访问令牌。 */
     fun requireCurrentSessionForUpdate(user: User) {
-        if (!databaseEnabled) return
         val authentication = SecurityContextHolder.getContext().authentication ?: throw TokenInvalidException()
         val claims = authentication.details as? JwtService.Claims ?: throw TokenInvalidException()
-        if (authentication.principal != user.id || claims.type != TokenType.ACCESS ||
+        if (!authentication.isAuthenticated || authentication.principal != user.id || claims.type != TokenType.ACCESS ||
             !LocalDateTime.now(ZoneOffset.UTC).isBefore(claims.expiresAt) ||
-            !matchesSessionIdentity(user, claims)
+            !matchesSessionIdentity(user, claims) ||
+            (!databaseEnabled && claims.sessionVersion != refreshTokenStore?.sessionVersion(requireNotNull(user.id)))
         ) {
             throw TokenInvalidException()
         }

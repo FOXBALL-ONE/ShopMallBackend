@@ -8,6 +8,7 @@ data class ShipmentRecoveryStatus(
     val taskStatus: OutboxEvent.Status?,
     val lastErrorCode: String?,
     val taskType: String?,
+    val mailReviewTaskIds: List<Long> = emptyList(),
 )
 
 interface ShipmentRecoveryService {

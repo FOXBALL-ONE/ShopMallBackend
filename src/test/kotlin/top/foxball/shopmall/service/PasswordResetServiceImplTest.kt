@@ -11,11 +11,13 @@ import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.PageRequest
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.ValueOperations
 import org.springframework.mail.javamail.JavaMailSender
 import org.springframework.security.crypto.password.PasswordEncoder
-import top.foxball.shopmall.authentication.LoginTokenAuthentication
+import org.springframework.transaction.support.AbstractPlatformTransactionManager
+import org.springframework.transaction.support.DefaultTransactionStatus
 import top.foxball.shopmall.config.PasswordResetProperties
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.User
@@ -33,7 +35,6 @@ import kotlin.test.assertFailsWith
 class PasswordResetServiceImplTest {
     private val userRepository = mock(UserRepository::class.java)
     private val passwordEncoder = mock(PasswordEncoder::class.java)
-    private val loginTokenAuthentication = mock(LoginTokenAuthentication::class.java)
     private val mailSender = mock(JavaMailSender::class.java)
     private val redis = mock(StringRedisTemplate::class.java)
     @Suppress("UNCHECKED_CAST")
@@ -43,7 +44,6 @@ class PasswordResetServiceImplTest {
     private fun resetService(adminAccess: AdminAccessService) = PasswordResetServiceImpl(
         userRepository = userRepository,
         passwordEncoder = passwordEncoder,
-        loginTokenAuthentication = loginTokenAuthentication,
         mailSender = mailSender,
         redis = redis,
         properties = PasswordResetProperties(
@@ -52,6 +52,12 @@ class PasswordResetServiceImplTest {
         ),
         mailUsername = "smtp\u0040pelissa.test",
         adminAccess = adminAccess,
+        transactionManager = object : AbstractPlatformTransactionManager() {
+            override fun doGetTransaction() = Any()
+            override fun doBegin(transaction: Any, definition: org.springframework.transaction.TransactionDefinition) = Unit
+            override fun doCommit(status: DefaultTransactionStatus) = Unit
+            override fun doRollback(status: DefaultTransactionStatus) = Unit
+        },
     )
 
     init {
@@ -60,7 +66,8 @@ class PasswordResetServiceImplTest {
 
     @Test
     fun `unknown email returns without issuing a token or sending mail`() {
-        `when`(userRepository.findByEmail("unknown\u0040pelissa.test")).thenReturn(null)
+        `when`(userRepository.findIdsByNormalizedEmail("unknown\u0040pelissa.test", PageRequest.ofSize(2)))
+            .thenReturn(emptyList())
 
         service.requestReset("  unknown\u0040pelissa.test  ")
 
@@ -70,9 +77,11 @@ class PasswordResetServiceImplTest {
 
     @Test
     fun `known email issues account-bound token and sends reset mail`() {
-        val user = User(id = 7, email = "customer\u0040pelissa.test", username = "customer")
+        val user = User(id = 7, email = "Customer\u0040pelissa.test", username = "customer")
         val message = MimeMessage(Session.getInstance(Properties()))
-        `when`(userRepository.findByEmail("customer\u0040pelissa.test")).thenReturn(user)
+        `when`(userRepository.findIdsByNormalizedEmail("customer\u0040pelissa.test", PageRequest.ofSize(2)))
+            .thenReturn(listOf(7L))
+        `when`(userRepository.findById(7)).thenReturn(Optional.of(user))
         doReturn(true).`when`(values).setIfAbsent(
             "auth:password-reset:lock:7",
             "1",
@@ -83,14 +92,14 @@ class PasswordResetServiceImplTest {
 
         service.requestReset("customer\u0040pelissa.test")
 
-        verify(userRepository).findByEmail("customer\u0040pelissa.test")
+        verify(userRepository).findIdsByNormalizedEmail("customer\u0040pelissa.test", PageRequest.ofSize(2))
         verify(values).setIfAbsent(
             "auth:password-reset:lock:7",
             "1",
             Duration.ofSeconds(60),
         )
         verify(mailSender).send(message)
-        assertEquals("customer\u0040pelissa.test", message.allRecipients.single().toString())
+        assertEquals(user.email, message.allRecipients.single().toString())
         assertEquals("PELISSA | Reset your password", message.subject)
     }
 
@@ -98,15 +107,16 @@ class PasswordResetServiceImplTest {
     fun `valid token updates its bound account and revokes sessions`() {
         val user = User(7, "customer\u0040pelissa.test", "customer", "old-hash")
         `when`(values.get(any())).thenReturn("7")
-        `when`(redis.execute<Long>(any(), any<List<String>>(), any(), eq("7"))).thenReturn(1L)
+        `when`(redis.execute<Long>(any(), any<List<String>>(), any(), any(), eq("7"))).thenReturn(1L)
         `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
         `when`(passwordEncoder.encode("new-password-123")).thenReturn("new-password-hash")
 
         service.resetPassword("one-time-reset-token", "new-password-123")
 
         assertEquals("new-password-hash", user.password)
-        verify(userRepository).save(user)
-        verify(loginTokenAuthentication).revokeAll(7)
+        verify(userRepository).saveAndFlush(user)
+        assertEquals(1L, user.authVersion)
+        verify(redis).execute<Long>(any(), any<List<String>>(), any())
     }
 
     @Test
@@ -117,8 +127,7 @@ class PasswordResetServiceImplTest {
             service.resetPassword("expired-token", "new-password-123")
         }
 
-        verify(userRepository, never()).save(any(User::class.java))
-        verify(loginTokenAuthentication, never()).revokeAll(any(Long::class.java))
+        verify(userRepository, never()).saveAndFlush(any(User::class.java))
     }
 
     @Test
@@ -131,15 +140,15 @@ class PasswordResetServiceImplTest {
             service.resetPassword("one-time-reset-token", "new-password-123")
         }
 
-        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any())
-        verify(userRepository, never()).save(any(User::class.java))
-        verify(loginTokenAuthentication, never()).revokeAll(any(Long::class.java))
+        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any(), any())
+        verify(userRepository, never()).saveAndFlush(any(User::class.java))
     }
 
     @Test
     fun `configured staff account cannot use storefront password recovery`() {
         val user = User(id = 8, email = "staff@pelissa.test", username = "staff")
-        `when`(userRepository.findByEmail(user.email)).thenReturn(user)
+        `when`(userRepository.findIdsByNormalizedEmail(user.email, PageRequest.ofSize(2))).thenReturn(listOf(8L))
+        `when`(userRepository.findById(8)).thenReturn(Optional.of(user))
         `when`(userRepository.findByIdForUpdate(8)).thenReturn(user)
         `when`(values.get(any())).thenReturn("8")
 
@@ -149,8 +158,8 @@ class PasswordResetServiceImplTest {
         }
 
         verify(mailSender, never()).send(any(MimeMessage::class.java))
-        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any())
-        verify(userRepository, never()).save(any(User::class.java))
+        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any(), any())
+        verify(userRepository, never()).saveAndFlush(any(User::class.java))
     }
 
     @Test
@@ -160,7 +169,7 @@ class PasswordResetServiceImplTest {
         `when`(databaseRoles.currentVersion(7)).thenReturn(4L)
         val service = resetService(AdminAccessService(userRepository, authorizationStore = databaseRoles))
         val user = User(id = 7, email = "customer@pelissa.test", password = "old-hash")
-        `when`(userRepository.findByEmail(user.email)).thenReturn(user)
+        `when`(userRepository.findIdsByNormalizedEmail(user.email, PageRequest.ofSize(2))).thenReturn(listOf(7L))
         `when`(userRepository.findById(7)).thenReturn(Optional.of(user))
         `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
         `when`(mailSender.createMimeMessage()).thenReturn(MimeMessage(Session.getInstance(Properties())))
@@ -169,7 +178,7 @@ class PasswordResetServiceImplTest {
         verify(redis).execute<Long>(any(), any<List<String>>(), any(), eq("7:4"), any())
 
         `when`(values.get(any())).thenReturn("7:4")
-        `when`(redis.execute<Long>(any(), any<List<String>>(), any(), eq("7:4"))).thenReturn(1L)
+        `when`(redis.execute<Long>(any(), any<List<String>>(), any(), eq("7:4"), eq("7:4"))).thenReturn(1L)
         `when`(passwordEncoder.encode("new-password-123")).thenReturn("new-hash")
         service.resetPassword("one-time-reset-token", "new-password-123")
 
@@ -180,7 +189,7 @@ class PasswordResetServiceImplTest {
         order.verify(userRepository).saveAndFlush(user)
         order.verify(databaseRoles).advanceVersion(7)
         verify(databaseRoles).advanceVersion(7)
-        verifyNoInteractions(loginTokenAuthentication)
+        assertEquals(0L, user.authVersion)
     }
 
     @Test
@@ -190,7 +199,7 @@ class PasswordResetServiceImplTest {
         `when`(databaseRoles.currentVersion(7)).thenReturn(4L)
         val service = resetService(AdminAccessService(userRepository, authorizationStore = databaseRoles))
         val user = User(id = 7, email = "staff@pelissa.test", password = "old-hash")
-        `when`(userRepository.findByEmail(user.email)).thenReturn(user)
+        `when`(userRepository.findIdsByNormalizedEmail(user.email, PageRequest.ofSize(2))).thenReturn(listOf(7L))
         `when`(userRepository.findByIdForUpdate(7)).thenReturn(user)
         `when`(values.get(any())).thenReturn("7", "7:3", "7:4")
 
@@ -201,8 +210,8 @@ class PasswordResetServiceImplTest {
         assertFailsWith<PasswordResetTokenInvalidException> { service.resetPassword("current-token", "new-password-123") }
 
         assertEquals("old-hash", user.password)
-        verifyNoInteractions(mailSender, loginTokenAuthentication)
-        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any())
+        verifyNoInteractions(mailSender)
+        verify(redis, never()).execute<Long>(any(), any<List<String>>(), any(), any(), any())
         verify(databaseRoles, never()).advanceVersion(7)
     }
 }

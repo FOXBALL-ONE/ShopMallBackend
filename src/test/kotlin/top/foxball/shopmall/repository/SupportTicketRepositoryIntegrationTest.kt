@@ -2,6 +2,7 @@ package top.foxball.shopmall.repository
 
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.anyList
+import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.mock
@@ -278,9 +279,9 @@ class SupportTicketRepositoryIntegrationTest {
         val protection = mock(SupportTicketRequestProtection::class.java)
         `when`(protection.normalizeIdempotencyKey(anyString())).thenAnswer { it.getArgument(0) }
         `when`(protection.fingerprint(anyList(), anyList())).thenReturn("fingerprint")
-        `when`(protection.acquire(anyString(), anyLong(), anyString(), anyString())).thenReturn(
+        `when`(protection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean())).thenReturn(
             SupportTicketRequestProtection.Acquisition.Acquired(
-                SupportTicketRequestProtection.Token("key", "pending", "completed:"),
+                SupportTicketRequestProtection.Token("create", 7, "key-hash", "fingerprint"),
             ),
         )
         val service = SupportTicketServiceImpl(

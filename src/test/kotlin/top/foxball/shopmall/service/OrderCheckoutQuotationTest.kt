@@ -6,8 +6,6 @@ import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
-import org.springframework.data.domain.Page
-import org.springframework.data.domain.PageRequest
 import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import tools.jackson.databind.ObjectMapper
@@ -312,7 +310,7 @@ class OrderCheckoutQuotationTest {
         }
         `when`(issuedKeys.isValidFor(7, "retry-key")).thenReturn(true)
         `when`(users.findByIdForUpdate(7)).thenReturn(customer)
-        `when`(orders.findByCustomerIdOrderByCreatedAtDesc(7, PageRequest.of(0, 1))).thenReturn(Page.empty())
+        `when`(orders.findLatestCreationTime(7)).thenReturn(null)
     }
 
     private fun stubCatalog(stock: Int = 10, sourcePrice: BigDecimal = BigDecimal("1.00")): Map<Long, BigDecimal> {

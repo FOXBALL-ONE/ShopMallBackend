@@ -5,9 +5,7 @@ import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
-import org.springframework.core.io.FileSystemResource
 import org.springframework.core.io.Resource
-import org.springframework.http.ContentDisposition
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -24,6 +22,7 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RequestPart
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.multipart.MultipartFile
+import top.foxball.shopmall.controller.toDownloadResponse
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
@@ -37,7 +36,6 @@ import top.foxball.shopmall.service.UpdateSupportTicketCommand
 import top.foxball.shopmall.service.UserService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
-import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
 
@@ -305,22 +303,11 @@ class AdminSupportTicketController(
         @AuthenticationPrincipal adminId: Long,
         @PathVariable("ticket_id") @Min(1) ticketId: Long,
         @PathVariable("attachment_id") @Min(1) attachmentId: Long,
+        @RequestHeader(HttpHeaders.RANGE, required = false) range: String?,
     ): ResponseEntity<Resource> {
         val file = supportTicketService.downloadAdminAttachment(adminId, ticketId, attachmentId)
             ?: throw ResourceNotFoundException("工单附件不存在")
-        val contentType = file.contentType
-            ?.let { runCatching { MediaType.parseMediaType(it) }.getOrNull() }
-            ?: MediaType.APPLICATION_OCTET_STREAM
-        val disposition = ContentDisposition.attachment()
-            .filename(file.originalFilename, StandardCharsets.UTF_8)
-            .build()
-        return ResponseEntity.ok()
-            .contentType(contentType)
-            .contentLength(file.sizeBytes)
-            .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
-            .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
-            .header("X-Content-Type-Options", "nosniff")
-            .body(FileSystemResource(file.path))
+        return file.toDownloadResponse(range, privateAttachment = true)
     }
 
     @PostMapping(

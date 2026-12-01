@@ -18,7 +18,6 @@ import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.SupportRoleAuthorizationStore
 import top.foxball.shopmall.shared.RefreshTokenStore
-import java.util.Optional
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -74,7 +73,7 @@ class LoginTokenAuthenticationImplTest {
             jwtService, JwtProperties(), userRepository, store, AdminAccessService(userRepository, "42:${UUID.randomUUID()}"),
         )
         val customerLogin = unconfigured.login(user, "browser")
-        `when`(userRepository.findById(42)).thenReturn(Optional.of(user))
+        `when`(userRepository.findByIdForUpdate(42)).thenReturn(user)
 
         enrolled.registerSupportGrants()
         verify(store).registerSupportGrant(42, grant)

@@ -88,21 +88,11 @@ class OrderEventConsumer(
                 values["eventType"].orEmpty(),
                 record.id.value,
             )
-        } catch (ex: Exception) {
-            logger.error("Failed to consume outbox event {} ({})", outboxId, ex.javaClass.simpleName)
-            val shipmentFailure = ex as? ShipmentDeliveryFailure
-            if (ex is OutboxClaimFailure) {
-                // The DB claim could not be completed. Keep this Redis entry pending so the committed
-                // relay state can be checked again after its row lock is released.
-                return
-            }
-            val failure = shipmentFailure?.cause ?: ex
+        } catch (ex: OutboxDeliveryFailure) {
+            val errorCode = requireNotNull(ex.cause).javaClass.simpleName
+            logger.error("Failed to consume outbox event {} ({})", outboxId, errorCode)
             val exhausted = try {
-                handler.recordFailure(
-                    outboxId,
-                    failure.javaClass.simpleName,
-                    shipmentFailure?.leaseMarker,
-                )
+                handler.recordFailure(outboxId, errorCode, ex.lease)
             } catch (recordingFailure: Exception) {
                 logger.error(
                     "Failed to record outbox consumer failure {} ({})",
@@ -113,6 +103,10 @@ class OrderEventConsumer(
             }
             if (exhausted) addDeadLetter(values)
             true
+        } catch (ex: Exception) {
+            logger.error("Could not complete outbox delivery {} ({})", outboxId, ex.javaClass.simpleName)
+            // Retain the Redis entry when no delivery-owned failure has been recorded.
+            return
         }
         if (!acknowledge) return
         redis.opsForStream<String, String>().acknowledge(STREAM, GROUP, record.id)

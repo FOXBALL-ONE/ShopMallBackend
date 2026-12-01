@@ -4,6 +4,7 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.Arguments
 import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.MethodSource
+import org.junit.jupiter.params.provider.ValueSource
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
@@ -113,20 +114,30 @@ class OrderFinancialDeletionTest {
         verifyNoInteractions(orderItemRepository)
     }
 
-    @Test
-    fun `fully refunded cancelled orders can be permanently deleted with Stripe references`() {
-        val order = lockedOrder(OrderStatus.CANCELLED, OrderPaymentStatus.REFUNDED)
-        order.paymentIntentId = "pi_settled"
-        order.stripeCheckoutSessionId = "cs_settled"
-        order.stripeRefundId = "re_settled"
+    @ParameterizedTest
+    @ValueSource(strings = ["stripe-payment", "stripe-refund", "alipay-payment", "alipay-refund"])
+    fun `fully refunded orders can be archived but retain channel references`(reference: String) {
+        val order = lockedOrder(OrderStatus.REFUNDED, OrderPaymentStatus.REFUNDED).apply {
+            when (reference) {
+                "stripe-payment" -> paymentIntentId = "pi_settled"
+                "stripe-refund" -> stripeRefundId = "re_settled"
+                "alipay-payment" -> alipayTradeNo = "trade_settled"
+                "alipay-refund" -> {
+                    paymentProvider = "alipay"
+                    refundAttemptKey = "refund_settled"
+                }
+                else -> error("Unexpected test reference: $reference")
+            }
+        }
 
         service.delete(99, order.orderNo)
-        service.permanentlyDelete(99, order.orderNo)
+        val error = assertFailsWith<OrderStatusException> { service.permanentlyDelete(99, order.orderNo) }
 
+        assertEquals("订单有关联渠道支付或退款记录，需保留用于资金对账", error.message)
         assertEquals(OrderStatus.DELETED, order.status)
-        verify(orderItemRepository).deleteAllByOrderId(requireNotNull(order.id))
-        verify(orderRepository).delete(order)
-        verify(orderRepository).flush()
+        assertEquals(OrderStatus.REFUNDED, order.deletedPreviousStatus)
+        verify(orderRepository, never()).delete(order)
+        verifyNoInteractions(orderItemRepository)
     }
 
     @Test
@@ -142,7 +153,7 @@ class OrderFinancialDeletionTest {
     }
 
     @Test
-    fun `legacy deleted cancellation retains its Stripe reference until full refund`() {
+    fun `legacy deleted cancellation retains its Stripe reference`() {
         val order = lockedOrder(OrderStatus.DELETED, OrderPaymentStatus.CANCELLED)
         order.paymentIntentId = "pi_legacy"
 
@@ -232,6 +243,7 @@ class OrderFinancialDeletionTest {
         assertEquals("订单仍有关联售后工单，不能永久删除", capabilities.getValue(settled.orderNo).deletionBlockReason)
         verify(orderRepository).findIdsWithShipments(settledIds)
         verify(orderRepository).findIdsWithSupportTickets(settledIds)
+        verify(orderRepository).findIdsWithUnclosedOrderMail(settledIds)
     }
 
     @ParameterizedTest

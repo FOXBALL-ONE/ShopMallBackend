@@ -56,14 +56,22 @@ class PaymentRecoveryScheduler(
             } catch (ex: Exception) {
                 failures.increment()
                 logger.warn("Payment reconciliation failed for order {}: {}", id, ex.javaClass.simpleName)
-                transactions.executeWithoutResult {
-                    val order = orders.lockById(id) ?: return@executeWithoutResult
-                    if (order.effectivePaymentProvider == "alipay" &&
-                        (order.paymentStatus == OrderPaymentStatus.REFUND_FAILED ||
-                            order.paymentReconcileError?.startsWith("ALIPAY_REFUND_") == true)
-                    ) return@executeWithoutResult
-                    order.paymentReconcileError = ex.javaClass.simpleName.take(128)
-                    order.paymentReconciledAt = LocalDateTime.now(clock)
+                try {
+                    transactions.executeWithoutResult {
+                        val order = orders.lockById(id) ?: return@executeWithoutResult
+                        if (order.effectivePaymentProvider == "alipay" &&
+                            (order.paymentStatus == OrderPaymentStatus.REFUND_FAILED ||
+                                order.paymentReconcileError?.startsWith("ALIPAY_REFUND_") == true)
+                        ) return@executeWithoutResult
+                        order.paymentReconcileError = ex.javaClass.simpleName.take(128)
+                        order.paymentReconciledAt = LocalDateTime.now(clock)
+                    }
+                } catch (recordingFailure: Exception) {
+                    logger.warn(
+                        "Could not record payment reconciliation failure for order {}: {}",
+                        id,
+                        recordingFailure.javaClass.simpleName,
+                    )
                 }
             }
         }

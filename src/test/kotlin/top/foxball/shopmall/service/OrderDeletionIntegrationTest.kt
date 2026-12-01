@@ -2,22 +2,25 @@ package top.foxball.shopmall.service
 
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.Mockito.`when`
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.data.domain.PageRequest
 import org.springframework.data.redis.listener.RedisMessageListenerContainer
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.transaction.annotation.Transactional
 import jakarta.persistence.EntityManager
 import top.foxball.shopmall.entity.jdbc.AllocationStatus
+import top.foxball.shopmall.entity.jdbc.CarrierCode
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Shipment
 import top.foxball.shopmall.entity.jdbc.ShipmentItem
@@ -33,6 +36,8 @@ import top.foxball.shopmall.logging.LogRetentionService
 import top.foxball.shopmall.logging.RuntimeLoggingManager
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
+import top.foxball.shopmall.repository.PaymentTaskReplayAuditRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
 import top.foxball.shopmall.repository.SupportTicketRepository
@@ -55,6 +60,7 @@ import java.time.Instant
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -88,6 +94,15 @@ class OrderDeletionIntegrationTest {
 
     @Autowired
     private lateinit var orderItemRepository: OrderItemRepository
+
+    @Autowired
+    private lateinit var outboxEventRepository: OutboxEventRepository
+
+    @Autowired
+    private lateinit var paymentTaskService: PaymentTaskService
+
+    @Autowired
+    private lateinit var paymentTaskReplayAuditRepository: PaymentTaskReplayAuditRepository
 
     @Autowired
     private lateinit var shipmentService: ShipmentService
@@ -170,12 +185,7 @@ class OrderDeletionIntegrationTest {
         val deleted = orderRepository.findById(orderId).orElseThrow()
         assertEquals(OrderStatus.DELETED, deleted.status)
         assertEquals(previousStatus, deleted.deletedPreviousStatus)
-        assertTrue(
-            orderRepository.findByCustomerIdOrderByCreatedAtDesc(
-                order.customerId,
-                PageRequest.of(0, 20),
-            ).isEmpty,
-        )
+        assertEquals(deleted.createdAt, orderRepository.findLatestCreationTime(order.customerId))
 
         val after = orderService.getAdmin(adminId, order.orderNo).capabilities
         assertFalse(after.canDelete)
@@ -295,6 +305,7 @@ class OrderDeletionIntegrationTest {
     @Transactional
     fun `fulfillment queue pages by per-line shipped quantities across split parcels`() {
         val adminId = saveAdmin("fulfillment-queue")
+        val initialPendingCount = orderRepository.countFulfillmentPending()
         val paid = saveOrder("FULFILL-PAID", OrderStatus.PAID)
         saveItem(paid)
         val partial = saveOrder("FULFILL-PARTIAL", OrderStatus.SHIPPED)
@@ -319,6 +330,7 @@ class OrderDeletionIntegrationTest {
         assertEquals(paid.orderNo, second.content.single().order.orderNo)
         assertTrue(beyond.isEmpty)
         assertEquals(2L, beyond.totalElements)
+        assertEquals(initialPendingCount + beyond.totalElements, orderRepository.countFulfillmentPending())
         assertEquals(
             listOf(partial.orderNo),
             orderService.listAdmin(adminId, query.copy(status = OrderStatus.SHIPPED))
@@ -345,7 +357,10 @@ class OrderDeletionIntegrationTest {
             it.paymentStatus = OrderPaymentStatus.CANCELLED
         }
         val shippedItem = saveItem(shipped)
-        val parcel = saveShipment(shipped, shippedItem, "DELETE-DEEP-PARCEL", ShipmentStatus.DELETED)
+        val parcel = saveShipment(shipped, shippedItem, "DELETE-DEEP-PARCEL", ShipmentStatus.DELETED).apply {
+            carrierCode = CarrierCode.FOUR_PX
+            trackingNo = "DELETE-DEEP-TRACKING"
+        }
         val supported = saveOrder("DELETE-DEEP-SUPPORT", OrderStatus.DELETED, OrderStatus.CANCELLED).also {
             it.paymentStatus = OrderPaymentStatus.CANCELLED
         }
@@ -362,6 +377,12 @@ class OrderDeletionIntegrationTest {
             it.paymentStatus = OrderPaymentStatus.CANCELLED
             it.stripeCheckoutSessionId = "cs_delete_deep_payment"
         }
+        val fullyRefunded = saveOrder("DELETE-DEEP-FULL-REFUND", OrderStatus.REFUNDED).also {
+            it.paymentStatus = OrderPaymentStatus.REFUNDED
+            it.paymentIntentId = "pi_delete_full_refund"
+        }
+        val fullyRefundedItem = saveItem(fullyRefunded)
+        orderService.delete(adminId, fullyRefunded.orderNo)
         val review = saveOrder("DELETE-DEEP-REVIEW", OrderStatus.COMPLETED).also {
             it.paymentProvider = "alipay"
             it.alipayNoticePendingAt = java.time.LocalDateTime.of(2026, 11, 1, 0, 0)
@@ -371,7 +392,7 @@ class OrderDeletionIntegrationTest {
 
         val capabilities = orderService.listAdmin(adminId, AdminOrderQuery(customerId = shipped.customerId))
             .content.associate { it.order.orderNo to it.adminCapabilities }
-        for (order in listOf(shipped, supported, referenced)) {
+        for (order in listOf(shipped, supported, referenced, fullyRefunded)) {
             val capability = capabilities.getValue(order.orderNo)
             assertEquals(capability, orderService.getAdmin(adminId, order.orderNo).capabilities)
             assertFalse(capability.canPermanentlyDelete)
@@ -381,6 +402,9 @@ class OrderDeletionIntegrationTest {
             )
             assertTrue(orderRepository.existsById(requireNotNull(order.id)))
         }
+        assertTrue(capabilities.getValue(shipped.orderNo).deletionBlockReason.orEmpty().contains("远程面单证据"))
+        assertEquals(fullyRefunded.id, orderRepository.findByPaymentIntentId("pi_delete_full_refund")?.id)
+        assertTrue(orderItemRepository.existsById(requireNotNull(fullyRefundedItem.id)))
         val reviewCapability = capabilities.getValue(review.orderNo)
         assertFalse(reviewCapability.canDelete)
         assertEquals(
@@ -391,6 +415,113 @@ class OrderDeletionIntegrationTest {
         assertTrue(orderItemRepository.existsById(requireNotNull(shippedItem.id)))
         assertTrue(shipmentRepository.existsById(requireNotNull(parcel.id)))
         assertTrue(supportTicketRepository.existsById(requireNotNull(ticket.id)))
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        "REFUND_CONFIRMED,PENDING,true",
+        "REFUND_CONFIRMED,ACKNOWLEDGED,false",
+        "REFUND_REQUESTED_NOTICE,NEEDS_REPLAY,true",
+        "PAID,SENT,true",
+        "PAID,DEAD,true",
+        "CANCELLED,PENDING,false",
+    )
+    @Transactional
+    fun `legacy full refunds retain unclosed mail dependencies`(
+        eventType: String,
+        mailStatus: OutboxEvent.Status,
+        blocked: Boolean,
+    ) {
+        val adminId = saveAdmin("archive-with-mail")
+        val order = saveOrder("ARCHIVE-WITH-MAIL", OrderStatus.REFUNDED).apply {
+            paymentStatus = OrderPaymentStatus.REFUNDED
+        }
+        val orderId = requireNotNull(order.id)
+        val itemId = requireNotNull(saveItem(order).id)
+        val eventId = requireNotNull(outboxEventRepository.saveAndFlush(
+            OutboxEvent(
+                aggregateType = "ORDER", aggregateId = orderId, eventType = eventType, status = mailStatus,
+            ),
+        ).id)
+
+        orderService.delete(adminId, order.orderNo)
+        entityManager.flush()
+        entityManager.clear()
+
+        val capability = orderService.getAdmin(adminId, order.orderNo).capabilities
+        val list = orderService.listAdmin(adminId, AdminOrderQuery(status = OrderStatus.DELETED, orderNo = order.orderNo))
+        assertEquals(capability, list.content.single().adminCapabilities)
+        assertEquals(!blocked, capability.canPermanentlyDelete)
+        if (blocked) {
+            assertEquals(
+                capability.deletionBlockReason,
+                assertFailsWith<OrderStatusException> { orderService.permanentlyDelete(adminId, order.orderNo) }.message,
+            )
+            assertEquals(OrderStatus.DELETED, orderRepository.findById(orderId).orElseThrow().status)
+            assertTrue(orderItemRepository.existsById(itemId))
+        } else {
+            orderService.permanentlyDelete(adminId, order.orderNo)
+            assertFalse(orderRepository.existsById(orderId))
+            assertFalse(orderItemRepository.existsById(itemId))
+        }
+        assertEquals(mailStatus, outboxEventRepository.findById(eventId).orElseThrow().status)
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    @Transactional
+    fun `an archived order stays protected until an operator closes its legacy inventory task`(closeReview: Boolean) {
+        val adminId = saveAdmin("legacy-inventory-review-admin")
+        val secondAdminId = saveAdmin("legacy-inventory-review-second-admin")
+        val order = saveOrder("LEGACY-INVENTORY-REVIEW", OrderStatus.DELETED, OrderStatus.CANCELLED)
+        order.paymentStatus = OrderPaymentStatus.CANCELLED
+        val orderId = requireNotNull(order.id)
+        val itemId = requireNotNull(saveItem(order).id)
+        val reviewId = requireNotNull(outboxEventRepository.saveAndFlush(
+            OutboxEvent(
+                aggregateType = "ORDER",
+                aggregateId = orderId,
+                eventType = PaymentInventoryReview.EVENT_TYPE,
+                payload = PaymentInventoryReview(
+                    orderId, order.orderNo, itemId, 80001, 1, PaymentInventoryOperation.RESTOCK,
+                ).encode(),
+                status = OutboxEvent.Status.ACKNOWLEDGED,
+                acknowledgedAt = Instant.parse("2026-11-01T00:00:00Z"),
+            ),
+        ).id)
+        entityManager.clear()
+
+        val archivedOrders = AdminOrderQuery(status = OrderStatus.DELETED, orderNo = order.orderNo)
+        assertFalse(orderService.getAdmin(adminId, order.orderNo).capabilities.canPermanentlyDelete)
+        assertFalse(orderService.listAdmin(adminId, archivedOrders).content.single().adminCapabilities.canPermanentlyDelete)
+        assertTrue(orderItemRepository.existsById(itemId))
+        if (!closeReview) {
+            assertFailsWith<OrderStatusException> { orderService.permanentlyDelete(adminId, order.orderNo) }
+            assertTrue(orderRepository.existsById(orderId))
+            assertTrue(orderItemRepository.existsById(itemId))
+            return
+        }
+
+        paymentTaskService.resolveInventoryReview(adminId, reviewId, "  已核对并完成库存调整  ")
+        entityManager.flush()
+        entityManager.clear()
+        val resolvedAt = assertNotNull(outboxEventRepository.findById(reviewId).orElseThrow().lastReplayedAt)
+        entityManager.clear()
+
+        val duplicate = paymentTaskService.resolveInventoryReview(secondAdminId, reviewId, "重复结案")
+        assertEquals(adminId, duplicate.lastReplayedBy)
+        assertEquals(resolvedAt, duplicate.lastReplayedAt)
+        assertEquals(Instant.parse("2026-11-01T00:00:00Z"), duplicate.acknowledgedAt)
+        assertTrue(orderService.getAdmin(adminId, order.orderNo).capabilities.canPermanentlyDelete)
+        assertTrue(orderService.listAdmin(adminId, archivedOrders).content.single().adminCapabilities.canPermanentlyDelete)
+
+        orderService.permanentlyDelete(adminId, order.orderNo)
+        assertFalse(orderRepository.existsById(orderId))
+        assertFalse(orderItemRepository.existsById(itemId))
+        val audit = paymentTaskReplayAuditRepository.findAll().single { it.taskId == reviewId }
+        assertEquals(adminId, audit.operatorId)
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, audit.previousStatus)
+        assertEquals("已核对并完成库存调整", audit.reason)
     }
 
     @Test

@@ -1,6 +1,10 @@
 package top.foxball.shopmall.controller
 
+import jakarta.servlet.http.HttpServletRequest
+import jakarta.validation.Path
 import jakarta.validation.Validation
+import jakarta.validation.constraints.Pattern
+import jakarta.validation.constraints.Size
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -27,6 +31,9 @@ import top.foxball.shopmall.service.MailService
 import top.foxball.shopmall.service.PasswordResetService
 import top.foxball.shopmall.service.UserService
 import top.foxball.shopmall.shared.ResponseBuilder
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 class AuthControllerTest {
     private lateinit var authService: AuthService
@@ -139,6 +146,33 @@ class AuthControllerTest {
     }
 
     @Test
+    fun `registration code endpoint constrains the email to the same length as registration`() {
+        val method = AuthController::class.java.getMethod(
+            "sendRegistrationCode", String::class.java, String::class.java, HttpServletRequest::class.java,
+        )
+        val boundary = "${"a".repeat(60)}@${"b".repeat(34)}.test"
+        val controller = AuthController(
+            authService, mailService, passwordResetService, userService,
+            mock(LoginTokenAuthentication::class.java), refreshCookieService, JwtProperties(), ResponseBuilder(),
+        )
+        Validation.buildDefaultValidatorFactory().use { factory ->
+            val validator = factory.validator.forExecutables()
+            val request = mock(HttpServletRequest::class.java)
+            assertTrue(validator.validateParameters(controller, method, arrayOf(boundary, null, request)).isEmpty())
+            val violations = validator.validateParameters(controller, method, arrayOf("a$boundary", null, request))
+            val violation = violations.single()
+            assertIs<Size>(violation.constraintDescriptor.annotation)
+            assertEquals(0, violation.propertyPath.last().`as`(Path.ParameterNode::class.java).parameterIndex)
+        }
+        mockMvc.perform(
+            post("/api/auth/verification-code")
+                .header("User-Agent", "Browser")
+                .param("email", boundary),
+        ).andExpect(status().isOk)
+        verify(mailService).sendCode(boundary, "Browser", null, "127.0.0.1")
+    }
+
+    @Test
     fun `email verification code is bound to current account`() {
         val user = User(id = 7, email = "customer@example.com", username = "customer", emailVerified = false)
         `when`(userService.getUserById(7)).thenReturn(user)
@@ -201,6 +235,8 @@ class AuthControllerTest {
             )
         }
 
-        kotlin.test.assertTrue(violations.any { it.propertyPath.toString().endsWith("verificationCode") })
+        val violation = violations.single()
+        assertIs<Pattern>(violation.constraintDescriptor.annotation)
+        assertEquals(1, violation.propertyPath.last().`as`(Path.ParameterNode::class.java).parameterIndex)
     }
 }

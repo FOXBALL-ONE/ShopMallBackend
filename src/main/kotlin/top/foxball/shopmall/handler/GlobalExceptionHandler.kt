@@ -98,6 +98,7 @@ class GlobalExceptionHandler {
             ex is CheckoutShippingDestinationUnsupportedException -> "CHECKOUT_SHIPPING_DESTINATION_UNSUPPORTED"
             ex is OrderSubmissionRejectedException -> "ORDER_SUBMISSION_REJECTED"
             ex is IdempotencyKeyInvalidException -> "ORDER_IDEMPOTENCY_KEY_INVALID"
+            ex is SupportTicketResultUnknownException -> SupportTicketResultUnknownException.ERROR
             ex is IdempotencyConflictException &&
                 ex.message == IdempotencyConflictException.REQUEST_MISMATCH_MESSAGE -> "IDEMPOTENCY_KEY_MISMATCH"
             else -> null
@@ -263,8 +264,7 @@ class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(RateLimitUnavailableException::class)
-    fun onRateLimitUnavailableException(ex: RateLimitUnavailableException): ResponseEntity<Response> {
-        log.error("Rate-limit configuration is unavailable", ex)
+    fun onRateLimitUnavailableException(): ResponseEntity<Response> {
         return builder.serviceUnavailable()
             .retryAfter(1)
             .message("系统繁忙，请稍后重试")

@@ -285,14 +285,6 @@ class StripeService(
         amountReceived = amountReceived?.let { paymentAmount(it, currency) },
     )
 
-    private fun Refund.toPaymentRefund(): PaymentRefund = PaymentRefund(
-        providerRefundId = requireNotNull(id) { "Stripe Refund id is missing" },
-        providerPaymentId = requireNotNull(paymentIntent) { "Stripe Refund payment intent is missing" },
-        amount = paymentAmount(requireNotNull(amount) { "Stripe Refund amount is missing" }, currency),
-        status = refundStatus(status),
-        rawStatus = status,
-    )
-
     private fun Event.toWebhookEvent(): PaymentWebhookEvent {
         val eventId = requireNotNull(id) { "Stripe webhook event id is missing" }
         val eventType = requireNotNull(type) { "Stripe webhook event type is missing" }
@@ -347,21 +339,6 @@ class StripeService(
             .longValueExact()
     }
 
-    private fun paymentAmount(minorAmount: Long, currency: String?): PaymentAmount {
-        val normalizedCurrency = requireNotNull(currency) { "Stripe amount currency is missing" }.uppercase()
-        requireSupportedCurrency(normalizedCurrency)
-        return PaymentAmount(
-            value = BigDecimal.valueOf(minorAmount).movePointLeft(MINOR_UNIT_SCALE),
-            currency = normalizedCurrency,
-        )
-    }
-
-    private fun requireSupportedCurrency(currency: String) {
-        require(currency in SUPPORTED_CURRENCIES) {
-            "Stripe Checkout currently supports only ${SUPPORTED_CURRENCIES.joinToString()}"
-        }
-    }
-
     private fun paymentStatus(status: String?): PaymentStatus = when (status) {
         "requires_payment_method", "requires_confirmation", "requires_action" -> PaymentStatus.REQUIRES_ACTION
         "processing", "requires_capture" -> PaymentStatus.PROCESSING
@@ -376,14 +353,6 @@ class StripeService(
         sessionStatus == "complete" -> PaymentStatus.PROCESSING
         sessionStatus == "expired" -> PaymentStatus.CANCELLED
         else -> PaymentStatus.UNKNOWN
-    }
-
-    private fun refundStatus(status: String?): PaymentRefundStatus = when (status) {
-        "pending", "requires_action" -> PaymentRefundStatus.PENDING
-        "succeeded" -> PaymentRefundStatus.SUCCEEDED
-        "failed" -> PaymentRefundStatus.FAILED
-        "canceled" -> PaymentRefundStatus.CANCELLED
-        else -> PaymentRefundStatus.UNKNOWN
     }
 
     private fun unsupported(message: String): PaymentProviderException = PaymentProviderException(
@@ -408,11 +377,9 @@ class StripeService(
     }
 
     private companion object {
-        const val MINOR_UNIT_SCALE = 2
         const val IDEMPOTENCY_PARAMETER_MISMATCH =
             "Keys for idempotent requests can only be used with the same parameters"
         const val EXPIRY_TOO_SOON = "The `expires_at` timestamp must be at least 30 minutes from Checkout Session creation."
-        val SUPPORTED_CURRENCIES = setOf("USD", "EUR")
         val mapper = JsonMapper()
     }
 
@@ -468,3 +435,34 @@ data class StripeRefundDetails(
     val refund: PaymentRefund,
     val attemptKey: String? = null,
 )
+
+internal fun Refund.toPaymentRefund(): PaymentRefund = PaymentRefund(
+    providerRefundId = requireNotNull(id?.takeIf(String::isNotBlank)) { "Stripe Refund id is missing" },
+    providerPaymentId = requireNotNull(paymentIntent) { "Stripe Refund payment intent is missing" },
+    amount = paymentAmount(requireNotNull(amount) { "Stripe Refund amount is missing" }, currency),
+    status = refundStatus(status),
+    rawStatus = status,
+)
+
+private fun refundStatus(status: String?): PaymentRefundStatus = when (status) {
+    "pending", "requires_action" -> PaymentRefundStatus.PENDING
+    "succeeded" -> PaymentRefundStatus.SUCCEEDED
+    "failed" -> PaymentRefundStatus.FAILED
+    "canceled" -> PaymentRefundStatus.CANCELLED
+    else -> PaymentRefundStatus.UNKNOWN
+}
+
+private const val MINOR_UNIT_SCALE = 2
+private val SUPPORTED_CURRENCIES = setOf("USD", "EUR")
+
+private fun paymentAmount(minorAmount: Long, currency: String?): PaymentAmount {
+    val normalizedCurrency = requireNotNull(currency) { "Stripe amount currency is missing" }.uppercase()
+    requireSupportedCurrency(normalizedCurrency)
+    return PaymentAmount(BigDecimal.valueOf(minorAmount).movePointLeft(MINOR_UNIT_SCALE), normalizedCurrency)
+}
+
+private fun requireSupportedCurrency(currency: String) {
+    require(currency in SUPPORTED_CURRENCIES) {
+        "Stripe Checkout currently supports only ${SUPPORTED_CURRENCIES.joinToString()}"
+    }
+}

@@ -6,7 +6,6 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
-import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
@@ -326,11 +325,6 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
         val targetAccess = bearerToken(target, "ADMIN")
         mockMvc.perform(get("/admin/api/session").header(HttpHeaders.AUTHORIZATION, targetAccess))
             .andExpect(status().isOk)
-        doAnswer {
-            `when`(refreshStore.sessionVersion(target)).thenReturn(UUID.randomUUID())
-            1
-        }.`when`(refreshStore).revokeAll(target)
-
         mockMvc.perform(
             put("/admin/api/users/$target/password")
                 .header(HttpHeaders.AUTHORIZATION, operatorAccess)
@@ -343,6 +337,7 @@ class AdminApiSecurityIntegrationTest @Autowired constructor(
                 .header(HttpHeaders.AUTHORIZATION, operatorAccess)
                 .param("new_password", "A-new-test-password"),
         ).andExpect(status().isOk)
+        verify(refreshStore, never()).revokeAll(target)
 
         mockMvc.perform(get("/admin/api/session").header(HttpHeaders.AUTHORIZATION, targetAccess))
             .andExpect(status().isUnauthorized)

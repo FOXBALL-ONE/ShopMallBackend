@@ -138,11 +138,7 @@ class ProductVariantServiceImpl(
 
         val retainedIds = inputIds.toSet()
         val removed = existing.filter { requireNotNull(it.id) !in retainedIds }
-        removed.forEach { variant ->
-            val variantId = requireNotNull(variant.id)
-            if (shoppingCartRepository.existsItemByVariantId(variantId)) throw ParamErrorException("SKU 仍在购物车中，只能停用")
-            if (orderItemRepository.existsByVariantId(variantId)) throw ParamErrorException("SKU 已被订单使用，只能停用")
-        }
+        requireDeletable(removed)
 
         // 临时签名不属于 SHA-256 的有效值域，允许 A/B 交换以及新增 SKU 接管移除 SKU 的规格。
         existing.forEach { current ->
@@ -220,8 +216,7 @@ class ProductVariantServiceImpl(
         ) {
             throw ParamErrorException("已上架商品至少需要一个启用 SKU")
         }
-        if (shoppingCartRepository.existsItemByVariantId(variantId)) throw ParamErrorException("SKU 仍在购物车中，只能停用")
-        if (orderItemRepository.existsByVariantId(variantId)) throw ParamErrorException("SKU 已被订单使用，只能停用")
+        requireDeletable(listOf(variant))
         variant.product?.removeVariant(variant)
         product.markUpdated()
         variantRepository.delete(variant)
@@ -231,6 +226,18 @@ class ProductVariantServiceImpl(
 
     private fun lockProductForVariant(variantId: Long) =
         variantRepository.findProductIdById(variantId)?.let(::lockProduct)
+
+    private fun requireDeletable(variants: Collection<ProductVariant>) {
+        for (variant in variants) {
+            val variantId = requireNotNull(variant.id)
+            if (shoppingCartRepository.existsItemByVariantId(variantId)) throw ParamErrorException("SKU 仍在购物车中，只能停用")
+            if (orderItemRepository.existsByVariantId(variantId)) throw ParamErrorException("SKU 已被订单使用，只能停用")
+        }
+        val stocked = variants.firstOrNull { it.warehouseVolume != 0 }
+        if (stocked != null) {
+            throw ParamErrorException("SKU ${stocked.sku} 的库存为 ${stocked.warehouseVolume}，请先将库存调整为 0 再删除")
+        }
+    }
 
     private fun requireUnchangedStockIdentity(current: ProductVariant, target: ProductVariant) {
         val changed = current.color != target.color || current.size != target.size ||
@@ -263,6 +270,7 @@ class ProductVariantServiceImpl(
             typeId,
             input.attributes.map { ProductVariantAttribute(it.code, it.value) },
             existing?.attributes?.toList().orEmpty(),
+            preserveExistingSpec = existing != null && existing.size == size && existing.color == color,
         )
         return ProductVariant(
             sku = sku,

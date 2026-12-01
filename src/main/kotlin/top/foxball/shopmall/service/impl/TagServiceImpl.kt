@@ -6,6 +6,7 @@ import top.foxball.shopmall.entity.jdbc.Tag
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.TagRepository
+import top.foxball.shopmall.service.HomeRecommendationCache
 import top.foxball.shopmall.service.TagService
 
 /**
@@ -17,6 +18,7 @@ import top.foxball.shopmall.service.TagService
 class TagServiceImpl(
     private val tagRepository: TagRepository,
     private val productRepository: ProductRepository,
+    private val homeRecommendationCache: HomeRecommendationCache,
 ) : TagService {
     override fun listPublished(): List<Tag> = tagRepository.findAllByActiveTrueOrderBySortOrderAscNameAsc()
 
@@ -37,11 +39,12 @@ class TagServiceImpl(
 
     @Transactional
     override fun update(id: Long, source: Tag): Tag? {
-        val target = tagRepository.findById(id).orElse(null) ?: return null
+        val target = tagRepository.findAllByIdForUpdate(listOf(id)).singleOrNull() ?: return null
         val name = source.name.trim()
         if (tagRepository.existsByNameAndIdNot(name, id)) {
             throw ParamErrorException("标签名称已存在")
         }
+        if (target.name != name || target.active != source.active) homeRecommendationCache.invalidateAfterCommit()
         target.name = name
         target.description = source.description
         target.color = source.color
@@ -52,11 +55,12 @@ class TagServiceImpl(
 
     @Transactional
     override fun delete(id: Long): Boolean {
-        val tag = tagRepository.findById(id).orElse(null) ?: return false
+        val tag = tagRepository.findAllByIdForUpdate(listOf(id)).singleOrNull() ?: return false
         if (productRepository.existsByTags_Id(id)) {
             throw ParamErrorException("标签仍被商品使用，不能删除")
         }
         tagRepository.delete(tag)
+        homeRecommendationCache.invalidateAfterCommit()
         return true
     }
 }

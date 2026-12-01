@@ -182,6 +182,18 @@ class SupportTicketRoleJourneyIntegrationTest @Autowired constructor(
             .andExpect(status().isOk)
             .andExpect(header().string("Cache-Control", "private, no-store"))
             .andExpect(content().string(attachmentText))
+        listOf(customerDownload to customer.bearer, managementDownload to support.bearer).forEach { (download, bearer) ->
+            mvc.perform(get(download).header(HttpHeaders.AUTHORIZATION, bearer).header(HttpHeaders.RANGE, "bytes=0-3"))
+                .andExpect(status().isPartialContent)
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "private, no-store"))
+                .andExpect(header().string(HttpHeaders.CONTENT_RANGE, "bytes 0-3/${attachmentText.length}"))
+                .andExpect(content().string("Size"))
+            mvc.perform(get(download).header(HttpHeaders.AUTHORIZATION, bearer).header(HttpHeaders.RANGE, "bytes=100-110"))
+                .andExpect(status().isRequestedRangeNotSatisfiable)
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "private, no-store"))
+                .andExpect(header().string(HttpHeaders.CONTENT_RANGE, "bytes */${attachmentText.length}"))
+                .andExpect(content().bytes(byteArrayOf()))
+        }
         mvc.perform(get("$CUSTOMER_TICKETS/$queuedId/attachments/$attachmentId/download")
             .header(HttpHeaders.AUTHORIZATION, customer.bearer))
             .andExpect(status().isNotFound)

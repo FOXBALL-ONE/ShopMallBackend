@@ -42,6 +42,9 @@ import java.math.BigDecimal
 import java.time.LocalDateTime
 import jakarta.validation.constraints.Size as ValidationSize
 
+internal const val MAX_PRODUCT_ATTRIBUTES = 30
+internal const val MAX_VARIANT_ATTRIBUTES = 20
+
 /**
  * 商品款式（SPU）。
  *
@@ -116,7 +119,7 @@ class Product(
     var materials: MutableList<@Valid MaterialComponent> = mutableListOf(),
 
     /** 商品类型私有属性；显示名和值域由 ProductAttributeDefinition 提供。 */
-    @field:ValidationSize(max = 30)
+    @field:ValidationSize(max = MAX_PRODUCT_ATTRIBUTES)
     @ElementCollection(fetch = FetchType.LAZY)
     @BatchSize(size = 100)
     @CollectionTable(
@@ -348,7 +351,7 @@ class ProductVariant(
     var status: Status = Status.INACTIVE,
 
     /** SKU 私有规格，例如比基尼 top_size 与 bottom_size。 */
-    @field:ValidationSize(max = 20)
+    @field:ValidationSize(max = MAX_VARIANT_ATTRIBUTES)
     @ElementCollection(fetch = FetchType.LAZY)
     @BatchSize(size = 100)
     @CollectionTable(

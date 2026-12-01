@@ -25,6 +25,7 @@ import org.springframework.transaction.support.TransactionTemplate
 import top.foxball.shopmall.authentication.JwtService
 import top.foxball.shopmall.authentication.LoginTokenAuthentication
 import top.foxball.shopmall.authentication.TokenType
+import top.foxball.shopmall.entity.jdbc.DeliveryAddressItem
 import top.foxball.shopmall.entity.jdbc.Role
 import top.foxball.shopmall.entity.jdbc.Status
 import top.foxball.shopmall.entity.jdbc.SupportTicket
@@ -37,6 +38,7 @@ import top.foxball.shopmall.handler.UserStatusException
 import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.AdminUserServiceImpl
+import top.foxball.shopmall.service.impl.CustomerReviewServiceImpl
 import top.foxball.shopmall.service.impl.UserServiceImpl
 import java.time.LocalDateTime
 import java.util.UUID
@@ -57,11 +59,13 @@ import kotlin.test.assertNull
     SupportRoleAuthorizationService::class,
     SupportRoleAuthorizationStore::class,
     UserServiceImpl::class,
+    CustomerReviewServiceImpl::class,
     SupportRoleAuthorizationIntegrationTest.Fixture::class,
 )
 class SupportRoleAuthorizationIntegrationTest @Autowired constructor(
     private val admins: AdminUserService,
     private val users: UserRepository,
+    private val userService: UserService,
     private val tickets: SupportTicketRepository,
     private val entityManager: EntityManager,
     transactionManager: PlatformTransactionManager,
@@ -242,6 +246,50 @@ class SupportRoleAuthorizationIntegrationTest @Autowired constructor(
         )
         assertEquals(1L, admins.get(adminId, customerId)?.authVersion)
         verifyNoInteractions(loginTokenAuthentication)
+    }
+
+    @Test
+    fun `saving a default address requires the current authorization version in database mode`() {
+        val adminId = createAccount(Role.ADMIN)
+        val customerId = createAccount()
+        val address = DeliveryAddressItem(
+            name = "Shop Customer", phone = "+12025550164", country = "US", city = "Austin", address1 = "1 Test Street",
+        )
+        authenticate(customerId, Role.CUSTOMER)
+        val saved = assertNotNull(userService.saveDefaultDeliveryAddress(customerId, address))
+
+        authenticate(adminId)
+        `when`(passwordEncoder.encode("updated-password")).thenReturn("encoded-password")
+        assertEquals(true, admins.updatePassword(adminId, customerId, "updated-password"))
+
+        authenticate(customerId, Role.CUSTOMER)
+        assertFailsWith<TokenInvalidException> {
+            userService.saveDefaultDeliveryAddress(customerId, address.copy(address1 = "2 Test Street"))
+        }
+        assertEquals(listOf(saved.id), userService.getDeliveryAddresses(customerId)?.map { it.id })
+        authenticate(customerId, Role.CUSTOMER, version = 1L)
+        val current = assertNotNull(userService.saveDefaultDeliveryAddress(customerId, address.copy(address1 = "2 Test Street")))
+        assertEquals(true, current.isDefault)
+    }
+
+    @Test
+    fun `profile writes require the current authorization version in database mode`() {
+        val adminId = createAccount(Role.ADMIN)
+        val customerId = createAccount()
+        authenticate(customerId, Role.CUSTOMER)
+        assertEquals("Before", userService.updateProfile(customerId) { it.firstName = "Before" }?.firstName)
+
+        authenticate(adminId)
+        `when`(passwordEncoder.encode("forced-password")).thenReturn("forced-hash")
+        assertEquals(true, admins.updatePassword(adminId, customerId, "forced-password"))
+
+        authenticate(customerId, Role.CUSTOMER)
+        assertFailsWith<TokenInvalidException> {
+            userService.updateProfile(customerId) { it.firstName = "Stale" }
+        }
+        assertEquals("Before", users.findById(customerId).orElseThrow().firstName)
+        authenticate(customerId, Role.CUSTOMER, version = 1)
+        assertEquals("Current", userService.updateProfile(customerId) { it.firstName = "Current" }?.firstName)
     }
 
     @Test

@@ -72,7 +72,7 @@ class ProductVariantServiceImplTest {
         `when`(productRepository.findProductTypeIdById(10)).thenReturn(1)
         `when`(productTypeRepository.findByIdForUpdate(1)).thenReturn(product.productType)
         `when`(variantRepository.findDetailedById(20)).thenReturn(variant)
-        `when`(attributeValidationService.validateVariant(1, emptyList())).thenReturn(emptyList())
+        `when`(attributeValidationService.validateVariant(1, emptyList(), preserveExistingSpec = true)).thenReturn(emptyList())
         `when`(optionSignatureService.generate("M", "Blue", emptyList())).thenReturn("signature-m-blue")
         `when`(
             variantRepository.countByProduct_IdAndStatus(10, ProductVariant.Status.ACTIVE),

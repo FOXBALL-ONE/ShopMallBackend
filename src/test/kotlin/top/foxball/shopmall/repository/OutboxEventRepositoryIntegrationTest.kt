@@ -80,6 +80,7 @@ class OutboxEventRepositoryIntegrationTest @Autowired constructor(
             acknowledged("ORDER", 0, "PAYMENT_DISPUTE"),
             acknowledged("ORDER", 0, "PAYMENT_INVENTORY_REVIEW"),
             acknowledged("ORDER", 0, "REFUND_CONFIRMED"),
+            acknowledged("ORDER", 0, "REFUND_REQUESTED_NOTICE"),
             acknowledged("ORDER", 0, "ORDER_CREATED", acknowledgedAt = cutoff),
             acknowledged("ORDER", 0, "ORDER_CREATED", acknowledgedAt = cutoff.plusSeconds(1)),
             acknowledged("ORDER", 0, "ORDER_CREATED", acknowledgedAt = null),

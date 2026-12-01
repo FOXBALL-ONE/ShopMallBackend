@@ -162,7 +162,7 @@ class ProductController(
             description = product.description,
             designAndExtras = product.designAndExtras.toList(),
             careInstructions = product.careInstructions.map { it.text },
-            tags = product.tags.map { it.name }.sorted(),
+            tags = product.tags.filter { it.active }.map { it.name }.sorted(),
             score = product.score,
             variants = product.variants.filter { it.status == ProductVariant.Status.ACTIVE }.map {
                 VariantData(

@@ -59,15 +59,18 @@ class LoginTokenAuthenticationImpl(
             adminAccess.currentAuthorizationVersion(userId) ?: throw UsernameOrPasswordErrorException()
         } else null
         val version = if (adminAccess.databaseEnabled) null else store.sessionVersion(userId)
+        val environmentAuthVersion = if (adminAccess.databaseEnabled) 0L else user.authVersion
         val access = jwtService.issue(
             userId, TokenType.ACCESS, jwtProperties.access.ttlSeconds,
             role = role, supportGrant = grant, sessionVersion = version, adminSession = adminSession,
             authVersion = authVersion,
+            environmentAuthVersion = environmentAuthVersion,
         )
         val refresh = jwtService.issue(
             userId, TokenType.REFRESH, jwtProperties.refresh.ttlSeconds,
             familyId = familyId, role = role, supportGrant = grant, sessionVersion = version, adminSession = adminSession,
             authVersion = authVersion,
+            environmentAuthVersion = environmentAuthVersion,
         )
         // refresh 落 Redis（ACTIVE）+ 索引；TTL = refresh 剩余有效期（至少 1s）
         store.issueActive(
@@ -127,10 +130,8 @@ class LoginTokenAuthenticationImpl(
         }
         val familyId = claims.familyId ?: throw TokenInvalidException()
 
-        // ② 账号变更与数据库模式的令牌校验、轮换由同一账号行锁串行化。
-        val user = if (adminAccess.databaseEnabled) userRepository.findByIdForUpdate(claims.userId)
-        else userRepository.findById(claims.userId).orElse(null)
-        if (user == null) throw TokenInvalidException()
+        // ② 与密码重置及账号变更共用行锁，轮换只能在版本校验通过后发生。
+        val user = userRepository.findByIdForUpdate(claims.userId) ?: throw TokenInvalidException()
         if (!adminAccess.databaseEnabled && (!user.enabled || user.status != Status.ACTIVE)) throw UserDisabledException()
         if (!adminAccess.matchesSessionIdentity(user, claims) ||
             (!adminAccess.databaseEnabled && claims.sessionVersion != store.sessionVersion(claims.userId))
@@ -233,12 +234,14 @@ class LoginTokenAuthenticationImpl(
             userId, TokenType.ACCESS, jwtProperties.access.ttlSeconds,
             role = role, supportGrant = claims.supportGrant, sessionVersion = claims.sessionVersion,
             adminSession = claims.adminSession, authVersion = claims.authVersion,
+            environmentAuthVersion = claims.environmentAuthVersion,
         )
         val refreshIssued = jwtService.issue(
             userId, TokenType.REFRESH, jwtProperties.refresh.ttlSeconds,
             familyId = familyId, role = role, jti = newJti,
             supportGrant = claims.supportGrant, sessionVersion = claims.sessionVersion,
             adminSession = claims.adminSession, authVersion = claims.authVersion,
+            environmentAuthVersion = claims.environmentAuthVersion,
         )
         store.issueActive(
             newJti, userId, familyId, requestUA,

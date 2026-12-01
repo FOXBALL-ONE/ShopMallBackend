@@ -16,6 +16,8 @@ import top.foxball.shopmall.entity.jdbc.ProductCategory
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.MaterialComponent
 import top.foxball.shopmall.entity.jdbc.CareInstruction
+import top.foxball.shopmall.entity.jdbc.StoredFile
+import top.foxball.shopmall.entity.jdbc.Tag
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.ProductCategoryRepository
 import top.foxball.shopmall.repository.ProductRepository
@@ -23,6 +25,7 @@ import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.StoredFileRepository
 import top.foxball.shopmall.repository.TagRepository
+import top.foxball.shopmall.config.FileProperties
 import top.foxball.shopmall.service.AttributeValidationService
 import top.foxball.shopmall.service.CreateProductCommand
 import top.foxball.shopmall.service.OptionSignatureService
@@ -31,8 +34,11 @@ import top.foxball.shopmall.service.ProductVariantInput
 import top.foxball.shopmall.service.ProductVariantService
 import top.foxball.shopmall.service.UpdateProductCommand
 import top.foxball.shopmall.service.PublishedProductSummary
+import top.foxball.shopmall.service.StableMediaKind
+import top.foxball.shopmall.service.StableMediaLinks
 import java.math.BigDecimal
 import java.time.LocalDateTime
+import java.util.UUID
 
 @Service
 @Transactional(readOnly = true)
@@ -46,7 +52,9 @@ class ProductServiceImpl(
     private val optionSignatureService: OptionSignatureService,
     private val productVariantService: ProductVariantService,
     private val storedFileRepository: StoredFileRepository,
+    properties: FileProperties,
 ) : ProductService {
+    private val stableMediaLinks = StableMediaLinks(properties)
     override fun listPublished(
         productTypeCode: String?,
         categoryId: Long?,
@@ -256,12 +264,13 @@ class ProductServiceImpl(
             command.careInstructions,
             command.tagIds,
         )
-        lockReferencedProductMedia(command.images.map { it.url }, command.videoUrl)
+        lockReferencedProductMedia(command.images.map { it.url }, command.videoUrl, product)
         val attributes = attributeValidationService.validateProduct(
             typeId,
             command.attributes.map { ProductAttribute(it.code, it.value) },
             product.attributes.toList(),
         )
+        val tags = resolveTags(command.tagIds, product.tags)
         // 有顺序且存在唯一键的集合必须先整体删除并 flush，再按新顺序插入。
         product.materials.clear()
         product.attributes.clear()
@@ -285,7 +294,7 @@ class ProductServiceImpl(
         product.careInstructions.clear()
         product.careInstructions.addAll(command.careInstructions.map { CareInstruction(it.trim()) })
         product.tags.clear()
-        product.tags.addAll(resolveTags(command.tagIds))
+        product.tags.addAll(tags)
         product.markUpdated()
         productRepository.saveAndFlush(product)
         productVariantService.replaceAll(id, command.variants)
@@ -293,15 +302,52 @@ class ProductServiceImpl(
         return productRepository.findById(id).orElseThrow().also { initialize(it) }
     }
 
-    private fun lockReferencedProductMedia(imageUrls: Collection<String>, videoUrl: String?) {
-        val fileIds = (imageUrls + listOfNotNull(videoUrl))
-            .mapNotNull { PRODUCT_FILE_ID_PATTERN.find(it.trim())?.groupValues?.get(1) }
-            .mapNotNull { runCatching { java.util.UUID.fromString(it) }.getOrNull() }
-            .toSet()
-        if (fileIds.isEmpty()) return
-
-        val files = storedFileRepository.findAllByIdForUpdate(fileIds)
+    private fun lockReferencedProductMedia(
+        imageUrls: Collection<String>,
+        videoUrl: String?,
+        existing: Product? = null,
+    ) {
+        val existingImageUrls = existing?.images.orEmpty().mapTo(mutableSetOf()) { it.url.trim() }
+        val existingVideoUrl = existing?.videoUrl?.trim()
+        val imageReferences = imageUrls.map { it.trim() to stableMediaLinks.mediaReference(it) }
+        val videoReference = videoUrl?.trim()?.let { it to stableMediaLinks.mediaReference(it) }
+        val fileIds = (imageReferences.mapNotNull { it.second?.fileId } + listOfNotNull(videoReference?.second?.fileId)).toSet()
+        val files = if (fileIds.isEmpty()) emptyList() else storedFileRepository.findAllByIdForUpdate(fileIds)
         if (files.size != fileIds.size) throw ParamErrorException("商品图片或视频文件不存在或已被删除")
+        val filesById = files.associateBy { requireNotNull(it.id) }
+        val ticketFileIds = if (fileIds.isEmpty()) emptySet() else storedFileRepository.findReferencedTicketAttachmentIds(fileIds)
+        imageReferences.forEach { (url, reference) ->
+            if (reference != null && url !in existingImageUrls) {
+                validateProductMedia(reference, StableMediaKind.IMAGE, filesById[reference.fileId], ticketFileIds)
+            }
+        }
+        videoReference?.let { (url, reference) ->
+            if (reference != null && url != existingVideoUrl) {
+                validateProductMedia(reference, StableMediaKind.VIDEO, filesById[reference.fileId], ticketFileIds)
+            }
+        }
+    }
+
+    private fun validateProductMedia(
+        reference: StableMediaLinks.MediaReference,
+        kind: StableMediaKind,
+        file: StoredFile?,
+        ticketFileIds: Set<UUID>,
+    ) {
+        val mediaName = if (kind == StableMediaKind.IMAGE) "商品图片" else "商品展示视频"
+        if (kind != reference.kind || (file != null && !kind.accepts(file))) {
+            throw ParamErrorException(
+                if (kind == StableMediaKind.IMAGE) "商品图片仅支持 JPEG、PNG、WebP 和 GIF"
+                else "商品展示视频仅支持 MP4、WebM 和 Ogg",
+            )
+        }
+        val signature = reference.signature
+        if (file == null || signature == null || !stableMediaLinks.isValid(file.id, kind, signature)) {
+            throw ParamErrorException("请使用上传后返回的完整${mediaName}地址")
+        }
+        if (file.id in ticketFileIds) {
+            throw ParamErrorException("工单附件不能用作$mediaName")
+        }
     }
 
     private fun validateProductFields(
@@ -350,8 +396,16 @@ class ProductServiceImpl(
         }
     }
 
-    private fun resolveTags(tagIds: Set<Long>) = tagRepository.findAllById(tagIds).also { tags ->
+    private fun resolveTags(tagIds: Set<Long>, existing: Set<Tag> = emptySet()): List<Tag> {
+        if (tagIds.isEmpty()) return emptyList()
+        val tags = tagRepository.findAllByIdForUpdate(tagIds)
         if (tags.size != tagIds.size) throw ParamErrorException("包含不存在的标签")
+        val inactiveTags = tags.filterNot { it.active }
+        if (inactiveTags.isNotEmpty()) {
+            val existingIds = existing.mapTo(mutableSetOf()) { it.id }
+            if (inactiveTags.any { it.id !in existingIds }) throw ParamErrorException("包含已停用的标签，不能新增绑定")
+        }
+        return tags
     }
 
     private fun initialize(product: Product) {
@@ -370,8 +424,5 @@ class ProductServiceImpl(
     private companion object {
         val SKU = Regex("^[A-Z0-9][A-Z0-9._-]{0,63}$")
         val VIDEO_URL = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
-        val PRODUCT_FILE_ID_PATTERN = Regex(
-            "(?:^|/)api/product-(?:images|videos)/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[?#]|$)",
-        )
     }
 }

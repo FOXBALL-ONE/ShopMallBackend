@@ -9,6 +9,8 @@ import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import org.springframework.mail.MailAuthenticationException
+import org.springframework.mail.MailSendException
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.TransactionDefinition
 import org.springframework.transaction.TransactionStatus
@@ -20,9 +22,9 @@ import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.service.impl.OutboxMessageHandler
-import top.foxball.shopmall.service.impl.ShipmentDeliveryFailure
+import top.foxball.shopmall.service.impl.OutboxDeliveryFailure
 import top.foxball.shopmall.service.impl.ShipmentDispatchNotification
-import top.foxball.shopmall.service.impl.ShipmentOutboxLease
+import top.foxball.shopmall.service.impl.OutboxDeliveryLease
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
 import top.foxball.shopmall.service.payMent.PaymentStatus
 import top.foxball.shopmall.service.payMent.PaymentAmount
@@ -40,6 +42,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -87,13 +90,12 @@ class OutboxMessageHandlerTest {
         `when`(stripeService.retrievePaymentReceiptUrl("pi_order_19"))
             .thenReturn("https://pay.stripe.com/receipts/payment-19")
 
-        handler.handle(4, "ORDER", 19, "PAID")
+        `when`(orderMailService.preparePaymentConfirmation(19, "https://pay.stripe.com/receipts/payment-19", "4/4-0"))
+            .thenReturn({})
+        handler.handle(4, "ORDER", 19, "PAID", "4-0")
 
         verify(stripeService).retrievePaymentReceiptUrl("pi_order_19")
-        verify(orderMailService).sendPaymentConfirmation(
-            19,
-            "https://pay.stripe.com/receipts/payment-19",
-        )
+        verify(orderMailService).preparePaymentConfirmation(19, "https://pay.stripe.com/receipts/payment-19", "4/4-0")
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(clock.instant(), event.acknowledgedAt)
     }
@@ -112,20 +114,40 @@ class OutboxMessageHandlerTest {
         `when`(stripeService.retrievePaymentReceiptUrl("pi_order_22"))
             .thenThrow(IllegalStateException("receipt unavailable"))
 
-        assertFailsWith<IllegalStateException> {
-            handler.handle(9, "ORDER", 22, "PAID")
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
+            handler.handle(9, "ORDER", 22, "PAID", "9-0")
         }
 
-        verify(orderMailService, never()).sendPaymentConfirmation(
-            22,
-            "https://pay.stripe.com/receipts/payment-22",
-        )
+        assertIs<IllegalStateException>(failure.cause)
+        verifyNoInteractions(orderMailService)
         assertEquals(OutboxEvent.Status.SENT, event.status)
         assertEquals(null, event.acknowledgedAt)
     }
 
     @Test
-    fun `paid order email failure leaves outbox unacknowledged`() {
+    fun `payment worker superseded during receipt lookup does not send email`() {
+        val event = storedEvent(9, 22, "PAID")
+        `when`(orderRepository.findById(22)).thenReturn(Optional.of(OrderEntity(id = 22, paymentIntentId = "pi_order_22")))
+        val receiptUrl = "https://pay.stripe.com/receipts/payment-22"
+        `when`(stripeService.retrievePaymentReceiptUrl("pi_order_22")).thenAnswer {
+            event.lastErrorCode = "OUTBOX_SENT:9-1"
+            receiptUrl
+        }.thenReturn(receiptUrl)
+
+        val attempted = mutableListOf<String>()
+        `when`(orderMailService.preparePaymentConfirmation(22, receiptUrl, "9/9-0"))
+            .thenReturn({ attempted += "9-0" })
+        `when`(orderMailService.preparePaymentConfirmation(22, receiptUrl, "9/9-1"))
+            .thenReturn({ attempted += "9-1" })
+        assertTrue(handler.handle(9, "ORDER", 22, "PAID", "9-0"))
+        assertTrue(attempted.isEmpty())
+        assertTrue(handler.handle(9, "ORDER", 22, "PAID", "9-1"))
+        assertEquals(listOf("9-1"), attempted)
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
+    }
+
+    @Test
+    fun `paid order transport failure goes to manual review`() {
         val event = storedEvent(11, 24, "PAID")
         val order = OrderEntity(
             id = 24,
@@ -137,15 +159,36 @@ class OutboxMessageHandlerTest {
         `when`(repository.findById(11)).thenReturn(Optional.of(event))
         `when`(orderRepository.findById(24)).thenReturn(Optional.of(order))
         `when`(stripeService.retrievePaymentReceiptUrl("pi_order_24")).thenReturn(receiptUrl)
-        doThrow(IllegalStateException("SMTP unavailable"))
-            .`when`(orderMailService).sendPaymentConfirmation(24, receiptUrl)
+        `when`(orderMailService.preparePaymentConfirmation(24, receiptUrl, "11/11-0"))
+            .thenReturn({ error("SMTP response lost") })
 
-        assertFailsWith<IllegalStateException> {
-            handler.handle(11, "ORDER", 24, "PAID")
-        }
-
-        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertTrue(handler.handle(11, "ORDER", 24, "PAID", "11-0"))
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        assertEquals("OUTBOX_MAYBE:11-0", event.lastErrorCode)
         assertEquals(null, event.acknowledgedAt)
+    }
+
+    @Test
+    fun `shipment authentication and connect failures remain retryable before mail is accepted`() {
+        val connectCause = jakarta.mail.MessagingException("Synthetic failure connecting to mail server")
+        val failures = listOf(
+            MailAuthenticationException("Synthetic authentication failure"),
+            MailSendException("Synthetic connection failure", connectCause, mapOf(Any() to connectCause)),
+        )
+        failures.forEachIndexed { index, transportFailure ->
+            val id = 40L + index
+            val token = "$id-0"
+            val event = storedShipmentEvent(id, id, "SHIPMENT_DISPATCHED", token)
+            `when`(shipmentDispatchNotification.prepare(id, "$id/$token")).thenReturn({ throw transportFailure })
+
+            val failure = assertFailsWith<OutboxDeliveryFailure> {
+                handler.handle(id, "SHIPMENT", id, "SHIPMENT_DISPATCHED", token)
+            }
+            assertEquals(transportFailure, failure.cause)
+            assertFalse(handler.recordFailure(id, failure.cause?.javaClass?.simpleName, failure.lease))
+            assertEquals(OutboxEvent.Status.PENDING, event.status)
+            assertEquals("OUTBOX_RETRY:$token:MAIL_PRE", event.lastErrorCode)
+        }
     }
 
     @Test
@@ -159,10 +202,11 @@ class OutboxMessageHandlerTest {
         `when`(repository.findById(10)).thenReturn(Optional.of(event))
         `when`(orderRepository.findById(23)).thenReturn(Optional.of(order))
 
-        handler.handle(10, "ORDER", 23, "PAID")
+        `when`(orderMailService.preparePaymentConfirmation(23, null, "10/10-0")).thenReturn({})
+        handler.handle(10, "ORDER", 23, "PAID", "10-0")
 
         verify(stripeService, never()).retrievePaymentReceiptUrl(org.mockito.ArgumentMatchers.anyString())
-        verify(orderMailService).sendPaymentConfirmation(23, null)
+        verify(orderMailService).preparePaymentConfirmation(23, null, "10/10-0")
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(clock.instant(), event.acknowledgedAt)
     }
@@ -192,10 +236,11 @@ class OutboxMessageHandlerTest {
         )
         `when`(stripeService.retrievePaymentReceiptUrl("pi_order_25")).thenReturn(receiptUrl)
 
-        handler.handle(12, "ORDER", 25, "PAID")
+        `when`(orderMailService.preparePaymentConfirmation(25, receiptUrl, "12/12-0")).thenReturn({})
+        handler.handle(12, "ORDER", 25, "PAID", "12-0")
 
         verify(orderRepository).attachPaymentIntentToStripeCheckoutSession("cs_order_25", "pi_order_25")
-        verify(orderMailService).sendPaymentConfirmation(25, receiptUrl)
+        verify(orderMailService).preparePaymentConfirmation(25, receiptUrl, "12/12-0")
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(clock.instant(), event.acknowledgedAt)
     }
@@ -205,7 +250,7 @@ class OutboxMessageHandlerTest {
         val event = storedEvent(5, 20, "PAYMENT_CANCEL_OR_REFUND")
         `when`(repository.findById(5)).thenReturn(Optional.of(event))
 
-        handler.handle(5, "ORDER", 20, "PAYMENT_CANCEL_OR_REFUND")
+        handler.handle(5, "ORDER", 20, "PAYMENT_CANCEL_OR_REFUND", "5-0")
 
         verify(paymentService).reconcileCancellation(20)
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
@@ -219,10 +264,11 @@ class OutboxMessageHandlerTest {
         doThrow(PaymentOperationBusyException("pi_locked"))
             .`when`(paymentService).reconcileCancellation(21)
 
-        assertFailsWith<PaymentOperationBusyException> {
-            handler.handle(8, "ORDER", 21, "PAYMENT_CANCEL_OR_REFUND")
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
+            handler.handle(8, "ORDER", 21, "PAYMENT_CANCEL_OR_REFUND", "8-0")
         }
 
+        assertIs<PaymentOperationBusyException>(failure.cause)
         assertEquals(OutboxEvent.Status.SENT, event.status)
         assertEquals(null, event.acknowledgedAt)
     }
@@ -231,7 +277,7 @@ class OutboxMessageHandlerTest {
     fun `requested refund only reconciles and does not load a refund or send email`() {
         val event = storedEvent(13, 26, "PAYMENT_REFUND_REQUESTED")
 
-        handler.handle(13, "ORDER", 26, "PAYMENT_REFUND_REQUESTED")
+        handler.handle(13, "ORDER", 26, "PAYMENT_REFUND_REQUESTED", "13-0")
 
         verify(paymentService).reconcileRequestedRefund(26, null)
         verifyNoInteractions(orderRepository, stripeService, orderMailService)
@@ -243,7 +289,7 @@ class OutboxMessageHandlerTest {
         val event = storedEvent(31, 19, "PAYMENT_INVENTORY_REVIEW")
         event.nextAttemptAt = clock.instant()
 
-        repeat(2) { handler.handle(31, "ORDER", 19, "PAYMENT_INVENTORY_REVIEW") }
+        repeat(2) { handler.handle(31, "ORDER", 19, "PAYMENT_INVENTORY_REVIEW", "31-0") }
 
         assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
         assertEquals(PaymentInventoryReview.ERROR_CODE, event.lastErrorCode)
@@ -258,8 +304,8 @@ class OutboxMessageHandlerTest {
         val requested = storedEvent(19, 33, "PAYMENT_REFUND_REQUESTED", payload = """{"orderId":33,"refundAttemptKey":"old-request"}""")
         val conflict = storedEvent(20, 34, "PAYMENT_CONFLICT_REFUND", payload = """{"orderId":34,"refundAttemptKey":"old-conflict"}""")
 
-        handler.handle(19, "ORDER", 99, "PAYMENT_CONFLICT_REFUND")
-        handler.handle(20, "ORDER", 99, "PAYMENT_REFUND_REQUESTED")
+        handler.handle(19, "ORDER", 99, "PAYMENT_CONFLICT_REFUND", "19-0")
+        handler.handle(20, "ORDER", 99, "PAYMENT_REFUND_REQUESTED", "20-0")
 
         verify(paymentService).reconcileRequestedRefund(33, "old-request")
         verify(paymentService).reconcileConflictRefund(34, "old-conflict")
@@ -268,26 +314,30 @@ class OutboxMessageHandlerTest {
     }
 
     @Test
-    fun `refund request notice retries its stored snapshot after email failure`() {
+    fun `refund request notice retries its stored snapshot after preparation failure`() {
         val notice = refundNotice(28, PaymentRefundStatus.PENDING)
         val event = storedEvent(15, 28, "REFUND_REQUESTED_NOTICE", payload = PaymentRefundNoticeCodec.encode(notice))
-        doThrow(IllegalStateException("SMTP unavailable"))
-            .doNothing()
-            .`when`(orderMailService).sendRefundRequested(notice)
+        `when`(orderMailService.prepareRefundRequested(notice, "15/15-0")).thenThrow(IllegalStateException("Template unavailable"))
+        `when`(orderMailService.prepareRefundRequested(notice, "15/15-1")).thenReturn({})
 
-        assertFailsWith<IllegalStateException> {
-            handler.handle(15, "ORDER", 28, "REFUND_REQUESTED_NOTICE")
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
+            handler.handle(15, "ORDER", 28, "REFUND_REQUESTED_NOTICE", "15-0")
         }
         assertEquals(OutboxEvent.Status.SENT, event.status)
         assertEquals(null, event.acknowledgedAt)
-        assertFalse(handler.recordFailure(15, "IllegalStateException"))
+        assertFalse(handler.recordFailure(15, "IllegalStateException", failure.lease))
         assertEquals(OutboxEvent.Status.PENDING, event.status)
-        assertEquals("IllegalStateException", event.lastErrorCode)
+        assertEquals("OUTBOX_RETRY:15-0:MAIL_PRE", event.lastErrorCode)
         assertEquals(clock.instant().plusSeconds(2), event.nextAttemptAt)
+        assertTrue(handler.handle(15, "ORDER", 28, "REFUND_REQUESTED_NOTICE", "15-0"))
+        verify(orderMailService).prepareRefundRequested(notice, "15/15-0")
+        assertEquals(OutboxEvent.Status.PENDING, event.status)
 
-        handler.handle(15, "ORDER", 28, "REFUND_REQUESTED_NOTICE")
+        event.status = OutboxEvent.Status.SENT
+        event.lastErrorCode = "OUTBOX_SENT:15-1"
+        handler.handle(15, "ORDER", 28, "REFUND_REQUESTED_NOTICE", "15-1")
 
-        verify(orderMailService, times(2)).sendRefundRequested(notice)
+        verify(orderMailService).prepareRefundRequested(notice, "15/15-1")
         verifyNoInteractions(paymentService, orderRepository, stripeService)
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(null, event.lastErrorCode)
@@ -295,16 +345,16 @@ class OutboxMessageHandlerTest {
     }
 
     @Test
-    fun `refund confirmation email failure leaves confirmation outbox retryable`() {
+    fun `refund confirmation transport failure cannot trigger a blind retry`() {
         val notice = refundNotice(27, PaymentRefundStatus.SUCCEEDED)
         val event = storedEvent(14, 27, "REFUND_CONFIRMED", payload = PaymentRefundNoticeCodec.encode(notice))
-        doThrow(IllegalStateException("SMTP unavailable"))
-            .`when`(orderMailService).sendRefundConfirmation(notice)
+        `when`(orderMailService.prepareRefundConfirmation(notice, "14/14-0"))
+            .thenReturn({ error("SMTP response lost") })
 
-        assertFailsWith<IllegalStateException> {
-            handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED")
-        }
-        assertEquals(OutboxEvent.Status.SENT, event.status)
+        repeat(2) { assertTrue(handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED", "14-0")) }
+        verify(orderMailService).prepareRefundConfirmation(notice, "14/14-0")
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        assertEquals("OUTBOX_MAYBE:14-0", event.lastErrorCode)
         assertEquals(null, event.acknowledgedAt)
         verifyNoInteractions(stripeService, orderRepository, paymentService)
     }
@@ -314,9 +364,10 @@ class OutboxMessageHandlerTest {
         val notice = refundNotice(27, PaymentRefundStatus.SUCCEEDED)
         val event = storedEvent(14, 27, "REFUND_CONFIRMED", payload = PaymentRefundNoticeCodec.encode(notice))
 
-        handler.handle(14, "SHIPMENT", 999, "SHIPMENT_LABEL_REQUESTED")
+        `when`(orderMailService.prepareRefundConfirmation(notice, "14/14-0")).thenReturn({})
+        handler.handle(14, "SHIPMENT", 999, "SHIPMENT_LABEL_REQUESTED", "14-0")
 
-        verify(orderMailService).sendRefundConfirmation(notice)
+        verify(orderMailService).prepareRefundConfirmation(notice, "14/14-0")
         verifyNoInteractions(shipmentOutboxProcessor, orderRepository, stripeService, paymentService)
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
     }
@@ -326,24 +377,26 @@ class OutboxMessageHandlerTest {
         val notice = refundNotice(999, PaymentRefundStatus.SUCCEEDED)
         val event = storedEvent(14, 27, "REFUND_CONFIRMED", payload = PaymentRefundNoticeCodec.encode(notice))
 
-        assertFailsWith<IllegalArgumentException> { handler.handle(14, "ORDER", 999, "REFUND_CONFIRMED") }
+        assertTrue(handler.handle(14, "ORDER", 999, "REFUND_CONFIRMED", "14-0"))
 
         verifyNoInteractions(orderMailService, orderRepository, stripeService)
-        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        assertEquals(PaymentRefundNoticeCodec.UNRECOVERABLE_ERROR_CODE, event.lastErrorCode)
     }
 
     @Test
-    fun `legacy order id only confirmation fails safely and eventually needs replay`() {
+    fun `legacy order id only confirmation goes directly to manual review`() {
         val event = storedEvent(14, 27, "REFUND_CONFIRMED", payload = """{"orderId":27}""")
 
-        repeat(2) { attempt ->
-            assertFailsWith<IllegalArgumentException> { handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED") }
-            assertEquals(attempt == 1, handler.recordFailure(14, "IllegalArgumentException"))
-        }
+        assertTrue(handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED", "14-0"))
+        assertTrue(handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED", "14-0"))
 
         verifyNoInteractions(orderMailService, orderRepository, stripeService, paymentService)
         assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
-        assertEquals("IllegalArgumentException", event.lastErrorCode)
+        assertEquals(PaymentRefundNoticeCodec.UNRECOVERABLE_ERROR_CODE, event.lastErrorCode)
+        assertEquals(0, event.attempts)
+        assertNull(event.nextAttemptAt)
+        assertTrue(PaymentRefundNoticeCodec.replayBlockReason(event).orEmpty().contains("邮件投递记录"))
         assertEquals(null, event.acknowledgedAt)
     }
 
@@ -352,17 +405,18 @@ class OutboxMessageHandlerTest {
         val notice = refundNotice(27, PaymentRefundStatus.PENDING)
         val event = storedEvent(14, 27, "REFUND_CONFIRMED", payload = PaymentRefundNoticeCodec.encode(notice))
 
-        assertFailsWith<IllegalArgumentException> { handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED") }
+        assertTrue(handler.handle(14, "ORDER", 27, "REFUND_CONFIRMED", "14-0"))
 
         verifyNoInteractions(orderMailService)
-        assertEquals(OutboxEvent.Status.SENT, event.status)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        assertEquals(PaymentRefundNoticeCodec.UNRECOVERABLE_ERROR_CODE, event.lastErrorCode)
     }
 
     @Test
     fun `webhook consumption reads event id from database payload and ignores stream route`() {
         val event = storedEvent(16, 0, "STRIPE_WEBHOOK", "PAYMENT", """{"stripeEventId":"evt_stored"}""")
 
-        handler.handle(16, "ORDER", 999, "PAYMENT_CANCEL_OR_REFUND")
+        handler.handle(16, "ORDER", 999, "PAYMENT_CANCEL_OR_REFUND", "16-0")
 
         verify(paymentService).processWebhookEvent("evt_stored")
         verify(paymentService, never()).reconcileCancellation(999)
@@ -377,11 +431,16 @@ class OutboxMessageHandlerTest {
             .doNothing()
             .`when`(paymentService).processWebhookEvent("evt_retry")
 
-        assertFailsWith<IllegalStateException> { handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK") }
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
+            handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK", "16-0")
+        }
         assertEquals(OutboxEvent.Status.SENT, event.status)
-        assertFalse(handler.recordFailure(16, "IllegalStateException"))
+        assertFalse(handler.recordFailure(16, "IllegalStateException", failure.lease))
+        assertTrue(handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK", "16-0"))
 
-        handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK")
+        event.status = OutboxEvent.Status.SENT
+        event.lastErrorCode = "OUTBOX_SENT:16-1"
+        handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK", "16-1")
 
         verify(paymentService, times(2)).processWebhookEvent("evt_retry")
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
@@ -392,7 +451,10 @@ class OutboxMessageHandlerTest {
     fun `malformed webhook payload is not acknowledged`() {
         val event = storedEvent(16, 0, "STRIPE_WEBHOOK", "PAYMENT", """{"stripeEventId":42}""")
 
-        assertFailsWith<IllegalArgumentException> { handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK") }
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
+            handler.handle(16, "PAYMENT", 0, "STRIPE_WEBHOOK", "16-0")
+        }
+        assertIs<IllegalArgumentException>(failure.cause)
 
         verifyNoInteractions(paymentService)
         assertEquals(OutboxEvent.Status.SENT, event.status)
@@ -402,7 +464,7 @@ class OutboxMessageHandlerTest {
     fun `payment reconciliation delegates the database order id`() {
         val event = storedEvent(17, 31, "PAYMENT_RECONCILE")
 
-        handler.handle(17, "PAYMENT", 0, "STRIPE_WEBHOOK")
+        handler.handle(17, "PAYMENT", 0, "STRIPE_WEBHOOK", "17-0")
 
         verify(paymentService).reconcilePayment(31)
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
@@ -426,31 +488,37 @@ class OutboxMessageHandlerTest {
         val token = "8-0"
         val event = storedShipmentEvent(8, 30, "SHIPMENT_DISPATCHED", token)
 
+        var sent = false
+        `when`(shipmentDispatchNotification.prepare(30, "8/$token")).thenReturn({
+            assertEquals("OUTBOX_MAIL:$token", event.lastErrorCode)
+            assertNull(event.acknowledgedAt)
+            sent = true
+        })
         handler.handle(8, "SHIPMENT", 30, "SHIPMENT_DISPATCHED", token)
 
-        verify(shipmentDispatchNotification).send(30)
+        assertTrue(sent)
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
     }
 
     @Test
-    fun `shipment send failure carries its lease and remains retryable`() {
+    fun `shipment preparation failure carries its lease and remains retryable`() {
         val token = "9-0"
         val event = storedShipmentEvent(9, 31, "SHIPMENT_DISPATCHED", token)
-        doThrow(IllegalStateException("SMTP unavailable"))
-            .`when`(shipmentDispatchNotification).send(31)
+        `when`(shipmentDispatchNotification.prepare(31, "9/$token"))
+            .thenThrow(IllegalStateException("Shipment lookup failed"))
 
-        val failure = assertFailsWith<ShipmentDeliveryFailure> {
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
             handler.handle(9, "SHIPMENT", 31, "SHIPMENT_DISPATCHED", token)
         }
 
         assertEquals("IllegalStateException", failure.cause?.javaClass?.simpleName)
         assertEquals(OutboxEvent.Status.SENT, event.status)
-        assertEquals("OUTBOX_LEASE:$token", event.lastErrorCode)
-        assertFalse(handler.recordFailure(9, "IllegalStateException", failure.leaseMarker))
+        assertEquals("OUTBOX_MPRE:$token", event.lastErrorCode)
+        assertFalse(handler.recordFailure(9, "IllegalStateException", failure.lease))
         assertEquals(OutboxEvent.Status.PENDING, event.status)
         assertEquals(1, event.attempts)
-        assertEquals("OUTBOX_RETRY:$token:IllegalStateException", event.lastErrorCode)
-        assertFalse(handler.recordFailure(9, "IllegalStateException", failure.leaseMarker))
+        assertEquals("OUTBOX_RETRY:$token:MAIL_PRE", event.lastErrorCode)
+        assertFalse(handler.recordFailure(9, "IllegalStateException", failure.lease))
         assertEquals(1, event.attempts)
         verify(repository, never()).findById(9)
     }
@@ -525,7 +593,7 @@ class OutboxMessageHandlerTest {
             nextAttemptAt = clock.instant().plusSeconds(300)
         }
 
-        assertFalse(handler.recordFailure(27, "CarrierException", ShipmentOutboxLease("27-0")))
+        assertFalse(handler.recordFailure(27, "CarrierException", OutboxDeliveryLease("27-0")))
 
         assertEquals(0, event.attempts)
         assertEquals(OutboxEvent.Status.SENT, event.status)
@@ -536,22 +604,22 @@ class OutboxMessageHandlerTest {
     @Test
     fun `new relay attempt retries the same dispatch after backoff without running old stream records`() {
         val event = storedShipmentEvent(28, 35, "SHIPMENT_DISPATCHED", "28-0")
-        doThrow(IllegalStateException("SMTP unavailable")).doNothing()
-            .`when`(shipmentDispatchNotification).send(35)
-        val failure = assertFailsWith<ShipmentDeliveryFailure> {
+        `when`(shipmentDispatchNotification.prepare(35, "28/28-0")).thenThrow(IllegalStateException("Carrier link unavailable"))
+        `when`(shipmentDispatchNotification.prepare(35, "28/28-1")).thenReturn({})
+        val failure = assertFailsWith<OutboxDeliveryFailure> {
             handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-0")
         }
-        assertFalse(handler.recordFailure(28, "IllegalStateException", failure.leaseMarker))
+        assertFalse(handler.recordFailure(28, "IllegalStateException", failure.lease))
         assertEquals(clock.instant().plusSeconds(2), event.nextAttemptAt)
         assertTrue(handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-0"))
-        verify(shipmentDispatchNotification).send(35)
+        verify(shipmentDispatchNotification).prepare(35, "28/28-0")
 
         event.status = OutboxEvent.Status.SENT
         event.lastErrorCode = "OUTBOX_SENT:28-1"
         assertTrue(handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-0"))
         assertTrue(handler.handle(28, "SHIPMENT", 35, "SHIPMENT_DISPATCHED", "28-1"))
 
-        verify(shipmentDispatchNotification, times(2)).send(35)
+        verify(shipmentDispatchNotification).prepare(35, "28/28-1")
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(1, event.attempts)
         assertNull(event.lastErrorCode)
@@ -595,15 +663,57 @@ class OutboxMessageHandlerTest {
     @Test
     fun `consumer failures retry before moving to replay state`() {
         val event = storedEvent(6, 20, "PAYMENT_CANCEL_OR_REFUND")
-        `when`(repository.findById(6)).thenReturn(Optional.of(event))
+        val firstLease = OutboxDeliveryLease("6-0")
+        event.lastErrorCode = firstLease.value
 
-        assertFalse(handler.recordFailure(6))
+        assertFalse(handler.recordFailure(6, "ProviderUnavailable", firstLease))
         assertEquals(OutboxEvent.Status.PENDING, event.status)
         assertEquals(1, event.attempts)
 
-        assertTrue(handler.recordFailure(6))
+        val nextLease = OutboxDeliveryLease("6-1")
+        event.status = OutboxEvent.Status.SENT
+        event.lastErrorCode = nextLease.value
+        assertFalse(handler.recordFailure(6, "ProviderUnavailable", firstLease))
+        assertEquals(1, event.attempts)
+        assertTrue(handler.recordFailure(6, "ProviderUnavailable", nextLease))
         assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
         assertEquals(2, event.attempts)
+    }
+
+    @Test
+    fun `payment mail only runs for the current delivery after an operator replay`() {
+        val event = storedEvent(32, 51, "PAID").apply {
+            status = OutboxEvent.Status.NEEDS_REPLAY
+            attempts = 2
+            lastErrorCode = "MailUnavailable"
+        }
+        val old = OutboxDeliveryLease("32-0")
+        assertTrue(handler.handle(32, "ORDER", 51, "PAID", old.recordId))
+        assertFalse(handler.recordFailure(32, "MailUnavailable", old))
+        assertEquals(2, event.attempts)
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+
+        event.status = OutboxEvent.Status.PENDING
+        event.attempts = 0
+        event.lastErrorCode = null
+        event.nextAttemptAt = clock.instant()
+        handler.handle(32, "ORDER", 51, "PAID", old.recordId)
+        verifyNoInteractions(orderRepository, orderMailService)
+        assertEquals(OutboxEvent.Status.PENDING, event.status)
+
+        event.status = OutboxEvent.Status.SENT
+        event.lastErrorCode = "OUTBOX_SENT:32-1"
+        `when`(orderRepository.findById(51)).thenReturn(Optional.of(OrderEntity(id = 51)))
+        `when`(orderMailService.preparePaymentConfirmation(51, null, "32/32-1")).thenReturn({
+            assertFalse(handler.handle(32, "ORDER", 51, "PAID", "32-1"))
+            assertFalse(handler.recordFailure(32, "MailUnavailable", old))
+        })
+        assertTrue(handler.handle(32, "ORDER", 51, "PAID", old.recordId))
+        assertTrue(handler.handle(32, "ORDER", 51, "PAID", "32-1"))
+
+        verify(orderMailService).preparePaymentConfirmation(51, null, "32/32-1")
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
+        assertEquals(0, event.attempts)
     }
 
     @Test
@@ -613,9 +723,10 @@ class OutboxMessageHandlerTest {
         event.status = OutboxEvent.Status.ACKNOWLEDGED
         event.acknowledgedAt = acknowledgedAt
         event.attempts = 1
+        event.lastErrorCode = null
 
-        handler.handle(18, "ORDER", 31, "PAYMENT_RECONCILE")
-        assertFalse(handler.recordFailure(18, "IllegalStateException"))
+        handler.handle(18, "ORDER", 31, "PAYMENT_RECONCILE", "18-0")
+        assertFalse(handler.recordFailure(18, "IllegalStateException", OutboxDeliveryLease("18-0")))
 
         verifyNoInteractions(paymentService)
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
@@ -636,7 +747,7 @@ class OutboxMessageHandlerTest {
             null
         }.`when`(paymentService).reconcilePayment(31)
 
-        handler.handle(19, "ORDER", 31, "PAYMENT_RECONCILE")
+        handler.handle(19, "ORDER", 31, "PAYMENT_RECONCILE", "19-0")
 
         assertEquals(OutboxEvent.Status.ACKNOWLEDGED, event.status)
         assertEquals(acknowledgedAt, event.acknowledgedAt)
@@ -656,6 +767,7 @@ class OutboxMessageHandlerTest {
         eventType = eventType,
         payload = payload,
         status = OutboxEvent.Status.SENT,
+        lastErrorCode = "OUTBOX_SENT:$id-0",
     ).also {
         `when`(repository.findById(id)).thenReturn(Optional.of(it))
         `when`(repository.lockById(id)).thenReturn(it)

@@ -40,6 +40,9 @@ spring:
       mail:
         smtp:
           auth: true
+          connectiontimeout: "${MAIL_SMTP_CONNECTION_TIMEOUT_MS:10000}"
+          timeout: "${MAIL_SMTP_READ_TIMEOUT_MS:30000}"
+          writetimeout: "${MAIL_SMTP_WRITE_TIMEOUT_MS:30000}"
           starttls:
             enable: true
 
@@ -202,6 +205,7 @@ shopmall:
     max-record-size: 256KB
     retention-days: "${LOG_RETENTION_DAYS:30}"
     live-buffer-events: "${LOG_LIVE_BUFFER_EVENTS:5000}"
+    # Hard cap for estimated retained live events. Large events can be evicted immediately.
     live-buffer-bytes: "${LOG_LIVE_BUFFER_BYTES:16777216}"
     live-response-bytes: "${LOG_LIVE_RESPONSE_BYTES:2097152}"
     live-batch-window-millis: "${LOG_LIVE_BATCH_WINDOW_MILLIS:100}"

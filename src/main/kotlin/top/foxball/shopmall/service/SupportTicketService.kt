@@ -18,6 +18,7 @@ data class CreateSupportTicketCommand(
     val subject: String,
     val content: String,
     val idempotencyKey: String,
+    val replayOnly: Boolean = false,
 )
 
 data class SupportTicketPageQuery(
@@ -66,6 +67,7 @@ data class SendSupportTicketMessageCommand(
     val content: String? = null,
     val files: List<MultipartFile> = emptyList(),
     val idempotencyKey: String,
+    val replayOnly: Boolean = false,
 )
 
 data class SupportTicketAttachmentView(

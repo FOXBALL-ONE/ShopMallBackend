@@ -14,10 +14,14 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import top.foxball.shopmall.entity.jdbc.OutboxEvent
+import top.foxball.shopmall.service.MailReviewOutcome
+import top.foxball.shopmall.service.OutboxMailReview
 import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.PaymentInventoryReview
+import top.foxball.shopmall.service.PaymentRefundNoticeCodec
 import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.PaymentTaskService
+import top.foxball.shopmall.service.impl.OutboxDeliveryMarkers
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.time.Clock
@@ -40,6 +44,7 @@ class AdminPaymentTaskController(
         @RequestParam("size", defaultValue = "20") @Min(1) @Max(100) size: Int,
         @RequestParam("status", required = false) status: OutboxEvent.Status?,
         @RequestParam("order_id", required = false) @Min(1) orderId: Long?,
+        @RequestParam("task_id", required = false) @Min(1) taskId: Long?,
     ): ResponseEntity<Response> {
         data class InventoryReviewData(
             @param:JsonProperty("order_id") val orderId: Long,
@@ -59,6 +64,16 @@ class AdminPaymentTaskController(
             @param:JsonProperty("respond_by") val respondBy: LocalDateTime?,
         )
 
+        data class MailReviewData(
+            val version: String,
+            @param:JsonProperty("attempt_id") val attemptId: String?,
+            @param:JsonProperty("refund_id") val refundId: String?,
+            @param:JsonProperty("refund_amount") val refundAmount: BigDecimal?,
+            @param:JsonProperty("refund_currency") val refundCurrency: String?,
+            @param:JsonProperty("refund_status") val refundStatus: String?,
+            @param:JsonProperty("can_requeue") val canRequeue: Boolean,
+        )
+
         data class TaskData(
             val id: Long,
             @param:JsonProperty("aggregate_type") val aggregateType: String,
@@ -72,20 +87,45 @@ class AdminPaymentTaskController(
             @param:JsonProperty("last_replayed_at") val lastReplayedAt: LocalDateTime?,
             @param:JsonProperty("last_replayed_by") val lastReplayedBy: Long?,
             @param:JsonProperty("inventory_review") val inventoryReview: InventoryReviewData?,
+            @param:JsonProperty("can_resolve_inventory_review") val canResolveInventoryReview: Boolean,
             @param:JsonProperty("resolved_at") val resolvedAt: LocalDateTime?,
             @param:JsonProperty("resolved_by") val resolvedBy: Long?,
+            @param:JsonProperty("replay_block_reason") val replayBlockReason: String?,
+            @param:JsonProperty("mail_review") val mailReview: MailReviewData?,
+            @param:JsonProperty("mail_review_closed") val mailReviewClosed: Boolean,
             val dispute: DisputeData?,
         )
 
         data class Response(val items: List<TaskData>, val total: Long, val page: Int, val size: Int)
 
-        val tasks = paymentTaskService.list(adminId, page, size, status, orderId)
+        val tasks = paymentTaskService.list(adminId, page, size, status, orderId, taskId)
         val rs = Response(
             items = tasks.content.map {
                 val inventoryReview = if (it.eventType == PaymentInventoryReview.EVENT_TYPE) {
                     PaymentInventoryReview.decodeOrNull(it.payload, it.aggregateId)
                 } else null
-                val resolved = it.eventType == PaymentInventoryReview.EVENT_TYPE && PaymentInventoryReview.isResolved(it)
+                val mailReviewClosed = OutboxMailReview.isResolved(it)
+                val resolved = mailReviewClosed ||
+                    it.eventType == PaymentInventoryReview.EVENT_TYPE && PaymentInventoryReview.isResolved(it)
+                val replayBlockReason = if (it.status in PaymentTaskScope.failedStatuses) {
+                    OutboxMailReview.replayBlockReason(it)
+                } else null
+                val mailReview = replayBlockReason?.let { _ ->
+                    val snapshot = OutboxMailReview.refundSnapshot(it)
+                    val taskId = requireNotNull(it.id)
+                    MailReviewData(
+                        version = OutboxMailReview.version(it),
+                        attemptId = it.lastErrorCode?.takeIf { code -> code.startsWith(OutboxMailReview.UNCERTAIN_PREFIX) }
+                            ?.removePrefix(OutboxMailReview.UNCERTAIN_PREFIX)?.let { record ->
+                                OutboxMailReview.attemptId(taskId, record)
+                            },
+                        refundId = snapshot?.refund?.providerRefundId,
+                        refundAmount = snapshot?.refund?.amount?.value,
+                        refundCurrency = snapshot?.refund?.amount?.currency,
+                        refundStatus = snapshot?.refund?.status?.name,
+                        canRequeue = snapshot != null,
+                    )
+                }
                 val dispute = if (it.eventType == PaymentTaskScope.DISPUTE_EVENT_TYPE) {
                     PaymentDisputeCase.decodeOrNull(it.payload)
                 } else null
@@ -94,11 +134,16 @@ class AdminPaymentTaskController(
                     aggregateType = it.aggregateType,
                     aggregateId = it.aggregateId,
                     eventType = it.eventType,
-                    status = it.status.name,
+                    status = PaymentTaskScope.displayStatus(it).name,
                     attempts = it.attempts,
                     createdAt = it.createdAt?.let { value -> LocalDateTime.ofInstant(value, clock.zone) },
                     nextAttemptAt = it.nextAttemptAt?.let { value -> LocalDateTime.ofInstant(value, clock.zone) },
-                    lastErrorCode = it.lastErrorCode,
+                    lastErrorCode = when {
+                        replayBlockReason == null -> OutboxDeliveryMarkers.publicErrorCode(it.lastErrorCode)
+                        it.lastErrorCode == PaymentRefundNoticeCodec.HISTORICAL_DELIVERY_UNVERIFIED_ERROR_CODE -> it.lastErrorCode
+                        OutboxMailReview.uncertain(it.lastErrorCode) -> OutboxMailReview.UNCERTAIN_ERROR
+                        else -> PaymentRefundNoticeCodec.UNRECOVERABLE_ERROR_CODE
+                    },
                     lastReplayedAt = it.lastReplayedAt.takeUnless { resolved },
                     lastReplayedBy = it.lastReplayedBy.takeUnless { resolved },
                     inventoryReview = inventoryReview?.let { review ->
@@ -107,8 +152,12 @@ class AdminPaymentTaskController(
                             review.quantity, review.operation.name,
                         )
                     },
+                    canResolveInventoryReview = PaymentTaskScope.canResolveInventoryReview(it),
                     resolvedAt = it.lastReplayedAt.takeIf { resolved },
                     resolvedBy = it.lastReplayedBy.takeIf { resolved },
+                    replayBlockReason = replayBlockReason,
+                    mailReview = mailReview,
+                    mailReviewClosed = mailReviewClosed,
                     dispute = dispute?.let { case ->
                         DisputeData(case.disputeId, case.providerStatus, case.amount, case.currency, case.reason, case.respondBy)
                     },
@@ -117,6 +166,47 @@ class AdminPaymentTaskController(
             total = tasks.totalElements,
             page = tasks.number,
             size = tasks.size,
+        )
+        return builder.ok().data(rs).build()
+    }
+
+    /** @api 按任务读取邮件核查与重试审计 */
+    @GetMapping("/{task_id}/mail-review-history")
+    fun mailReviewHistory(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("task_id") @Min(1) taskId: Long,
+        @RequestParam("page", defaultValue = "0") @Min(0) page: Int,
+        @RequestParam("size", defaultValue = "20") @Min(1) @Max(100) size: Int,
+    ): ResponseEntity<Response> {
+        data class AuditData(
+            val id: Long,
+            val outcome: MailReviewOutcome?,
+            val reason: String,
+            @param:JsonProperty("operator_id") val operatorId: Long,
+            @param:JsonProperty("acted_at") val actedAt: LocalDateTime,
+            @param:JsonProperty("previous_status") val previousStatus: String,
+            @param:JsonProperty("previous_attempts") val previousAttempts: Int,
+        )
+
+        data class Response(val items: List<AuditData>, val total: Long, val page: Int, val size: Int)
+
+        val audits = paymentTaskService.mailReviewHistory(adminId, taskId, page, size)
+        val rs = Response(
+            items = audits.content.map { audit ->
+                val outcome = OutboxMailReview.auditOutcome(audit.reason)
+                AuditData(
+                    id = requireNotNull(audit.id),
+                    outcome = outcome,
+                    reason = if (outcome == null) audit.reason else audit.reason.removePrefix("${outcome.auditMarker} "),
+                    operatorId = audit.operatorId,
+                    actedAt = audit.replayedAt,
+                    previousStatus = audit.previousStatus.name,
+                    previousAttempts = audit.previousAttempts,
+                )
+            },
+            total = audits.totalElements,
+            page = audits.number,
+            size = audits.size,
         )
         return builder.ok().data(rs).build()
     }
@@ -189,6 +279,36 @@ class AdminPaymentTaskController(
             status = task.status.name,
             resolvedAt = requireNotNull(task.lastReplayedAt),
             resolvedBy = requireNotNull(task.lastReplayedBy),
+        )
+        return builder.ok().data(rs).build()
+    }
+
+    /** @api 核查邮件投递后结案或安排已确认未发出的退款通知 */
+    @PostMapping("/{task_id}/review-mail")
+    fun reviewMail(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("task_id") @Min(1) taskId: Long,
+        @RequestParam("outcome") outcome: MailReviewOutcome,
+        @RequestParam("review_version") @Size(min = 64, max = 64) reviewVersion: String,
+        @RequestParam("verified") verified: Boolean,
+        @RequestParam("reason")
+        @NotBlank(message = "reason 不能全为空白")
+        @Size(min = 1, max = 160, message = "reason 必须为 1 到 160 个字符")
+        reason: String,
+    ): ResponseEntity<Response> {
+        data class Response(
+            val id: Long,
+            val status: String,
+            @param:JsonProperty("reviewed_at") val reviewedAt: LocalDateTime,
+            @param:JsonProperty("reviewed_by") val reviewedBy: Long,
+        )
+
+        val task = paymentTaskService.reviewMail(adminId, taskId, outcome, reviewVersion, verified, reason)
+        val rs = Response(
+            id = requireNotNull(task.id),
+            status = task.status.name,
+            reviewedAt = requireNotNull(task.lastReplayedAt),
+            reviewedBy = requireNotNull(task.lastReplayedBy),
         )
         return builder.ok().data(rs).build()
     }

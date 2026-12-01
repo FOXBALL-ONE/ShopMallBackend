@@ -8,6 +8,7 @@ import org.springframework.stereotype.Service
 import tools.jackson.databind.ObjectMapper
 import top.foxball.shopmall.config.OrderMailProperties
 import top.foxball.shopmall.entity.jdbc.OrderItem
+import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.UserRepository
@@ -48,7 +49,9 @@ class OrderMailServiceImpl(
         .bufferedReader(StandardCharsets.UTF_8)
         .use { it.readText() }
 
-    override fun sendPaymentConfirmation(orderId: Long, stripeReceiptUrl: String?) {
+    override fun preparePaymentConfirmation(
+        orderId: Long, stripeReceiptUrl: String?, attemptId: String?,
+    ): () -> Unit {
         if (stripeReceiptUrl != null) {
             val receiptUri = try {
                 URI(stripeReceiptUrl)
@@ -214,7 +217,7 @@ class OrderMailServiceImpl(
             stripeReceiptUrl?.let { appendLine("View Stripe receipt: $it") }
         }
 
-        try {
+        val message = try {
             val message = mailSender.createMimeMessage()
             MimeMessageHelper(message, true, "UTF-8").apply {
                 setTo(customer.email)
@@ -222,39 +225,49 @@ class OrderMailServiceImpl(
                 setSubject("${properties.subjectPrefix} | Payment received · ${order.orderNo}")
                 setText(text, html)
             }
-            mailSender.send(message)
+            attemptId?.let { message.setHeader("X-Outbox-Attempt-Id", it) }
+            message.saveChanges()
+            message
         } catch (ex: Exception) {
-            throw IllegalStateException("Unable to send payment confirmation for order ${order.orderNo}", ex)
+            throw IllegalStateException("Unable to prepare payment confirmation for order ${order.orderNo}", ex)
         }
+        return { mailSender.send(message) }
     }
 
-    override fun sendRefundRequested(notice: PaymentRefundNotice) {
-        sendRefundMail(notice, refundRequestedTemplate, confirmation = false)
-    }
+    override fun prepareRefundRequested(notice: PaymentRefundNotice, attemptId: String?): () -> Unit =
+        prepareRefundMail(notice, refundRequestedTemplate, confirmation = false, attemptId = attemptId)
 
-    override fun sendRefundConfirmation(notice: PaymentRefundNotice) {
+    override fun prepareRefundConfirmation(notice: PaymentRefundNotice, attemptId: String?): () -> Unit {
         require(notice.refund.status == PaymentRefundStatus.SUCCEEDED) {
             "Refund confirmation requires a succeeded refund"
         }
-        sendRefundMail(notice, refundConfirmationTemplate, confirmation = true)
+        return prepareRefundMail(notice, refundConfirmationTemplate, confirmation = true, attemptId = attemptId)
     }
 
-    private fun sendRefundMail(
+    private fun prepareRefundMail(
         notice: PaymentRefundNotice,
         template: String,
         confirmation: Boolean,
-    ) {
+        attemptId: String?,
+    ): () -> Unit {
         val orderId = notice.orderId
         val refund = notice.refund
         val order = orderRepository.findById(orderId).orElseThrow {
             IllegalStateException("Cannot send refund email for missing order $orderId")
         }
-        order.paymentIntentId?.takeIf(String::isNotBlank)?.let { expectedPaymentIntentId ->
-            require(refund.providerPaymentId == expectedPaymentIntentId) {
-                "Refund ${refund.providerRefundId} belongs to PaymentIntent ${refund.providerPaymentId}, " +
-                    "expected $expectedPaymentIntentId"
+        val paymentProvider = notice.paymentProvider ?: order.effectivePaymentProvider
+        val providerName = when (paymentProvider) {
+            "stripe" -> "Stripe"
+            "alipay" -> "Alipay"
+            else -> error("Unsupported refund payment provider")
+        }
+        val expectedPaymentId = if (paymentProvider == "alipay") order.alipayTradeNo else order.paymentIntentId
+        expectedPaymentId?.takeIf(String::isNotBlank)?.let {
+            require(refund.providerPaymentId == it) {
+                "Refund ${refund.providerRefundId} does not belong to the order's $providerName payment"
             }
         }
+        val refundReferenceLabel = if (paymentProvider == "alipay") "Alipay refund request number" else "Refund ID"
         val customer = userRepository.findById(order.customerId).orElseThrow {
             IllegalStateException("Cannot send refund email for missing customer ${order.customerId}")
         }
@@ -294,6 +307,8 @@ class OrderMailServiceImpl(
         }
         var html = template
         mapOf(
+            "{{payment_provider}}" to providerName,
+            "{{refund_reference_label}}" to refundReferenceLabel,
             "{{customer_name}}" to HtmlUtils.htmlEscape(customerName),
             "{{order_no}}" to HtmlUtils.htmlEscape(order.orderNo),
             "{{order_total}}" to HtmlUtils.htmlEscape(orderTotal),
@@ -311,9 +326,9 @@ class OrderMailServiceImpl(
             appendLine("Hello $customerName,")
             appendLine(
                 if (confirmation) {
-                    "Stripe confirmed a refund for order ${order.orderNo}."
+                    "$providerName confirmed a refund for order ${order.orderNo}."
                 } else {
-                    "We sent your refund request for order ${order.orderNo} to Stripe."
+                    "We sent your refund request for order ${order.orderNo} to $providerName."
                 },
             )
             appendLine()
@@ -325,12 +340,12 @@ class OrderMailServiceImpl(
                 if (requestedAt.isNotBlank()) appendLine("Requested at: $requestedAt")
                 if (reason.isNotBlank()) appendLine("Reason: $reason")
             }
-            appendLine("Refund ID: ${refund.providerRefundId}")
+            appendLine("$refundReferenceLabel: ${refund.providerRefundId}")
             appendLine("Refund amount: $refundAmount")
             appendLine("Refund status: $refundStatus")
             if (refundedAt.isNotBlank()) appendLine("Confirmed at: $refundedAt")
         }
-        try {
+        val message = try {
             val message = mailSender.createMimeMessage()
             MimeMessageHelper(message, true, "UTF-8").apply {
                 setTo(customer.email)
@@ -344,9 +359,12 @@ class OrderMailServiceImpl(
                 )
                 setText(text, html)
             }
-            mailSender.send(message)
+            attemptId?.let { message.setHeader("X-Outbox-Attempt-Id", it) }
+            message.saveChanges()
+            message
         } catch (ex: Exception) {
-            throw IllegalStateException("Unable to send refund email for order ${order.orderNo}", ex)
+            throw IllegalStateException("Unable to prepare refund email for order ${order.orderNo}", ex)
         }
+        return { mailSender.send(message) }
     }
 }

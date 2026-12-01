@@ -23,6 +23,7 @@ import top.foxball.shopmall.service.ShoppingCartService
 import top.foxball.shopmall.service.ShoppingCartView
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.math.BigDecimal
+import java.time.LocalDateTime
 
 class ShoppingCartControllerTest {
     private lateinit var shoppingCartService: ShoppingCartService
@@ -103,15 +104,30 @@ class ShoppingCartControllerTest {
     }
 
     @Test
-    fun `conditional cleanup forwards expected quantity and returns unchanged cart`() {
+    fun `legacy quantity-only cleanup accepts matching quantity and returns unchanged cart`() {
         authenticate(7)
-        `when`(shoppingCartService.removeItem(7, 10, 1)).thenReturn(cartView())
+        `when`(shoppingCartService.removeItem(7, 10, 2, null)).thenReturn(cartView())
 
-        mockMvc.perform(delete("/api/cart/items/10").param("expected_quantity", "1"))
+        mockMvc.perform(delete("/api/cart/items/10").param("expected_quantity", "2"))
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.items[0].quantity").value(2))
 
-        verify(shoppingCartService).removeItem(7, 10, 1)
+        verify(shoppingCartService).removeItem(7, 10, 2, null)
+    }
+
+    @Test
+    fun `conditional cleanup binds the ISO item timestamp with fractional seconds`() {
+        authenticate(7)
+        val updatedAt = LocalDateTime.of(2026, 11, 29, 10, 20, 30, 123456000)
+        `when`(shoppingCartService.removeItem(7, 10, 2, updatedAt)).thenReturn(cartView())
+
+        mockMvc.perform(
+            delete("/api/cart/items/10")
+                .param("expected_quantity", "2")
+                .param("expected_updated_at", "2026-11-29T10:20:30.123456"),
+        ).andExpect(status().isOk)
+
+        verify(shoppingCartService).removeItem(7, 10, 2, updatedAt)
     }
 
     @Test

@@ -57,7 +57,7 @@ class AdminUserServiceImplTest {
     @Test
     fun `create normalizes identity fields and delegates password encoding`() {
         `when`(userRepository.existsByUsername("alice")).thenReturn(false)
-        `when`(userRepository.existsByEmail("alice@example.test")).thenReturn(false)
+        `when`(userRepository.existsByNormalizedEmail("alice@example.test")).thenReturn(false)
         `when`(userService.createUser(anyUser())).thenAnswer { invocation ->
             invocation.getArgument<User>(0).apply { id = 7 }
         }
@@ -81,6 +81,33 @@ class AdminUserServiceImplTest {
         assertEquals("password123", created.password)
         verify(adminAccessService).requireAdmin(99)
         verify(userService).createUser(created)
+    }
+
+    @Test
+    fun `at sign is rejected on create or rename while a legacy username can be kept`() {
+        val customer = User(id = 7, email = "alice@example.test", username = "alice@legacy")
+        stubLockedUsers(listOf(7L), listOf(customer))
+        val error = assertThrows<ParamErrorException> {
+            service.create(
+                99,
+                CreateAdminUserCommand(email = customer.email, username = "new@customer", password = "password123"),
+            )
+        }
+        assertEquals("用户名不能包含 @", error.message)
+        verifyNoInteractions(userRepository)
+
+        val update = UpdateAdminUserCommand(
+            email = customer.email,
+            username = customer.username,
+            firstName = "Alice",
+            role = customer.role,
+            enabled = customer.enabled,
+            status = customer.status,
+        )
+        assertEquals("Alice", service.update(99, 7, update)?.firstName)
+        assertThrows<ParamErrorException> { service.update(99, 7, update.copy(username = "another@legacy")) }
+        assertEquals("alice@legacy", customer.username)
+        assertEquals("alice", service.update(99, 7, update.copy(username = "alice"))?.username)
     }
 
     @Test
@@ -233,7 +260,7 @@ class AdminUserServiceImplTest {
     @Test
     fun `inactive users cannot be enabled`() {
         `when`(userRepository.existsByUsername("alice")).thenReturn(false)
-        `when`(userRepository.existsByEmail("[REDACTED]")).thenReturn(false)
+        `when`(userRepository.existsByNormalizedEmail("[REDACTED]")).thenReturn(false)
 
         assertThrows<ParamErrorException> {
             service.create(

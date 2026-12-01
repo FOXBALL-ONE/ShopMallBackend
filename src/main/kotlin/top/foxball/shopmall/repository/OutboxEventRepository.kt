@@ -9,7 +9,11 @@ import org.springframework.data.jpa.repository.Modifying
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
 import top.foxball.shopmall.entity.jdbc.OutboxEvent
+import top.foxball.shopmall.service.OutboxMailReview
 import java.time.Instant
+
+internal const val PAYMENT_TASK_QUERY_SCOPE = "((e.aggregateType = 'ORDER' and e.eventType in :orderEventTypes) " +
+    "or (e.aggregateType = 'PAYMENT' and e.eventType = 'STRIPE_WEBHOOK') or ${OutboxMailReview.SHIPMENT_TASK_QUERY})"
 
 interface PaymentTaskStatusCount {
     val status: OutboxEvent.Status
@@ -28,6 +32,16 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         aggregateId: Long,
         eventType: String,
     ): OutboxEvent?
+
+    @Query(
+        "select e.id from OutboxEvent e where ${OutboxMailReview.SHIPMENT_MAIL_QUERY} " +
+            "and ${OutboxMailReview.UNCERTAIN_QUERY} and e.aggregateId = :shipmentId and e.status in :statuses " +
+            "order by e.id desc",
+    )
+    fun findShipmentMailReviewTaskIds(
+        @Param("shipmentId") shipmentId: Long,
+        @Param("statuses") statuses: Collection<OutboxEvent.Status>,
+    ): List<Long>
 
     fun findAllByAggregateTypeAndAggregateIdAndEventType(
         aggregateType: String,
@@ -51,6 +65,28 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         @Param("payloadPrefix") payloadPrefix: String,
     ): OutboxEvent?
 
+    @Query(
+        "select e from OutboxEvent e where e.aggregateType = 'SUPPORT_TICKET' and e.aggregateId = :actorId " +
+            "and e.eventType = 'SUPPORT_TICKET_REQUEST_COMMITTED' and e.status = :status " +
+            "and e.acknowledgedAt > :after and locate(:payloadPrefix, e.payload) = 1",
+    )
+    fun findCommittedSupportTicketRequest(
+        @Param("actorId") actorId: Long,
+        @Param("status") status: OutboxEvent.Status,
+        @Param("after") after: Instant,
+        @Param("payloadPrefix") payloadPrefix: String,
+    ): OutboxEvent?
+
+    @Modifying
+    @Query(
+        "delete from OutboxEvent e where e.aggregateType = 'SUPPORT_TICKET' " +
+            "and e.eventType = 'SUPPORT_TICKET_REQUEST_COMMITTED' and e.status = :status and e.acknowledgedAt <= :before",
+    )
+    fun deleteExpiredSupportTicketRequests(
+        @Param("status") status: OutboxEvent.Status,
+        @Param("before") before: Instant,
+    ): Int
+
     fun existsByAggregateTypeAndAggregateIdAndEventTypeAndStatus(
         aggregateType: String,
         aggregateId: Long,
@@ -65,11 +101,12 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
     fun findRefundConfirmationPayloads(@Param("orderId") orderId: Long): List<String>
 
     @Query(
-        "select e from OutboxEvent e where " +
-            "((e.aggregateType = 'ORDER' and e.eventType in :orderEventTypes) " +
-            "or (e.aggregateType = 'PAYMENT' and e.eventType = 'STRIPE_WEBHOOK')) " +
+        "select e from OutboxEvent e where $PAYMENT_TASK_QUERY_SCOPE " +
             "and e.status in :statuses " +
-            "and (:orderId is null or (e.aggregateType = 'ORDER' and e.aggregateId = :orderId)) " +
+            "and (:taskId is null or e.id = :taskId) " +
+            "and (:orderId is null or (e.aggregateType = 'ORDER' and e.aggregateId = :orderId) " +
+            "or (e.aggregateType = 'SHIPMENT' and exists " +
+            "(select 1 from Shipment s where s.id = e.aggregateId and s.orderId = :orderId))) " +
             "order by e.createdAt desc, e.id desc",
     )
     fun findPaymentTasks(
@@ -77,6 +114,7 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         @Param("statuses") statuses: Collection<OutboxEvent.Status>,
         pageable: Pageable,
         @Param("orderId") orderId: Long? = null,
+        @Param("taskId") taskId: Long? = null,
     ): Page<OutboxEvent>
 
     fun countByAggregateTypeAndEventTypeAndStatusIn(
@@ -87,9 +125,7 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
 
     @Query(
         "select e.status as status, count(e) as count, min(e.createdAt) as oldestCreatedAt " +
-            "from OutboxEvent e where " +
-            "(e.aggregateType = 'ORDER' and e.eventType in :orderEventTypes) " +
-            "or (e.aggregateType = 'PAYMENT' and e.eventType = 'STRIPE_WEBHOOK') " +
+            "from OutboxEvent e where $PAYMENT_TASK_QUERY_SCOPE " +
             "group by e.status",
     )
     fun summarizePaymentTasks(
@@ -110,8 +146,13 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
             select * from domain_outbox
             where (status = 'PENDING' and (next_attempt_at is null or next_attempt_at <= :now))
                or (status = 'SENT' and (
-                    (substring(last_error_code, 1, 13) = 'OUTBOX_LEASE:' and next_attempt_at <= :now)
+                    ((substring(last_error_code, 1, 13) = 'OUTBOX_LEASE:'
+                        or substring(last_error_code, 1, 12) in
+                            ('${OutboxMailReview.PREPARATION_PREFIX}', '${OutboxMailReview.ATTEMPT_PREFIX}'))
+                        and next_attempt_at <= :now)
                     or (coalesce(substring(last_error_code, 1, 13), '') <> 'OUTBOX_LEASE:'
+                        and coalesce(substring(last_error_code, 1, 12), '') not in
+                            ('${OutboxMailReview.PREPARATION_PREFIX}', '${OutboxMailReview.ATTEMPT_PREFIX}')
                         and next_attempt_at <= :sentBefore)
                ))
             order by created_at, id
@@ -130,7 +171,9 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         """
         delete from OutboxEvent e
         where e.status = :status
-          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED', 'STOCK_ADJUSTMENT_COMMITTED', 'ORDER_STOCK_MOVEMENT')
+          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED', 'REFUND_REQUESTED_NOTICE', 'STOCK_ADJUSTMENT_COMMITTED', 'ORDER_STOCK_MOVEMENT')
+          and not (e.aggregateType = 'SUPPORT_TICKET' and e.eventType = 'SUPPORT_TICKET_REQUEST_COMMITTED')
+          and (e.lastErrorCode is null or e.lastErrorCode <> '${OutboxMailReview.CLOSED_ERROR}')
           and e.acknowledgedAt is not null and e.acknowledgedAt < :before
           and not exists (
               select 1 from OrderEntity o

@@ -5,10 +5,11 @@ import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
+import org.springframework.data.domain.PageRequest
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
+import top.foxball.shopmall.handler.ParamErrorException
 import org.springframework.security.core.annotation.AuthenticationPrincipal
-import org.springframework.validation.annotation.Validated
 import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
@@ -27,7 +28,6 @@ import java.time.LocalDateTime
 /**
  * @folder 商品/评价
  */
-@Validated
 @RestController
 class CustomerReviewController(
     private val customerReviewService: CustomerReviewService,
@@ -37,10 +37,14 @@ class CustomerReviewController(
     /**
      * @api 获取商品公开评价列表
      * @param productId 商品 ID
+     * @param page 页码，从 1 开始
+     * @param size 每页条数，最多 100 条
      */
-    @GetMapping("/api/products/{productId}/reviews")
+    @GetMapping("/api/products/{product_id}/reviews")
     fun getPublishedReviews(
-        @PathVariable("productId") productId: Long,
+        @PathVariable("product_id") productId: Long,
+        @RequestParam("page", defaultValue = "1") @Min(1) page: Int,
+        @RequestParam("size", defaultValue = "24") @Min(1) @Max(100) size: Int,
     ): ResponseEntity<Response> {
         data class ReviewData(
             val id: Long,
@@ -62,9 +66,22 @@ class CustomerReviewController(
             val updatedAt: LocalDateTime?,
         )
 
-        data class Response(val list: List<ReviewData>)
+        data class Pagination(
+            val page: Int,
+            val size: Int,
+            @param:JsonProperty("total_items")
+            val totalItems: Long,
+            @param:JsonProperty("total_pages")
+            val totalPages: Int,
+        )
 
-        val list = customerReviewService.listPublishedByProduct(productId).map {
+        data class Response(val list: List<ReviewData>, val pagination: Pagination)
+
+        if ((page - 1L) * size > Int.MAX_VALUE) {
+            throw ParamErrorException("当前 size 下 page 不得超过 ${Int.MAX_VALUE / size + 1L}")
+        }
+        val reviews = customerReviewService.pagePublishedByProduct(productId, PageRequest.of(page - 1, size))
+        val list = reviews.content.map {
             ReviewData(
                 id = requireNotNull(it.id),
                 productId = requireNotNull(it.product?.id),
@@ -79,7 +96,7 @@ class CustomerReviewController(
                 updatedAt = it.updatedAt,
             )
         }
-        val rs = Response(list)
+        val rs = Response(list, Pagination(page, size, reviews.totalElements, reviews.totalPages))
         return builder.ok().data(rs).build()
     }
 

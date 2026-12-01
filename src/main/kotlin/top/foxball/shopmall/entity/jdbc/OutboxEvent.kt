@@ -68,7 +68,7 @@ class OutboxEvent(
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Instant? = null,
 
-    /** 固定的安全错误码，不保存异常消息、请求负载或凭据。 */
+    /** 安全错误码或当前 Stream 投递标记；不保存异常消息、请求负载或凭据。 */
     @Column(name = "last_error_code", length = 64)
     var lastErrorCode: String? = null,
 

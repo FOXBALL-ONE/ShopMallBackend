@@ -149,3 +149,7 @@ class Shipment(
     @Column(nullable = false)
     var version: Long = 0,
 )
+
+/** 保留已登记的外部面单证据，即使对应承运商当前停用。 */
+internal fun Shipment.hasRemoteLabelEvidence(): Boolean =
+    carrierCode != CarrierCode.MANUAL && !trackingNo.isNullOrBlank()

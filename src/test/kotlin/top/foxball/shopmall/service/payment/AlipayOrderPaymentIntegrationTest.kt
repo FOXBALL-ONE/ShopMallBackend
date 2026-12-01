@@ -34,6 +34,9 @@ import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.entity.jdbc.Role
+import top.foxball.shopmall.entity.jdbc.User
+import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.logistics.CarrierRegistry
@@ -42,7 +45,10 @@ import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
+import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.DomainEventPublisher
+import top.foxball.shopmall.service.OrderStockMovement
 import top.foxball.shopmall.service.impl.AlipayOrderPaymentService
 import top.foxball.shopmall.service.impl.AlipayOrderPaymentService.UnpaidChannelResult
 import top.foxball.shopmall.service.impl.PaymentInventoryService
@@ -78,6 +84,7 @@ import tools.jackson.databind.json.JsonMapper
 @ActiveProfiles("test")
 @Import(
     AlipayOrderPaymentService::class,
+    AdminAccessService::class,
     PaymentInventoryService::class,
     DomainEventPublisher::class,
     AlipayOrderPaymentIntegrationTest.Configuration::class,
@@ -89,6 +96,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
     private val variants: ProductVariantRepository,
     private val outbox: OutboxEventRepository,
     private val items: OrderItemRepository,
+    private val users: UserRepository,
     private val entityManager: EntityManager,
     transactionManager: PlatformTransactionManager,
 ) {
@@ -179,7 +187,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         val sign = verifySignedForms()
         val fields = notification(order) - setOf("sign", "sign_type")
         `when`(gateway.query(order.orderNo)).thenReturn(null)
-        payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
+        payments.confirmExpiredUnpaid(adminId(), order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
 
         val closed = sign(fields + mapOf(
             "notify_id" to "${order.orderNo}-closed",
@@ -529,15 +537,16 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
 
     @Test
     fun `operator can close a channel verified unpaid closed trade and retain the evidence once`() {
+        val adminId = adminId()
         val order = order(expired = true)
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
         `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_CLOSED"))
         assertFalse(payments.cancelUnpaid(orderId, "PAYMENT_TIMEOUT", timeout = true))
 
-        val cancelled = payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
+        val cancelled = payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
         assertFailsWith<OrderStatusException> {
-            payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
+            payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
         }
 
         assertEquals(OrderStatus.CANCELLED, cancelled.status)
@@ -548,9 +557,40 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertEquals(6, variants.findById(variantId).orElseThrow().warehouseVolume)
         val cancellations = outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "CANCELLED")
         val audit = JsonMapper().readTree(cancellations.single().payload)
-        assertEquals(99L, audit.path("adminId").asLong())
+        assertEquals(adminId, audit.path("adminId").asLong())
         assertEquals("CLOSED_UNPAID", audit.path("alipayChannelResult").asString())
         assertEquals(CLOSED_EVIDENCE, audit.path("alipayVerificationReason").asString())
+    }
+
+    @Test
+    fun `operator closure requires current administrator role after the channel query`() {
+        val adminId = adminId()
+        val order = order(expired = true)
+        val orderId = requireNotNull(order.id)
+        val variantId = stockFor(order)
+        `when`(gateway.query(order.orderNo)).thenAnswer {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+            transactions.executeWithoutResult { requireNotNull(users.findByIdForUpdate(adminId)).role = Role.CUSTOMER }
+            trade(order, "TRADE_CLOSED")
+        }
+
+        assertFailsWith<ForbiddenException> {
+            payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
+        }
+
+        val current = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderStatus.PENDING_PAYMENT, current.status)
+        assertEquals(OrderPaymentStatus.PENDING_PAYMENT, current.paymentStatus)
+        assertEquals(order.paymentRevision, current.paymentRevision)
+        assertNull(current.alipayClosedObservedAt)
+        assertNull(current.cancelledAt)
+        assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+        for (eventType in listOf("CANCELLED", "TIMEOUT")) {
+            assertTrue(outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, eventType).isEmpty())
+        }
+        assertTrue(outbox.findAllByAggregateTypeAndAggregateIdAndEventType(
+            OrderStockMovement.AGGREGATE_TYPE, variantId, OrderStockMovement.EVENT_TYPE,
+        ).isEmpty())
     }
 
     @Test
@@ -559,7 +599,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
         `when`(gateway.query(order.orderNo)).thenReturn(null, trade(order, "TRADE_SUCCESS"))
-        payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
+        payments.confirmExpiredUnpaid(adminId(), order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
         assertTrue(orders.findPaymentRecoveryIds(0, PageRequest.of(0, 100)).contains(orderId))
 
         payments.reconcile(orderId)
@@ -587,7 +627,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
         `when`(gateway.query(order.orderNo)).thenReturn(null)
-        payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
+        payments.confirmExpiredUnpaid(adminId(), order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
         transactions.executeWithoutResult {
             val current = requireNotNull(orders.lockById(orderId))
             val cancelledAt = START.minus(Duration.ofDays(8))
@@ -608,6 +648,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
 
     @Test
     fun `operator closure rejects existing payment evidence mismatches and unverifiable results`() {
+        val adminId = adminId()
         val order = order(expired = true)
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
@@ -617,11 +658,11 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
             .thenThrow(AlipayGatewayException("Unverified response"))
 
         assertFailsWith<ParamErrorException> {
-            payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, "  ")
+            payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, "  ")
         }
         repeat(4) {
             assertFailsWith<OrderStatusException> {
-                payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
+                payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
             }
         }
         assertEquals(OrderStatus.PENDING_PAYMENT, orders.findStatusById(orderId))
@@ -631,6 +672,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
 
     @Test
     fun `operator confirmation retains closed trade funds evidence across a later incomplete query`() {
+        val adminId = adminId()
         val order = order(expired = true)
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
@@ -639,7 +681,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
 
         repeat(2) {
             assertFailsWith<OrderStatusException> {
-                payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
+                payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.CLOSED_UNPAID, CLOSED_EVIDENCE)
             }
         }
 
@@ -654,6 +696,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
 
     @Test
     fun `operator closure locks again and rejects a payment notice received during the channel query`() {
+        val adminId = adminId()
         val order = order(expired = true)
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
@@ -671,7 +714,7 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         Executors.newSingleThreadExecutor().use { executor ->
             val confirmation = executor.submit<OrderStatusException> {
                 assertFailsWith<OrderStatusException> {
-                    payments.confirmExpiredUnpaid(99, order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
+                    payments.confirmExpiredUnpaid(adminId, order.orderNo, UnpaidChannelResult.TRADE_NOT_EXIST, ABSENCE_EVIDENCE)
                 }
             }
             try {
@@ -966,6 +1009,13 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         payments.reconcileRefund(orderId, attempt)
         assertEquals(OrderPaymentStatus.REFUNDED, orders.findById(orderId).orElseThrow().paymentStatus)
         verify(gateway, never()).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
+    }
+
+    private fun adminId(): Long {
+        val name = "alipay-${UUID.randomUUID().toString().take(16)}"
+        return requireNotNull(users.saveAndFlush(
+            User(username = name, email = "$name@example.invalid", password = "fixture", role = Role.ADMIN),
+        ).id)
     }
 
     private fun order(expired: Boolean = false): OrderEntity {

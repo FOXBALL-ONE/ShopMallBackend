@@ -11,6 +11,7 @@ import org.springframework.data.repository.query.Param
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.service.PaymentTaskScope
 import java.time.Instant
 import java.time.LocalDateTime
 
@@ -48,7 +49,9 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
     @Query(
         "select o.id from OrderEntity o where o.id > :after and " +
             "(o.paymentStatus in ('PROCESSING', 'REFUNDING') or o.alipayNoticePendingAt is not null " +
-            "or (o.paymentCancellationPending = true and (coalesce(o.paymentProvider, 'stripe') <> 'alipay' or o.paymentStatus <> 'REFUND_FAILED')) " +
+            "or (o.paymentCancellationPending = true and o.paymentStatus <> 'REFUND_FAILED') " +
+            "or (o.paymentStatus = 'REFUND_FAILED' and coalesce(o.paymentProvider, 'stripe') = 'stripe' " +
+            "and (o.paymentIntentId is not null or o.stripeCheckoutSessionId is not null)) " +
             "or (o.status = 'PENDING_PAYMENT' and (o.stripeCheckoutSessionId is not null or o.alipayStartedAt is not null))) " +
             "order by o.id",
     )
@@ -98,15 +101,8 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
         @Param("customerId") customerId: Long,
     ): OrderEntity?
 
-    @Query(
-        "select o from OrderEntity o where o.customerId = :customerId and o.status <> :excludedStatus " +
-            "order by o.createdAt desc",
-    )
-    fun findByCustomerIdOrderByCreatedAtDesc(
-        @Param("customerId") customerId: Long,
-        pageable: Pageable,
-        @Param("excludedStatus") excludedStatus: OrderStatus = OrderStatus.DELETED,
-    ): Page<OrderEntity>
+    @Query("select max(o.createdAt) from OrderEntity o where o.customerId = :customerId")
+    fun findLatestCreationTime(@Param("customerId") customerId: Long): Instant?
 
     @Query(
         value = "select o from OrderEntity o where $CUSTOMER_HISTORY_FILTER order by o.createdAt desc, o.id desc",
@@ -130,6 +126,9 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
         @Param("fulfillmentPending") fulfillmentPending: Boolean = false,
     ): Page<OrderEntity>
 
+    @Query("select count(o) from OrderEntity o where $PENDING_FULFILLMENT")
+    fun countFulfillmentPending(): Long
+
     @Query("select o.id from OrderEntity o where o.id in :orderIds and $PENDING_FULFILLMENT")
     fun findFulfillmentPendingIds(@Param("orderIds") orderIds: Collection<Long>): List<Long>
 
@@ -141,6 +140,24 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
 
     @Query("select distinct t.order.id from SupportTicket t where t.order.id in :orderIds")
     fun findIdsWithSupportTickets(@Param("orderIds") orderIds: Collection<Long>): List<Long>
+
+    @Query(
+        "select distinct e.aggregateId from OutboxEvent e where e.aggregateType = 'ORDER' " +
+            "and e.aggregateId in :orderIds and e.status <> 'ACKNOWLEDGED' " +
+            "and e.eventType in ('PAID', 'REFUND_REQUESTED_NOTICE', 'REFUND_CONFIRMED')",
+    )
+    fun findIdsWithUnclosedOrderMail(@Param("orderIds") orderIds: Collection<Long>): List<Long>
+
+    /** 人工结案同时登记确认状态、操作时间和操作员。旧版的投递确认仍需保留。 */
+    @Query(
+        "select distinct e.aggregateId from OutboxEvent e " +
+            "where e.aggregateType = 'ORDER' and e.eventType = :eventType and e.aggregateId in :orderIds " +
+            "and (e.status <> 'ACKNOWLEDGED' or ${PaymentTaskScope.MISSING_INVENTORY_RESOLUTION})",
+    )
+    fun findIdsWithOpenInventoryReviews(
+        @Param("orderIds") orderIds: Collection<Long>,
+        @Param("eventType") eventType: String,
+    ): List<Long>
 
     fun findByPaymentIntentId(paymentIntentId: String): OrderEntity?
 

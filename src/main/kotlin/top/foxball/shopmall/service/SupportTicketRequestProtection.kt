@@ -3,23 +3,33 @@ package top.foxball.shopmall.service
 import org.slf4j.LoggerFactory
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.script.DefaultRedisScript
+import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.support.TransactionSynchronization
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.multipart.MultipartFile
 import top.foxball.shopmall.config.SupportTicketProperties
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
 import top.foxball.shopmall.handler.IdempotencyConflictException
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.SupportTicketAttachmentLimitException
 import top.foxball.shopmall.handler.SupportTicketRateLimitException
 import top.foxball.shopmall.handler.SupportTicketRequestInProgressException
+import top.foxball.shopmall.handler.SupportTicketResultUnknownException
 import top.foxball.shopmall.handler.SupportTicketUnsafeAttachmentException
+import top.foxball.shopmall.handler.TokenInvalidException
 import top.foxball.shopmall.repository.SupportTicketMessageAttachmentRepository
+import top.foxball.shopmall.repository.OutboxEventRepository
+import top.foxball.shopmall.repository.UserRepository
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.time.Clock
 import java.util.HexFormat
+import java.util.UUID
 
 /** 工单请求的限流、幂等、附件配额和基础文件安全检查。 */
 @Component
@@ -27,6 +37,9 @@ class SupportTicketRequestProtection(
     private val redis: StringRedisTemplate,
     private val properties: SupportTicketProperties,
     private val attachmentRepository: SupportTicketMessageAttachmentRepository,
+    private val outboxRepository: OutboxEventRepository,
+    private val userRepository: UserRepository,
+    private val clock: Clock,
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
@@ -37,10 +50,16 @@ class SupportTicketRequestProtection(
     }
 
     class Token internal constructor(
-        internal val redisKey: String,
-        internal val pendingValue: String,
-        internal val completedPrefix: String,
-    )
+        operation: String,
+        internal val actorId: Long,
+        keyHash: String,
+        internal val fingerprint: String,
+    ) {
+        internal val redisKey = "support-ticket:idempotency:$operation:$actorId:$keyHash"
+        internal val pendingValue = "$PENDING_PREFIX$fingerprint:${UUID.randomUUID()}"
+        internal val completedPrefix = "$COMPLETED_PREFIX$fingerprint:"
+        internal val receiptPrefix = "$operation:$keyHash:"
+    }
 
     /** 校验客户端幂等键，避免空白键和不可控 Redis key。 */
     fun normalizeIdempotencyKey(value: String): String {
@@ -126,26 +145,73 @@ class SupportTicketRequestProtection(
         return HexFormat.of().formatHex(requestDigest.digest())
     }
 
+    @Transactional(propagation = Propagation.MANDATORY)
     fun acquire(
         operation: String,
         actorId: Long,
         clientKey: String,
         fingerprint: String,
+        replayOnly: Boolean = false,
     ): Acquisition {
-        val redisKey = "support-ticket:idempotency:$operation:$actorId:${sha256(clientKey)}"
-        val pendingValue = "$PENDING_PREFIX$fingerprint"
-        val completedPrefix = "$COMPLETED_PREFIX$fingerprint:"
+        val token = Token(operation, actorId, sha256(clientKey), fingerprint)
+        // The owner-tagged protocol takes this lock before reserving Redis and commits the receipt
+        // with the business write. The lock therefore lets a retry see any committed result.
+        userRepository.findByIdForUpdate(actorId) ?: throw TokenInvalidException()
+        val committed = outboxRepository.findCommittedSupportTicketRequest(
+            actorId,
+            OutboxEvent.Status.ACKNOWLEDGED,
+            clock.instant().minusSeconds(properties.idempotencyTtlSeconds),
+            token.receiptPrefix,
+        )
+        if (committed != null) {
+            val resultPrefix = "${token.receiptPrefix}$fingerprint:"
+            if (!committed.payload.startsWith(resultPrefix)) throw IdempotencyConflictException()
+            val id = committed.payload.removePrefix(resultPrefix).toLongOrNull()
+                ?: throw IdempotencyConflictException("工单幂等记录无效，请更换 Idempotency-Key")
+            return Acquisition.Completed(id)
+        }
+
+        if (replayOnly) {
+            // The original request may predate transactional receipts or both retention windows.
+            // A replay may return a positive result, but cannot acquire a new reservation.
+            val cached = redis.opsForValue().get(token.redisKey) ?: throw SupportTicketResultUnknownException()
+            if (cached.startsWith(token.completedPrefix)) {
+                val resultId = cached.removePrefix(token.completedPrefix).toLongOrNull()
+                    ?: throw SupportTicketResultUnknownException()
+                return Acquisition.Completed(resultId)
+            }
+            if (cached == "$PENDING_PREFIX$fingerprint" || cached.startsWith("$PENDING_PREFIX$fingerprint:")) {
+                return Acquisition.Pending
+            }
+            throw IdempotencyConflictException()
+        }
+
         val result = redis.execute(
             acquireScript,
-            listOf(redisKey),
-            pendingValue,
-            completedPrefix,
+            listOf(token.redisKey),
+            token.pendingValue,
+            token.completedPrefix,
             properties.idempotencyTtlSeconds.toString(),
         ) ?: throw SupportTicketRequestInProgressException("无法确认工单请求状态，请稍后重试")
         return when {
-            result == ACQUIRED -> Acquisition.Acquired(Token(redisKey, pendingValue, completedPrefix))
-            result == PENDING -> Acquisition.Pending
+            result == ACQUIRED -> Acquisition.Acquired(token)
+            // The legacy P:<fingerprint> format predates transactional receipts. Only some legacy
+            // write paths took this lock, and a missing receipt cannot prove that they rolled back.
+            result == LEGACY_PENDING -> Acquisition.Pending
             result == CONFLICT -> throw IdempotencyConflictException()
+            result.startsWith(OWNED_PENDING_RESULT_PREFIX) -> {
+                val previousOwner = result.removePrefix(OWNED_PENDING_RESULT_PREFIX)
+                if (!RESERVATION_OWNER_PATTERN.matches(previousOwner)) return Acquisition.Pending
+                val previousValue = "$PENDING_PREFIX$fingerprint:$previousOwner"
+                val reserved = redis.execute(
+                    replaceReservationScript,
+                    listOf(token.redisKey),
+                    previousValue,
+                    token.pendingValue,
+                    properties.idempotencyTtlSeconds.toString(),
+                )
+                if (reserved == 1L) Acquisition.Acquired(token) else Acquisition.Pending
+            }
             result.startsWith(COMPLETED_RESULT_PREFIX) -> {
                 val resultId = result.removePrefix(COMPLETED_RESULT_PREFIX).toLongOrNull()
                     ?: throw IdempotencyConflictException("工单幂等记录无效，请更换 Idempotency-Key")
@@ -155,17 +221,36 @@ class SupportTicketRequestProtection(
         }
     }
 
-    /** 成功结果只在数据库事务提交后写入 Redis；事务回滚时释放占用。 */
+    /** 与工单写入一起提交完成结果，提交后同步 Redis；事务回滚时释放 Redis 占用。 */
+    @Transactional(propagation = Propagation.MANDATORY)
     fun completeAfterCommit(token: Token, resultId: Long) {
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            completeNow(token, resultId)
-            return
-        }
+        outboxRepository.save(
+            OutboxEvent(
+                aggregateType = "SUPPORT_TICKET",
+                aggregateId = token.actorId,
+                eventType = "SUPPORT_TICKET_REQUEST_COMMITTED",
+                payload = "${token.receiptPrefix}${token.fingerprint}:$resultId",
+                status = OutboxEvent.Status.ACKNOWLEDGED,
+                acknowledgedAt = clock.instant(),
+            ),
+        )
         TransactionSynchronizationManager.registerSynchronization(
             object : TransactionSynchronization {
                 override fun afterCommit() {
-                    runCatching { completeNow(token, resultId) }
-                        .onFailure { log.error("Failed to complete support ticket idempotency record", it) }
+                    try {
+                        val completed = redis.execute(
+                            replaceReservationScript,
+                            listOf(token.redisKey),
+                            token.pendingValue,
+                            "${token.completedPrefix}$resultId",
+                            properties.idempotencyTtlSeconds.toString(),
+                        )
+                        if (completed != 1L) {
+                            log.warn("Redis did not complete the reservation for committed support ticket result {}", resultId)
+                        }
+                    } catch (ex: Exception) {
+                        log.warn("Unable to cache committed support ticket result {} in Redis", resultId, ex)
+                    }
                 }
 
                 override fun afterCompletion(status: Int) {
@@ -175,6 +260,15 @@ class SupportTicketRequestProtection(
                     }
                 }
             },
+        )
+    }
+
+    @Transactional
+    @Scheduled(fixedDelayString = "\${shopmall.support-ticket.idempotency-cleanup-delay-ms:900000}")
+    fun cleanExpiredReceipts() {
+        outboxRepository.deleteExpiredSupportTicketRequests(
+            OutboxEvent.Status.ACKNOWLEDGED,
+            clock.instant().minusSeconds(properties.idempotencyTtlSeconds),
         )
     }
 
@@ -246,16 +340,6 @@ class SupportTicketRequestProtection(
     private fun exceedsLimit(current: Long, added: Long, limit: Long): Boolean =
         added > limit || current > limit - added
 
-    private fun completeNow(token: Token, resultId: Long) {
-        redis.execute(
-            completeScript,
-            listOf(token.redisKey),
-            token.pendingValue,
-            "${token.completedPrefix}$resultId",
-            properties.idempotencyTtlSeconds.toString(),
-        )
-    }
-
     private fun requireRateAllowed(key: String, limit: Int, windowSeconds: Long, message: String) {
         val retryAfter = redis.execute(
             rateLimitScript,
@@ -320,7 +404,9 @@ class SupportTicketRequestProtection(
         const val COMPLETED_PREFIX = "D:"
         const val COMPLETED_RESULT_PREFIX = "D:"
         const val ACQUIRED = "A"
-        const val PENDING = "P"
+        const val LEGACY_PENDING = "P"
+        const val OWNED_PENDING_RESULT_PREFIX = "P:"
+        val RESERVATION_OWNER_PATTERN = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         const val CONFLICT = "C"
         val FIELD_SEPARATOR = byteArrayOf(0)
         val NULL_FIELD_MARKER = byteArrayOf(0x7f)
@@ -347,8 +433,15 @@ class SupportTicketRequestProtection(
                     if inserted then return '$ACQUIRED' end
                     current = redis.call('GET', KEYS[1])
                 end
-                if current == ARGV[1] then return '$PENDING' end
-                if string.sub(current, 1, string.len(ARGV[2])) == ARGV[2] then
+                local legacyPending = string.sub(ARGV[1], 1, string.len(ARGV[2]) - 1)
+                local pendingPrefix = legacyPending .. ':'
+                if current == legacyPending then
+                    return '$LEGACY_PENDING'
+                end
+                if current and string.sub(current, 1, string.len(pendingPrefix)) == pendingPrefix then
+                    return '$OWNED_PENDING_RESULT_PREFIX' .. string.sub(current, string.len(pendingPrefix) + 1)
+                end
+                if current and string.sub(current, 1, string.len(ARGV[2])) == ARGV[2] then
                     return '$COMPLETED_RESULT_PREFIX' .. string.sub(current, string.len(ARGV[2]) + 1)
                 end
                 return '$CONFLICT'
@@ -356,7 +449,8 @@ class SupportTicketRequestProtection(
             String::class.java,
         )
 
-        val completeScript = DefaultRedisScript(
+        // Both orphan recovery and committed-result caching compare the entire owner-tagged value.
+        val replaceReservationScript = DefaultRedisScript(
             """
                 if redis.call('GET', KEYS[1]) == ARGV[1] then
                     redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
@@ -366,6 +460,7 @@ class SupportTicketRequestProtection(
             """.trimIndent(),
             Long::class.java,
         )
+
 
         val releaseScript = DefaultRedisScript(
             """

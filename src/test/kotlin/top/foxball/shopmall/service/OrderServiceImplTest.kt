@@ -11,8 +11,6 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.verifyNoMoreInteractions
 import org.mockito.Mockito.`when`
-import org.springframework.data.domain.PageImpl
-import org.springframework.data.domain.PageRequest
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import tools.jackson.databind.ObjectMapper
 import top.foxball.shopmall.config.OrderProperties
@@ -126,8 +124,7 @@ class OrderServiceImplTest {
         `when`(orderIdempotencyKeyService.isValidFor(5, "request-1")).thenReturn(true)
         `when`(orderIdempotencyKeyService.consume(5, "request-1")).thenReturn(true)
         `when`(userRepository.findByIdForUpdate(5)).thenReturn(customer)
-        `when`(orderRepository.findByCustomerIdOrderByCreatedAtDesc(5, PageRequest.of(0, 1)))
-            .thenReturn(PageImpl(emptyList(), PageRequest.of(0, 1), 0))
+        `when`(orderRepository.findLatestCreationTime(5)).thenReturn(null)
         `when`(variantRepository.findProductIdsByVariantIds(listOf(10L, 20L))).thenReturn(listOf(100L, 200L))
         `when`(productRepository.findAllByIdForUpdate(listOf(100L, 200L)))
             .thenReturn(listOf(requireNotNull(firstVariant.product), requireNotNull(secondVariant.product)))

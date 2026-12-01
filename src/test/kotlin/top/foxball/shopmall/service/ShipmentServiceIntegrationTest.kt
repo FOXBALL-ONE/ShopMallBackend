@@ -1,8 +1,10 @@
 package top.foxball.shopmall.service
 
+import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.eq
@@ -59,6 +61,7 @@ import top.foxball.shopmall.logistics.TrackingEvent
 import top.foxball.shopmall.repository.LogisticsIdempotencyRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.PaymentTaskReplayAuditRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
@@ -68,7 +71,7 @@ import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.PaymentInventoryService
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
-import top.foxball.shopmall.service.impl.ShipmentOutboxMarkers
+import top.foxball.shopmall.service.impl.OutboxDeliveryMarkers
 import top.foxball.shopmall.service.payMent.stripe.STRIPE_CHARGEBACK_LOST
 import java.math.BigDecimal
 import java.time.Instant
@@ -112,6 +115,9 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
     private val paymentInventory: PaymentInventoryService,
     private val logisticsProperties: LogisticsProperties,
     private val jdbcTemplate: JdbcTemplate,
+    private val shipmentRecovery: ShipmentRecoveryService,
+    private val replayAudits: PaymentTaskReplayAuditRepository,
+    private val entityManager: EntityManager,
     transactionManager: PlatformTransactionManager,
 ) {
     private val transactions = TransactionTemplate(transactionManager)
@@ -121,6 +127,75 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
 
     @MockitoSpyBean
     private lateinit var carrierRegistry: CarrierRegistry
+
+    @Test
+    fun `building and reloading a shipment preserves the full long order line snapshot`() {
+        val snapshot = """{"name":"Winter coat","attributes":{"material":"${"纤".repeat(750)}",
+            |"care":"${"c".repeat(750)}","description":"${"d".repeat(750)}"}}""".trimMargin()
+        val fixture = createFixture("long-snapshot", snapshot = snapshot)
+        assertTrue(snapshot.length > 2000)
+
+        val created = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-LONG-SNAPSHOT", listOf(fixture.orderItemId),
+            listOf(1), null, fixture.adminId, "create-long-snapshot",
+        )
+        assertEquals(snapshot, created.items.single().orderItemSnapshot)
+
+        entityManager.clear()
+        val reloaded = shipmentService.getAdmin(created.shipment.shipmentNo, fixture.adminId)
+        assertEquals(snapshot, reloaded.items.single().orderItemSnapshot)
+        val stored = jdbcTemplate.queryForObject(
+            "select order_item_snapshot from shipment_items where order_item_id = ?",
+            String::class.java,
+            fixture.orderItemId,
+        )
+        assertEquals("""{"snapshotSource":"order_item"}""", stored)
+    }
+
+    @ParameterizedTest
+    @EnumSource(OutboxEvent.Status::class, names = ["NEEDS_REPLAY", "DEAD"])
+    fun `failed dispatch notice is filterable and replays the original with an audit`(failureStatus: OutboxEvent.Status) {
+        val fixture = createFixture("notice-${failureStatus.name.lowercase().replace('_', '-')}")
+        val shipment = shipmentService.createShipment(
+            fixture.orderNo, CarrierCode.MANUAL, "TRACK-NOTICE-${failureStatus.name}", listOf(fixture.orderItemId),
+            listOf(1), null, fixture.adminId, "create-notice",
+        ).shipment
+        val shipmentId = requireNotNull(shipment.id)
+        stubTrackingInsert(shipmentId)
+        shipmentService.dispatchShipment(shipment.shipmentNo, null, fixture.adminId, "dispatch-notice")
+        val eventType = "SHIPMENT_DISPATCHED"
+        val published = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+            "SHIPMENT", shipmentId, eventType,
+        ).single()
+        val taskId = requireNotNull(published.id)
+        published.status = failureStatus
+        published.lastErrorCode = "NotificationUnavailable"
+        published.attempts = 8
+        outboxEventRepository.saveAndFlush(published)
+        val errors = AdminShipmentQuery(orderNo = fixture.orderNo, hasError = true)
+
+        assertEquals(listOf(shipmentId), shipmentService.listAdmin(fixture.adminId, errors).content.map { it.shipment.id })
+        val detail = shipmentRecovery.get(fixture.adminId, shipment.shipmentNo)
+        assertEquals(ShipmentRecoveryStatus(true, failureStatus, "NotificationUnavailable", eventType), detail)
+
+        val reason = "Mail transport recovered"
+        val replay = shipmentRecovery.retry(fixture.adminId, shipment.shipmentNo, reason)
+        assertEquals(ShipmentRecoveryStatus(false, OutboxEvent.Status.PENDING, null, eventType), replay)
+        entityManager.flush()
+        entityManager.clear()
+        val task = outboxEventRepository.findAllByAggregateTypeAndAggregateIdAndEventType(
+            "SHIPMENT", shipmentId, eventType,
+        ).single()
+        assertEquals(taskId, task.id)
+        assertEquals(0, task.attempts)
+        assertEquals(published.payload, task.payload)
+        assertTrue(shipmentService.listAdmin(fixture.adminId, errors).isEmpty)
+        val audit = replayAudits.findAll().single { it.taskId == taskId }
+        assertEquals(fixture.adminId, audit.operatorId)
+        assertEquals(reason, audit.reason)
+        assertEquals(failureStatus, audit.previousStatus)
+        assertEquals(8, audit.previousAttempts)
+    }
 
     @Test
     fun `dispute already received blocks manual dispatch until Stripe resolves it`() {
@@ -1408,7 +1483,7 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         val replacementTask = outboxEventRepository.saveAndFlush(
             OutboxEvent(
                 aggregateType = "SHIPMENT", aggregateId = shipmentId, eventType = labelType,
-                status = OutboxEvent.Status.SENT, lastErrorCode = "${ShipmentOutboxMarkers.LEASE_PREFIX}label-test",
+                status = OutboxEvent.Status.SENT, lastErrorCode = "${OutboxDeliveryMarkers.LEASE_PREFIX}label-test",
             ),
         )
         assertCurrentError(false)
@@ -1499,7 +1574,9 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
         assertEquals(1, shipmentItemRepository.releaseAllocatedByShipmentId(shipmentId, deletedAt, "SHIPMENT_DELETED"))
     }
 
-    private fun createFixture(suffix: String, variantId: Long = 10, productId: Long = 1, quantity: Int = 1): Fixture {
+    private fun createFixture(
+        suffix: String, variantId: Long = 10, productId: Long = 1, quantity: Int = 1, snapshot: String = "{}",
+    ): Fixture {
         val admin = userRepository.saveAndFlush(
             User(
                 email = "admin-$suffix@example.com",
@@ -1528,18 +1605,20 @@ class ShipmentServiceIntegrationTest @Autowired constructor(
             adminId = requireNotNull(admin.id),
             orderId = requireNotNull(order.id),
             orderNo = order.orderNo,
-            orderItemId = requireNotNull(saveOrderItem(order, variantId, productId, quantity).id),
+            orderItemId = requireNotNull(saveOrderItem(order, variantId, productId, quantity, snapshot).id),
         )
     }
 
-    private fun saveOrderItem(order: OrderEntity, variantId: Long, productId: Long = 1, quantity: Int = 1): OrderItem =
+    private fun saveOrderItem(
+        order: OrderEntity, variantId: Long, productId: Long = 1, quantity: Int = 1, snapshot: String = "{}",
+    ): OrderItem =
         orderItemRepository.saveAndFlush(
             OrderItem(
                 order = order,
                 productId = productId,
                 variantId = variantId,
                 sku = "SHIPMENT-TEST-$variantId",
-                productSnapshot = "{}",
+                productSnapshot = snapshot,
                 unitPrice = BigDecimal.TEN,
                 quantity = quantity,
                 lineTotal = BigDecimal.TEN.multiply(quantity.toBigDecimal()),

@@ -85,7 +85,7 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
             "and p.images is not empty and v.status = :variantStatus and v.warehouseVolume >= :minimumStock " +
             "and v.price > 0 and (:categoryId is null or p.category.id = :categoryId) " +
             "and (:productType is null or p.productType.code = :productType) " +
-            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId)) " +
+            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId and t.active = true)) " +
             "order by p.createdAt desc, p.updatedAt desc, p.id desc",
     )
     @EntityGraph(attributePaths = ["productType", "category"])
@@ -105,7 +105,7 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
             "and v.warehouseVolume >= :minimumStock and v.price > 0 " +
             "and (:categoryId is null or p.category.id = :categoryId) " +
             "and (:productType is null or p.productType.code = :productType) " +
-            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId)) " +
+            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId and t.active = true)) " +
             "order by p.createdAt desc, p.updatedAt desc, p.id desc",
     )
     @EntityGraph(attributePaths = ["productType", "category"])
@@ -127,7 +127,7 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
             "and sv.warehouseVolume >= :minimumStock and sv.price > 0) " +
             "and (:categoryId is null or p.category.id = :categoryId) " +
             "and (:productType is null or p.productType.code = :productType) " +
-            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId)) " +
+            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId and t.active = true)) " +
             "order by (select coalesce(sum(sv2.salesVolume), 0) from ProductVariant sv2 where sv2.product = p and sv2.status = :variantStatus) desc, " +
             "coalesce(p.score, -1.0) desc, p.createdAt desc, p.id desc",
     )
@@ -149,7 +149,7 @@ interface ProductRepository : JpaRepository<Product, Long>, JpaSpecificationExec
             "and sv.warehouseVolume >= :minimumStock and sv.price > 0) " +
             "and (:categoryId is null or p.category.id = :categoryId) " +
             "and (:productType is null or p.productType.code = :productType) " +
-            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId)) " +
+            "and (:tagId is null or exists (select t.id from p.tags t where t.id = :tagId and t.active = true)) " +
             "order by coalesce(p.score, -1.0) desc, " +
             "(select coalesce(sum(sv2.salesVolume), 0) from ProductVariant sv2 where sv2.product = p and sv2.status = :variantStatus) desc, " +
             "p.createdAt desc, p.id desc",

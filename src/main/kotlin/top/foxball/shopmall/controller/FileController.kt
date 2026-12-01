@@ -4,13 +4,11 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
 import jakarta.validation.constraints.Size
-import org.springframework.core.io.FileSystemResource
 import org.springframework.core.io.Resource
 import org.springframework.data.domain.PageRequest
-import org.springframework.http.ContentDisposition
 import org.springframework.http.HttpHeaders
-import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
+import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.Authentication
 import org.springframework.security.core.annotation.AuthenticationPrincipal
@@ -19,6 +17,7 @@ import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
+import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RequestPart
@@ -28,7 +27,6 @@ import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.service.FileService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
-import java.nio.charset.StandardCharsets
 import java.time.LocalDateTime
 import java.util.UUID
 
@@ -220,23 +218,13 @@ class FileController(
         @RequestParam("expires") expires: Long,
         @RequestParam("nonce") nonce: String,
         @RequestParam("signature") signature: String,
+        @RequestHeader(HttpHeaders.RANGE, required = false) range: String?,
     ): ResponseEntity<Resource> {
         if (scope != "public" && !scope.startsWith("user:")) {
             throw ResourceNotFoundException()
         }
         val downloadable = fileService.openSignedDownload(fileId, scope, expires, nonce, signature)
-        val contentType = downloadable.contentType
-            ?.let { runCatching { MediaType.parseMediaType(it) }.getOrNull() }
-            ?: MediaType.APPLICATION_OCTET_STREAM
-        val disposition = (if (contentType.type == "video") ContentDisposition.inline() else ContentDisposition.attachment())
-            .filename(downloadable.originalFilename, StandardCharsets.UTF_8)
-            .build()
-        return ResponseEntity.ok()
-            .contentType(contentType)
-            .contentLength(downloadable.sizeBytes)
-            .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
-            .header("X-Content-Type-Options", "nosniff")
-            .body(FileSystemResource(downloadable.path))
+        return downloadable.toDownloadResponse(range, inlineVideo = true)
     }
 
     /**
@@ -256,6 +244,7 @@ class FileController(
         @RequestParam("expires") expires: Long,
         @RequestParam("nonce") nonce: String,
         @RequestParam("signature") signature: String,
+        @RequestHeader(HttpHeaders.RANGE, required = false) range: String?,
     ): ResponseEntity<Resource> {
         if (!scope.startsWith("role:") && !scope.startsWith("order:")) throw ResourceNotFoundException()
         val downloadable = fileService.openSignedDownload(
@@ -267,18 +256,7 @@ class FileController(
             authenticatedUserId = userId,
             authenticatedAdmin = authentication.authorities.any { it.authority == "ROLE_ADMIN" },
         )
-        val contentType = downloadable.contentType
-            ?.let { runCatching { MediaType.parseMediaType(it) }.getOrNull() }
-            ?: MediaType.APPLICATION_OCTET_STREAM
-        val disposition = ContentDisposition.attachment()
-            .filename(downloadable.originalFilename, StandardCharsets.UTF_8)
-            .build()
-        return ResponseEntity.ok()
-            .contentType(contentType)
-            .contentLength(downloadable.sizeBytes)
-            .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
-            .header("X-Content-Type-Options", "nosniff")
-            .body(FileSystemResource(downloadable.path))
+        return downloadable.toDownloadResponse(range)
     }
 
     /**

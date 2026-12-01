@@ -17,6 +17,7 @@ import jakarta.persistence.Id
 import jakarta.persistence.Index
 import jakarta.persistence.JoinColumn
 import jakarta.persistence.OrderColumn
+import jakarta.persistence.PrePersist
 import jakarta.persistence.Table
 import jakarta.persistence.UniqueConstraint
 import jakarta.validation.Valid
@@ -28,12 +29,15 @@ import jakarta.validation.constraints.PastOrPresent
 import jakarta.validation.constraints.Pattern
 import jakarta.validation.constraints.Size
 import lombok.Data
-import org.hibernate.annotations.CreationTimestamp
+import org.hibernate.annotations.ColumnDefault
 import org.hibernate.annotations.DynamicUpdate
+import org.hibernate.annotations.JdbcTypeCode
 import org.hibernate.annotations.UpdateTimestamp
+import org.hibernate.type.SqlTypes
 import java.math.BigDecimal
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneOffset
 import java.util.UUID
 
 /**
@@ -42,7 +46,7 @@ import java.util.UUID
  * 面向海外独立小站：以邮箱为核心联系方式与通知通道，姓名按西方习惯拆分 [firstName]/[lastName]，
  * 电话存 E.164（含国家码）以适配国际拨号，并保留 [locale]/[currency] 用于多语言与多币种展示。
  *
- * 时间戳由 Hibernate 自动维护：[createdAt] 仅在插入时写入且不可更新，[updatedAt] 每次写操作时刷新。
+ * [createdAt] 由 JPA 在插入时写入 UTC 时间，[updatedAt] 每次写操作时刷新。
  * 登录准入由 [enabled] 控制（[top.foxball.shopmall.service.AuthService] 据此拦截登录）；
  * [status] 描述账号生命周期（含软删除），二者职责不同，不要混用。
  */
@@ -183,8 +187,8 @@ class User(
     @Column(length = 45)
     var lastLoginIp: String? = null,
 
-    /** 创建时间，由 [CreationTimestamp] 在插入时自动写入，不可更新。 */
-    @CreationTimestamp
+    /** 创建时间，JPA 插入时保存 UTC 的本地日期时间，历史值按原样读取。 */
+    @JdbcTypeCode(SqlTypes.LOCAL_DATE_TIME)
     @Column(nullable = false, updatable = false)
     var createdAt: LocalDateTime? = null,
 
@@ -224,7 +228,18 @@ class User(
     @field:Valid
     @Embedded
     var billingAddress: BillingAddress? = null,
+
+    /** 持久化会话版本，与影响凭据的数据库写入原子提交。 */
+    @get:JsonIgnore
+    @Column(name = "auth_version", nullable = false)
+    @ColumnDefault("0")
+    var authVersion: Long = 0,
 ) {
+    @PrePersist
+    private fun setCreationTime() {
+        createdAt = LocalDateTime.now(ZoneOffset.UTC)
+    }
+
     /** 填写任一长度数据时必须选择 INCH 或 CM，避免持久化不可解释的数值。 */
     @get:JsonIgnore
     @get:AssertTrue(message = "填写身体尺寸时必须选择长度单位")

@@ -20,16 +20,16 @@ import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
+import tools.jackson.core.JacksonException
+import tools.jackson.core.type.TypeReference
+import tools.jackson.databind.DeserializationFeature
 import tools.jackson.databind.ObjectMapper
-import tools.jackson.module.kotlin.readValue
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminProductService
 import top.foxball.shopmall.service.CreateProductCommand
-import top.foxball.shopmall.service.ProductAttributeInput
-import top.foxball.shopmall.service.ProductImageInput
-import top.foxball.shopmall.service.ProductMaterialInput
 import top.foxball.shopmall.service.ProductService
 import top.foxball.shopmall.service.ProductVariantInput
 import top.foxball.shopmall.service.ProductVariantService
@@ -262,17 +262,17 @@ class AdminProductController(
                 categoryId = categoryId,
                 name = name,
                 status = status,
-                highlights = objectMapper.readValue<List<String>>(highlights),
-                materials = objectMapper.readValue<List<ProductMaterialInput>>(materials),
-                attributes = objectMapper.readValue<List<ProductAttributeInput>>(attributes),
-                images = objectMapper.readValue<List<ProductImageInput>>(images),
+                highlights = readFormArray(highlights, "highlights", "字符串"),
+                materials = readFormArray(materials, "materials", "包含 name 和 percentage 的面料对象"),
+                attributes = readFormArray(attributes, "attributes", "包含 code 和 value 的属性对象"),
+                images = readFormArray(images, "images", "包含 url 和 primary 的图片对象，可填写 alt_text"),
                 videoUrl = videoUrl,
                 fitSense = fitSense,
                 description = description,
-                designAndExtras = objectMapper.readValue<List<String>>(designAndExtras),
-                careInstructions = objectMapper.readValue<List<String>>(careInstructions),
-                tagIds = objectMapper.readValue<Set<Long>>(tagIds),
-                variants = objectMapper.readValue<List<ProductVariantInput>>(variants),
+                designAndExtras = readFormArray(designAndExtras, "design_and_extras", "字符串"),
+                careInstructions = readFormArray(careInstructions, "care_instructions", "字符串"),
+                tagIds = readFormArray(tagIds, "tag_ids", "标签整数 ID"),
+                variants = readFormArray(variants, "variants", "包含 sku、color、price、status 和 attributes 等字段的 SKU 对象"),
             ),
         )
         val rs = Response(requireNotNull(product.id), product.version, product.createdAt)
@@ -309,17 +309,17 @@ class AdminProductController(
                 categoryId = categoryId,
                 name = name,
                 status = status,
-                highlights = objectMapper.readValue<List<String>>(highlights),
-                materials = objectMapper.readValue<List<ProductMaterialInput>>(materials),
-                attributes = objectMapper.readValue<List<ProductAttributeInput>>(attributes),
-                images = objectMapper.readValue<List<ProductImageInput>>(images),
+                highlights = readFormArray(highlights, "highlights", "字符串"),
+                materials = readFormArray(materials, "materials", "包含 name 和 percentage 的面料对象"),
+                attributes = readFormArray(attributes, "attributes", "包含 code 和 value 的属性对象"),
+                images = readFormArray(images, "images", "包含 url 和 primary 的图片对象，可填写 alt_text"),
                 videoUrl = videoUrl,
                 fitSense = fitSense,
                 description = description,
-                designAndExtras = objectMapper.readValue<List<String>>(designAndExtras),
-                careInstructions = objectMapper.readValue<List<String>>(careInstructions),
-                tagIds = objectMapper.readValue<Set<Long>>(tagIds),
-                variants = objectMapper.readValue<List<ProductVariantInput>>(variants),
+                designAndExtras = readFormArray(designAndExtras, "design_and_extras", "字符串"),
+                careInstructions = readFormArray(careInstructions, "care_instructions", "字符串"),
+                tagIds = readFormArray(tagIds, "tag_ids", "标签整数 ID"),
+                variants = readFormArray(variants, "variants", "包含 sku、color、price、status 和 attributes 等字段的 SKU 对象"),
             ),
         ) ?: return builder.notFound().build()
         val rs = Response(requireNotNull(product.id), product.version, product.updatedAt)
@@ -398,7 +398,7 @@ class AdminProductController(
                 warehouseVolume,
                 status,
                 displayOrder,
-                objectMapper.readValue<List<ProductAttributeInput>>(attributes),
+                readFormArray(attributes, "attributes", "包含 code 和 value 的属性对象"),
             ),
         ) ?: return builder.notFound().build()
         val rs = Response(requireNotNull(variant.id), variant.sku)
@@ -433,7 +433,7 @@ class AdminProductController(
                 warehouseVolume,
                 status,
                 displayOrder,
-                objectMapper.readValue<List<ProductAttributeInput>>(attributes),
+                readFormArray(attributes, "attributes", "包含 code 和 value 的属性对象"),
             ),
         ) ?: return builder.notFound().build()
         val rs = Response(requireNotNull(variant.id), variant.status.name, requireNotNull(variant.product).version)
@@ -650,5 +650,21 @@ class AdminProductController(
         val status = adminProductService.restore(id) ?: return builder.notFound().build()
         val rs = Response(id, status.name)
         return builder.ok().data(rs).build()
+    }
+
+    private inline fun <reified T : Collection<*>> readFormArray(value: String, field: String, itemFormat: String): T {
+        val message = "$field 必须是合法的 JSON 数组，每项为$itemFormat"
+        val items: T? = try {
+            objectMapper.readerFor(object : TypeReference<T>() {})
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .without(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
+                .readValue(value)
+        } catch (_: JacksonException) {
+            throw ParamErrorException(message)
+        }
+        if (items == null || items.any { it == null || (it is ProductVariantInput && null in (it.attributes as List<*>)) }) {
+            throw ParamErrorException(message)
+        }
+        return items
     }
 }

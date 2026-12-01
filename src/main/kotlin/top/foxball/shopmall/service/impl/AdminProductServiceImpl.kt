@@ -21,6 +21,7 @@ import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductStockAdjustmentRepository
+import top.foxball.shopmall.repository.ShoppingCartRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminProductService
 import top.foxball.shopmall.service.AdminProductListSummary
@@ -38,6 +39,7 @@ class AdminProductServiceImpl(
     private val orderItemRepository: OrderItemRepository,
     private val stockAdjustmentRepository: ProductStockAdjustmentRepository,
     private val productTypeRepository: ProductTypeRepository,
+    private val shoppingCartRepository: ShoppingCartRepository,
     private val adminAccessService: AdminAccessService,
     private val outboxRepository: OutboxEventRepository,
 ) : AdminProductService {
@@ -215,7 +217,11 @@ class AdminProductServiceImpl(
         val products = productRepository.findAllByIdForUpdate(distinct)
         if (products.size != distinct.size) throw ParamErrorException("包含不存在的商品")
         val changed = products.filter { it.deletedAt == null }
-        if (changed.isNotEmpty()) productRepository.deleteCartItemsForProducts(changed.mapNotNull(Product::id))
+        if (changed.isNotEmpty()) {
+            val productIds = changed.mapNotNull(Product::id)
+            shoppingCartRepository.lockCartIdsByProductIdsForUpdate(productIds)
+            productRepository.deleteCartItemsForProducts(productIds)
+        }
         changed.forEach {
             it.status = Product.Status.INACTIVE
             it.deletedAt = LocalDateTime.now()
@@ -241,6 +247,7 @@ class AdminProductServiceImpl(
         ) {
             throw ParamErrorException("商品或 SKU 已被历史订单引用，只能保留已删除状态，不能永久删除")
         }
+        shoppingCartRepository.lockCartIdsByProductIdsForUpdate(distinct)
         productRepository.deleteCartItemsForProducts(distinct)
         productRepository.deleteReviewsForProducts(distinct)
         productRepository.deleteAll(products)

@@ -18,20 +18,20 @@ interface UserRepository : JpaRepository<User, Long> {
     fun findAllByEnabledTrueAndStatusAndRole(status: Status, role: Role): List<User>
 
     fun existsByUsername(username: String): Boolean
-    fun existsByEmail(email: String): Boolean
+    @Query("select count(u) > 0 from User u where lower(u.email) = :email")
+    fun existsByNormalizedEmail(@Param("email") email: String): Boolean
     fun existsByUsernameAndIdNot(username: String, id: Long): Boolean
-    fun existsByEmailAndIdNot(email: String, id: Long): Boolean
+    @Query("select count(u) > 0 from User u where lower(u.email) = :email and u.id <> :id")
+    fun existsOtherByNormalizedEmail(@Param("email") email: String, @Param("id") id: Long): Boolean
     fun findByUsername(username: String): User?
 
-    fun findByEmail(email: String): User?
+    /** 读取至多两个候选，识别仅大小写不同的旧账号，避免隐式选中其中一个。 */
+    @Query("select u.id from User u where lower(u.email) = :email order by u.id")
+    fun findIdsByNormalizedEmail(@Param("email") email: String, pageable: Pageable): List<Long>
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select u from User u where u.username = :username")
     fun findByUsernameForUpdate(@Param("username") username: String): User?
-
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("select u from User u where u.email = :email")
-    fun findByEmailForUpdate(@Param("email") email: String): User?
 
     @Query(
         "select u from User u where " +

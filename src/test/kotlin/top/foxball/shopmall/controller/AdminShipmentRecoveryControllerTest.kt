@@ -49,6 +49,7 @@ class AdminShipmentRecoveryControllerTest {
                 taskStatus = OutboxEvent.Status.NEEDS_REPLAY,
                 lastErrorCode = "CarrierException",
                 taskType = "SHIPMENT_CANCEL_REQUESTED",
+                mailReviewTaskIds = listOf(12, 9),
             ),
         )
 
@@ -58,6 +59,8 @@ class AdminShipmentRecoveryControllerTest {
             .andExpect(jsonPath("$.data.task_status").value("NEEDS_REPLAY"))
             .andExpect(jsonPath("$.data.last_error_code").value("CarrierException"))
             .andExpect(jsonPath("$.data.task_type").value("SHIPMENT_CANCEL_REQUESTED"))
+            .andExpect(jsonPath("$.data.mail_review_task_ids[0]").value(12))
+            .andExpect(jsonPath("$.data.mail_review_task_ids[1]").value(9))
 
         verify(service).get(99, "S-1")
     }
@@ -83,6 +86,7 @@ class AdminShipmentRecoveryControllerTest {
             .andExpect(jsonPath("$.data.task_status").value("PENDING"))
             .andExpect(jsonPath("$.data.last_error_code").doesNotExist())
             .andExpect(jsonPath("$.data.task_type").value("SHIPMENT_LABEL_REQUESTED"))
+            .andExpect(jsonPath("$.data.mail_review_task_ids").isEmpty)
 
         verify(service).retry(99, "S-1", "已核对承运商状态")
     }

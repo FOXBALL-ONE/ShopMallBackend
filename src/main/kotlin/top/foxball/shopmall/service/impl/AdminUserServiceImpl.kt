@@ -1,5 +1,6 @@
 package top.foxball.shopmall.service.impl
 
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
@@ -86,8 +87,9 @@ class AdminUserServiceImpl(
         if (command.role == Role.SUPPORT) {
             throw ParamErrorException("请先创建普通顾客，再通过客服授权接口授予客服角色")
         }
-        val email = command.email.trim().lowercase()
+        val email = normalizeAccountEmail(command.email)
         val username = command.username.trim()
+        requireLoginCompatibleUsername(username)
         ensureUnique(email, username)
         if (command.status == Status.DELETED) {
             throw ParamErrorException("新建用户不能直接使用 DELETED（已删除）状态，请先创建后再执行逻辑删除")
@@ -117,13 +119,15 @@ class AdminUserServiceImpl(
     @Transactional
     override fun update(adminId: Long, userId: Long, command: UpdateAdminUserCommand): User? {
         requireAdminForWrite(adminId, listOf(userId))
-        val email = command.email.trim().lowercase()
+        val email = normalizeAccountEmail(command.email)
         val username = command.username.trim()
         return userService.updateUsers(listOf(userId)) { user ->
             validateUpdate(adminId, user, command.role, command.enabled, command.status)
-            ensureUnique(email, username, userId)
+            val nextUsername = if ('@' in user.username && username == user.username.trim()) user.username else username
+            if (nextUsername != user.username) requireLoginCompatibleUsername(nextUsername)
+            ensureUnique(email, nextUsername, userId)
             user.email = email
-            user.username = username
+            user.username = nextUsername
             user.firstName = command.firstName.trim()
             user.lastName = command.lastName.trim()
             user.phone = command.phone?.trim()?.takeIf(String::isNotEmpty)
@@ -136,7 +140,13 @@ class AdminUserServiceImpl(
             user.role = command.role
             user.enabled = command.enabled
             user.status = command.status
-        }?.single()
+        }?.single()?.also {
+            try {
+                userRepository.flush()
+            } catch (ex: DataIntegrityViolationException) {
+                throw (ex.accountIdentityConflict() ?: ex)
+            }
+        }
     }
 
     @Transactional
@@ -212,11 +222,15 @@ class AdminUserServiceImpl(
         }
         if (usernameExists) throw UserAlreadyExistsException("用户名已存在")
         val emailExists = if (userId == null) {
-            userRepository.existsByEmail(email)
+            userRepository.existsByNormalizedEmail(email)
         } else {
-            userRepository.existsByEmailAndIdNot(email, userId)
+            userRepository.existsOtherByNormalizedEmail(email, userId)
         }
         if (emailExists) throw UserAlreadyExistsException("邮箱已存在")
+    }
+
+    private fun requireLoginCompatibleUsername(username: String) {
+        if ('@' in username) throw ParamErrorException("用户名不能包含 @")
     }
 
     private fun ensureStatusAllowsLogin(status: Status, enabled: Boolean) {

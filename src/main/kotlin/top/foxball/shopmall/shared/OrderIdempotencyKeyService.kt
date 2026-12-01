@@ -44,12 +44,9 @@ class OrderIdempotencyKeyService(
             return IssuedKey(existing, clock.instant().plus(ttl))
         }
 
-        val latest = orderRepository.findByCustomerIdOrderByCreatedAtDesc(
-            customerId,
-            org.springframework.data.domain.PageRequest.of(0, 1),
-        ).content.firstOrNull()
-        if (latest != null) {
-            val elapsedSeconds = Duration.between(requireNotNull(latest.createdAt), clock.instant()).seconds
+        val latestCreatedAt = orderRepository.findLatestCreationTime(customerId)
+        if (latestCreatedAt != null) {
+            val elapsedSeconds = Duration.between(latestCreatedAt, clock.instant()).seconds
             val windowSeconds = properties.creationWindowMinutes * 60
             if (elapsedSeconds < windowSeconds) {
                 throw OrderWindowLimitException(

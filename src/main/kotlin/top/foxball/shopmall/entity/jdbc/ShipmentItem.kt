@@ -14,6 +14,7 @@ import jakarta.persistence.ManyToOne
 import jakarta.persistence.Table
 import jakarta.validation.constraints.Min
 import org.hibernate.annotations.CreationTimestamp
+import org.hibernate.annotations.Formula
 import java.time.Instant
 
 /**
@@ -41,9 +42,7 @@ class ShipmentItem(
     @Column(name = "order_item_id", nullable = false, updatable = false)
     var orderItemId: Long = 0,
 
-    /** 分配时保存的订单明细快照。 */
-    @Column(name = "order_item_snapshot", nullable = false, length = 2000, updatable = false)
-    var orderItemSnapshot: String = "",
+    orderItemSnapshot: String = "",
 
     /** 本次运单实际分配的发货数量。 */
     @field:Min(1)
@@ -67,4 +66,21 @@ class ShipmentItem(
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Instant? = null,
-)
+) {
+    /** 长快照通过 order_item_id 读取下单时保存的不可变原文。 */
+    @Column(name = "order_item_snapshot", nullable = false, length = 2000, updatable = false)
+    private var storedOrderItemSnapshot: String =
+        if (orderItemSnapshot.length <= 2000) orderItemSnapshot else ORDER_ITEM_SNAPSHOT_REFERENCE
+
+    @Formula(
+        "case when order_item_snapshot = '$ORDER_ITEM_SNAPSHOT_REFERENCE' then " +
+            "(select oi.product_snapshot from order_items oi where oi.id = order_item_id) end",
+    )
+    private var referencedOrderItemSnapshot: String? =
+        orderItemSnapshot.takeIf { storedOrderItemSnapshot == ORDER_ITEM_SNAPSHOT_REFERENCE }
+
+    val orderItemSnapshot: String
+        get() = referencedOrderItemSnapshot ?: storedOrderItemSnapshot
+}
+
+private const val ORDER_ITEM_SNAPSHOT_REFERENCE = """{"snapshotSource":"order_item"}"""

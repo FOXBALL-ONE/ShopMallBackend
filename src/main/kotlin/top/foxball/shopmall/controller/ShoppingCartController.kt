@@ -3,6 +3,7 @@ package top.foxball.shopmall.controller
 import com.fasterxml.jackson.annotation.JsonProperty
 import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
+import org.springframework.format.annotation.DateTimeFormat
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.annotation.AuthenticationPrincipal
 import org.springframework.validation.annotation.Validated
@@ -311,6 +312,9 @@ class ShoppingCartController(
         @AuthenticationPrincipal userId: Long,
         @PathVariable("itemId") @Min(1) itemId: Long,
         @RequestParam("expected_quantity", required = false) @Min(1) expectedQuantity: Int?,
+        @RequestParam("expected_updated_at", required = false)
+        @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME)
+        expectedUpdatedAt: LocalDateTime?,
     ): ResponseEntity<Response> {
         if (itemId < 1) {
             return builder.badRequest().message("购物车商品 ID 必须大于 0").build()
@@ -368,7 +372,7 @@ class ShoppingCartController(
             val updatedAt: LocalDateTime?,
         )
 
-        val cart = shoppingCartService.removeItem(userId, itemId, expectedQuantity)
+        val cart = shoppingCartService.removeItem(userId, itemId, expectedQuantity, expectedUpdatedAt)
             ?: return builder.notFound().message("购物车商品不存在").build()
         val list = cart.items.map { item ->
             ItemData(

@@ -29,6 +29,7 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
+import top.foxball.shopmall.config.SupportTicketProperties
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicketMessageSender
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
@@ -37,6 +38,7 @@ import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.GlobalExceptionHandler
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.SupportTicketRateLimitException
+import top.foxball.shopmall.handler.SupportTicketResultUnknownException
 import top.foxball.shopmall.controller.admin.AdminSupportTicketController
 import top.foxball.shopmall.service.AdminSupportTicketQuery
 import top.foxball.shopmall.service.CreateSupportTicketCommand
@@ -75,7 +77,11 @@ class SupportTicketControllerTest {
         `when`(userService.getUserByUsername("customer")).thenReturn(customer)
         `when`(userService.getUsernamesByIds(anyList())).thenReturn(mapOf(7L to "customer", 99L to "admin"))
         mockMvc = MockMvcBuilders.standaloneSetup(
-            SupportTicketController(supportTicketService, ResponseBuilder()),
+            SupportTicketController(
+                supportTicketService,
+                SupportTicketProperties(idempotencyTtlSeconds = 73),
+                ResponseBuilder(),
+            ),
             AdminSupportTicketController(supportTicketService, userService, ResponseBuilder()),
         )
             .setControllerAdvice(GlobalExceptionHandler())
@@ -99,6 +105,7 @@ class SupportTicketControllerTest {
             .andExpect(jsonPath("$.data.priorities[0].value").value("LOW"))
             .andExpect(jsonPath("$.data.priorities[2].value").value("HIGH"))
             .andExpect(jsonPath("$.data.default_priority").value("LOW"))
+            .andExpect(jsonPath("$.data.idempotency_ttl_seconds").value(73))
 
         verifyNoInteractions(supportTicketService)
     }
@@ -131,6 +138,43 @@ class SupportTicketControllerTest {
             .andExpect(jsonPath("$.data.status").value("OPEN"))
 
         verify(supportTicketService).create(7, command)
+    }
+
+    @Test
+    fun `customer create and reply accept receipt-only retry and report an unavailable result as conflict`() {
+        authenticate(7)
+        val create = CreateSupportTicketCommand(
+            SupportServiceType.PRE_SALES, SupportTicketPriority.LOW, null,
+            "Size advice", "Which size should I choose?", IDEMPOTENCY_KEY, replayOnly = true,
+        )
+        `when`(supportTicketService.create(7, create)).thenThrow(SupportTicketResultUnknownException())
+        val reply = SendSupportTicketMessageCommand(content = "Thanks", idempotencyKey = IDEMPOTENCY_KEY, replayOnly = true)
+        `when`(supportTicketService.sendCustomerMessage(7, 12, reply)).thenThrow(SupportTicketResultUnknownException())
+        val contentPart = MockPart("content", "Thanks".toByteArray()).apply {
+            headers.contentType = MediaType.TEXT_PLAIN
+        }
+
+        mockMvc.perform(
+            post("/api/support-tickets")
+                .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                .queryParam("replay_only", "true")
+                .param("service_type", "PRE_SALES")
+                .param("subject", "Size advice")
+                .param("content", "Which size should I choose?"),
+        )
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.data.error").value(SupportTicketResultUnknownException.ERROR))
+        mockMvc.perform(
+            multipart("/api/support-tickets/12/messages")
+                .part(contentPart)
+                .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                .queryParam("replay_only", "true"),
+        )
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.data.error").value(SupportTicketResultUnknownException.ERROR))
+
+        verify(supportTicketService).create(7, create)
+        verify(supportTicketService).sendCustomerMessage(7, 12, reply)
     }
 
     @Test
@@ -384,7 +428,7 @@ class SupportTicketControllerTest {
     @Test
     fun `attachment endpoints serve content as private downloads and return 404 for missing association`() {
         val path = Files.writeString(tempDir.resolve("evidence.txt"), "evidence")
-        val file = DownloadableFile(path, "evidence.txt", "text/plain", 8)
+        val file = DownloadableFile(org.springframework.core.io.FileSystemResource(path), "evidence.txt", "text/plain", 8)
         authenticate(7)
         `when`(supportTicketService.downloadCustomerAttachment(7, 3, 31)).thenReturn(file)
         mockMvc.perform(get("/api/support-tickets/3/attachments/31/download"))

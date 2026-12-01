@@ -99,6 +99,46 @@ class AdminProductVariantControllerTest {
     }
 
     @Test
+    fun `product creation rejects truncated variant JSON with field guidance`() {
+        mvc.perform(multipart("/admin/api/products")
+            .param("product_type_id", "3").param("name", "Twill jacket").param("variants", "["))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.message").value(
+                "variants 必须是合法的 JSON 数组，每项为包含 sku、color、price、status 和 attributes 等字段的 SKU 对象",
+            ))
+        verifyNoInteractions(products)
+    }
+
+    @Test
+    fun `product update rejects valid array followed by more JSON`() {
+        mvc.perform(multipart(HttpMethod.PUT, "/admin/api/products/7")
+            .param("version", "2").param("name", "Twill jacket").param("status", "ACTIVE")
+            .param("tag_ids", "[] []").param("variants", "[]"))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.message").value("tag_ids 必须是合法的 JSON 数组，每项为标签整数 ID"))
+        verifyNoInteractions(products)
+    }
+
+    @Test
+    fun `standalone SKU creation rejects an object as attributes`() {
+        mvc.perform(multipart("/admin/api/products/7/variants")
+            .param("sku", "SKU-10").param("color", "Black").param("price", "30.00").param("attributes", "{}"))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.message").value("attributes 必须是合法的 JSON 数组，每项为包含 code 和 value 的属性对象"))
+        verifyNoInteractions(variants)
+    }
+
+    @Test
+    fun `standalone SKU update rejects a null attribute entry`() {
+        mvc.perform(multipart(HttpMethod.PUT, "/admin/api/products/variants/10")
+            .param("version", "2").param("sku", "SKU-10").param("color", "Black").param("price", "30.00")
+            .param("status", "ACTIVE").param("attributes", "[null]"))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.message").value("attributes 必须是合法的 JSON 数组，每项为包含 code 和 value 的属性对象"))
+        verifyNoInteractions(variants)
+    }
+
+    @Test
     fun `variant list includes its aggregate version and keeps display ordering`() {
         val product = Product(id = 7, version = 3)
         product.addVariant(ProductVariant(id = 12, sku = "SKU-12", displayOrder = 2))

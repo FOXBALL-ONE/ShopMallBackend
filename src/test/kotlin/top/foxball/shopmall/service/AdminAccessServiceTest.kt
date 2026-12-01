@@ -2,7 +2,6 @@ package top.foxball.shopmall.service
 
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
-import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.authority.SimpleGrantedAuthority
@@ -21,8 +20,11 @@ import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.TokenInvalidException
 import top.foxball.shopmall.repository.UserRepository
+import top.foxball.shopmall.shared.RefreshTokenStore
 import java.util.Optional
 import java.util.UUID
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 
 class AdminAccessServiceTest {
     @Test
@@ -124,15 +126,25 @@ class AdminAccessServiceTest {
     }
 
     @Test
+    fun `environment ticket writes require an existing active customer after locking`() {
+        val users = mock(UserRepository::class.java)
+        val access = AdminAccessService(users, "43:4e961a0a-1f09-4a32-8e2b-851f253dc270")
+        `when`(users.findByIdForUpdate(42)).thenReturn(User(id = 42), User(id = 42, status = Status.DELETED), null)
+        `when`(users.findByIdForUpdate(43)).thenReturn(User(id = 43))
+
+        access.requireCustomerForWrite(42)
+        assertFailsWith<ForbiddenException> { access.requireCustomerForWrite(42) }
+        assertFailsWith<TokenInvalidException> { access.requireCustomerForWrite(42) }
+        assertFailsWith<ForbiddenException> { access.requireCustomerForWrite(43) }
+    }
+
+    @Test
     fun `locked customer ticket write rejects a formerly valid session even after customer role returns`() {
         val users = mock(UserRepository::class.java)
         val databaseRoles = mock(SupportRoleAuthorizationStore::class.java)
         `when`(databaseRoles.databaseEnabled).thenReturn(true)
         val customer = User(id = 42, role = Role.CUSTOMER)
         val access = AdminAccessService(users, authorizationStore = databaseRoles)
-        AdminAccessService(users).requireCustomerForWrite(42)
-        verifyNoInteractions(users)
-
         `when`(users.findByIdForUpdate(42)).thenReturn(customer)
         `when`(databaseRoles.currentVersion(42)).thenReturn(2L)
         val jwt = JwtService("test-secret-with-at-least-thirty-two-bytes")
@@ -145,6 +157,56 @@ class AdminAccessServiceTest {
             access.requireCustomerForWrite(42)
             `when`(databaseRoles.currentVersion(42)).thenReturn(4L)
             assertFailsWith<TokenInvalidException> { access.requireCustomerForWrite(42) }
+        } finally {
+            SecurityContextHolder.clearContext()
+        }
+    }
+
+    @Test
+    fun `environment session recheck accepts the current token and rejects stale account or session versions`() {
+        val users = mock(UserRepository::class.java)
+        val refreshStore = mock(RefreshTokenStore::class.java)
+        val sessionVersion = UUID.randomUUID()
+        val account = User(id = 42, authVersion = 3)
+        val access = AdminAccessService(users, refreshTokenStore = refreshStore)
+        val jwt = JwtService("test-secret-with-at-least-thirty-two-bytes")
+        val issued = jwt.issue(
+            42, TokenType.ACCESS, 60, role = "CUSTOMER", sessionVersion = sessionVersion,
+            environmentAuthVersion = account.authVersion,
+        )
+        val claims = requireNotNull(jwt.verify(issued.token, TokenType.ACCESS))
+        SecurityContextHolder.getContext().authentication = UsernamePasswordAuthenticationToken(
+            42L, null, listOf(SimpleGrantedAuthority("ROLE_CUSTOMER")),
+        ).apply { details = claims }
+        `when`(refreshStore.sessionVersion(42)).thenReturn(sessionVersion)
+        `when`(users.findByIdForUpdate(42)).thenReturn(account)
+        try {
+            access.requireCustomerForWrite(42)
+
+            account.authVersion++
+            assertFailsWith<TokenInvalidException> { access.requireCustomerForWrite(42) }
+            account.authVersion--
+            `when`(refreshStore.sessionVersion(42)).thenReturn(UUID.randomUUID())
+            assertFailsWith<TokenInvalidException> { access.requireCurrentSessionForUpdate(account) }
+        } finally {
+            SecurityContextHolder.clearContext()
+        }
+    }
+
+    @Test
+    fun `legacy environment token with default auth version remains valid`() {
+        val users = mock(UserRepository::class.java)
+        val refreshStore = mock(RefreshTokenStore::class.java)
+        val account = User(id = 42)
+        val access = AdminAccessService(users, refreshTokenStore = refreshStore)
+        val jwt = JwtService("test-secret-with-at-least-thirty-two-bytes")
+        val issued = jwt.issue(42, TokenType.ACCESS, 60, role = "CUSTOMER")
+        val claims = requireNotNull(jwt.verify(issued.token, TokenType.ACCESS))
+        SecurityContextHolder.getContext().authentication = UsernamePasswordAuthenticationToken(
+            42L, null, listOf(SimpleGrantedAuthority("ROLE_CUSTOMER")),
+        ).apply { details = claims }
+        try {
+            access.requireCurrentSessionForUpdate(account)
         } finally {
             SecurityContextHolder.clearContext()
         }

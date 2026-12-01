@@ -13,6 +13,8 @@ import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.handler.BusinessException
 import org.springframework.http.HttpStatus
 import top.foxball.shopmall.entity.jdbc.AttributeValueType
+import top.foxball.shopmall.entity.jdbc.MAX_PRODUCT_ATTRIBUTES
+import top.foxball.shopmall.entity.jdbc.MAX_VARIANT_ATTRIBUTES
 import top.foxball.shopmall.service.AttributeDefinitionMutation
 import top.foxball.shopmall.service.ProductTypeMutation
 import top.foxball.shopmall.service.ProductTypeService
@@ -87,6 +89,7 @@ class ProductTypeServiceImpl(
     override fun createDefinition(typeId: Long, command: AttributeDefinitionMutation): ProductAttributeDefinition? {
         val type = productTypeRepository.findByIdForUpdate(typeId) ?: return null
         val normalized = normalizeDefinition(command)
+        validateRequiredDefinitionCount(typeId, normalized, null)
         if (definitionRepository.existsByProductType_IdAndCode(typeId, normalized.code)) {
             throw ParamErrorException("属性 code 已存在")
         }
@@ -116,6 +119,7 @@ class ProductTypeServiceImpl(
             throw BusinessException(HttpStatus.CONFLICT, "属性定义已更新，请刷新后重新编辑")
         }
         val normalized = normalizeDefinition(command)
+        validateRequiredDefinitionCount(typeId, normalized, definition)
         if (normalized.code != definition.code) throw ParamErrorException("属性 code 创建后不能修改")
         val used = definition.scope == AttributeScope.PRODUCT &&
             productRepository.existsByProductAttribute(typeId, definition.code) ||
@@ -191,6 +195,22 @@ class ProductTypeServiceImpl(
             allowedValues = allowedValues,
             maxLength = command.maxLength.takeIf { command.valueType == AttributeValueType.STRING },
         )
+    }
+
+    private fun validateRequiredDefinitionCount(
+        typeId: Long,
+        candidate: AttributeDefinitionMutation,
+        replacing: ProductAttributeDefinition?,
+    ) {
+        if (!candidate.active || !candidate.required) return
+        if (replacing != null && replacing.scope == candidate.scope && replacing.active && replacing.required) return
+        val definitions = definitionRepository.findAllByProductType_IdOrderByDisplayOrderAscCodeAsc(typeId)
+        val requiredCount = definitions.count { it.scope == candidate.scope && it.active && it.required }
+        val limit = if (candidate.scope == AttributeScope.VARIANT) MAX_VARIANT_ATTRIBUTES else MAX_PRODUCT_ATTRIBUTES
+        if (requiredCount >= limit) {
+            val scopeName = if (candidate.scope == AttributeScope.VARIANT) "SKU" else "商品"
+            throw ParamErrorException("${scopeName}作用域启用必填属性不能超过 $limit 个")
+        }
     }
 
     private companion object {

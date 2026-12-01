@@ -34,9 +34,14 @@ class AuthServiceImpl(
         // 含 @ 视为邮箱登录，否则按用户名登录
         val isEmail = identifier.contains('@')
         // 标识不存在与密码错误统一回相同消息，避免账号枚举
-        val user = (if (isEmail) userRepository.findByEmailForUpdate(identifier)
-                    else userRepository.findByUsernameForUpdate(identifier))
-            ?: throw UsernameOrPasswordErrorException()
+        val user = if (isEmail) {
+            val email = normalizeAccountEmail(identifier)
+            val candidateId = userRepository.findUnambiguousEmailOwner(email)
+                ?: throw UsernameOrPasswordErrorException()
+            userRepository.findByIdForUpdate(candidateId)?.takeIf { normalizeAccountEmail(it.email) == email }
+        } else {
+            userRepository.findByUsernameForUpdate(identifier)
+        } ?: throw UsernameOrPasswordErrorException()
         // 邮箱登录要求邮箱已验证；未验证同样回统一消息，避免泄露"邮箱已注册但未验证"
         if (isEmail && !user.emailVerified) throw UsernameOrPasswordErrorException()
         // 先校验密码再判账号是否禁用：错误密码一律回统一消息，避免「密码错误仍暴露账号已禁用」的枚举（见 QA S2 #3）
@@ -65,19 +70,20 @@ class AuthServiceImpl(
             ?: throw UsernameOrPasswordErrorException()
         adminAccess.requireCurrentSessionForUpdate(user)
         // 先校验验证码：未通过即拒绝，避免后续密码比对成为"密码是否正确"的探测口
-        mailService.verifyCode(user.email, verificationCode, userAgent, userId)
-        if (!passwordEncoder.matches(currentPassword, user.password)) {
-            throw UsernameOrPasswordErrorException()
+        mailService.verifyCode(user.email, verificationCode, userAgent, userId) {
+            if (!passwordEncoder.matches(currentPassword, user.password)) {
+                throw UsernameOrPasswordErrorException()
+            }
+            if (!user.enabled || user.status != Status.ACTIVE) throw UserDisabledException()
         }
-        if (!user.enabled || user.status != Status.ACTIVE) throw UserDisabledException()
 
         user.password = requireNotNull(passwordEncoder.encode(newPassword)) { "密码编码失败" }
         if (adminAccess.databaseEnabled) {
             userRepository.saveAndFlush(user)
             adminAccess.advanceAuthorizationVersion(userId)
         } else {
+            user.authVersion = Math.incrementExact(user.authVersion)
             userRepository.save(user)
-            loginTokenAuthentication.revokeAll(userId)
         }
     }
 }

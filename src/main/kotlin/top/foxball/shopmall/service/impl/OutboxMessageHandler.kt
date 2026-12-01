@@ -1,5 +1,8 @@
 package top.foxball.shopmall.service.impl
 
+import org.slf4j.LoggerFactory
+import org.springframework.mail.MailAuthenticationException
+import org.springframework.mail.MailSendException
 import org.springframework.stereotype.Service
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.annotation.Propagation
@@ -12,12 +15,13 @@ import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.service.OrderMailService
 import top.foxball.shopmall.service.OrderPaymentService
+import top.foxball.shopmall.service.OutboxMailReview
+import top.foxball.shopmall.service.InvalidRefundNoticeSnapshotException
 import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.PaymentRefundNoticeCodec
-import top.foxball.shopmall.service.impl.ShipmentOutboxMarkers.LEASE_PREFIX
-import top.foxball.shopmall.service.impl.ShipmentOutboxMarkers.RETRY_PREFIX
-import top.foxball.shopmall.service.impl.ShipmentOutboxMarkers.SENT_PREFIX
-import top.foxball.shopmall.service.payMent.PaymentRefundStatus
+import top.foxball.shopmall.service.impl.OutboxDeliveryMarkers.LEASE_PREFIX
+import top.foxball.shopmall.service.impl.OutboxDeliveryMarkers.RETRY_PREFIX
+import top.foxball.shopmall.service.impl.OutboxDeliveryMarkers.SENT_PREFIX
 import top.foxball.shopmall.service.payMent.stripe.StripeService
 import java.time.Clock
 import java.time.Duration
@@ -52,12 +56,7 @@ class OutboxMessageHandler(
                 // The relay holds this same lock until its SENT state and stream record ID commit.
                 val event = repository.lockById(outboxId)
                     ?: return@execute DeliveryDecision(acknowledgeStream = true, task = null)
-                when {
-                    event.status == OutboxEvent.Status.ACKNOWLEDGED ->
-                        DeliveryDecision(acknowledgeStream = true, task = null)
-                    event.aggregateType == "SHIPMENT" -> claimShipmentDelivery(event, deliveryToken)
-                    else -> DeliveryDecision(acknowledgeStream = true, task = event.toDeliveryTask())
-                }
+                claimDelivery(event, deliveryToken)
             }
         } catch (ex: Exception) {
             throw OutboxClaimFailure(ex)
@@ -65,47 +64,118 @@ class OutboxMessageHandler(
 
         if (!decision.acknowledgeStream) return false
         val task = decision.task ?: return true
+        if (task.isEmail) {
+            val send = try {
+                val attemptId = OutboxMailReview.attemptId(task.id, task.lease.recordId)
+                when (task.eventType) {
+                    "PAID" -> orderMailService.preparePaymentConfirmation(
+                        task.aggregateId, paymentReceiptUrl(task.aggregateId), attemptId,
+                    )
+                    "REFUND_REQUESTED_NOTICE", "REFUND_CONFIRMED" -> {
+                        val notice = PaymentRefundNoticeCodec.decodeForDelivery(task.payload, task.aggregateId, task.eventType)
+                        if (task.eventType == "REFUND_CONFIRMED") {
+                            orderMailService.prepareRefundConfirmation(notice, attemptId)
+                        } else {
+                            orderMailService.prepareRefundRequested(notice, attemptId)
+                        }
+                    }
+                    else -> shipmentDispatchNotification.prepare(task.aggregateId, attemptId)
+                }
+            } catch (_: InvalidRefundNoticeSnapshotException) {
+                try {
+                    transactions.executeWithoutResult {
+                        val event = repository.lockById(task.id) ?: return@executeWithoutResult
+                        if (task.lease.owns(event)) event.parkMail(PaymentRefundNoticeCodec.UNRECOVERABLE_ERROR_CODE)
+                    }
+                } catch (ex: Exception) {
+                    throw OutboxClaimFailure(ex)
+                }
+                return true
+            } catch (ex: Exception) {
+                throw OutboxDeliveryFailure(task.lease, ex)
+            }
+            try {
+                if (send == null) {
+                    acknowledge(task)
+                    return true
+                }
+                val attemptMarker = OutboxMailReview.ATTEMPT_PREFIX + task.lease.recordId
+                val started = transactions.execute {
+                    val event = repository.lockById(task.id) ?: return@execute false
+                    if (!task.lease.owns(event)) return@execute false
+                    event.lastErrorCode = attemptMarker
+                    event.nextAttemptAt = clock.instant().plusSeconds(properties.outboxAckSlaSeconds.coerceAtLeast(1))
+                    true
+                } == true
+                if (started) {
+                    // The marker must commit before entering transport. Keep the row locked while
+                    // sending so expiry cannot hand review to an operator during normal transport.
+                    val beforeSendFailure = transactions.execute {
+                        val event = repository.lockById(task.id) ?: return@execute null
+                        if (event.status != OutboxEvent.Status.SENT || event.lastErrorCode != attemptMarker) {
+                            return@execute null
+                        }
+                        try {
+                            send()
+                        } catch (ex: Exception) {
+                            // The single-message Spring sender reports connect failures with the same
+                            // cause for the unsent message. Send and connection-close failures differ.
+                            if (ex is MailAuthenticationException || (ex is MailSendException &&
+                                    ex.cause != null && ex.failedMessages.values.singleOrNull() === ex.cause)
+                            ) {
+                                event.lastErrorCode = task.lease.value
+                                return@execute ex
+                            }
+                            logger.warn("Outbox mail attempt {}/{} needs review ({})", task.id, task.lease.recordId, ex.javaClass.simpleName)
+                            event.parkMail(OutboxMailReview.UNCERTAIN_PREFIX + task.lease.recordId)
+                            return@execute null
+                        }
+                        event.acknowledgeDelivery()
+                        null
+                    }
+                    if (beforeSendFailure != null) throw OutboxDeliveryFailure(task.lease, beforeSendFailure)
+                }
+            } catch (ex: OutboxDeliveryFailure) {
+                throw ex
+            } catch (ex: Exception) {
+                // A failed commit can leave the durable attempt marker behind for the relay.
+                throw OutboxClaimFailure(ex)
+            }
+            return true
+        }
         val shouldAcknowledge = try {
             dispatch(task)
         } catch (ex: Exception) {
-            val leaseMarker = task.shipmentLeaseMarker
-            if (leaseMarker != null) throw ShipmentDeliveryFailure(leaseMarker, ex)
-            throw ex
+            throw OutboxDeliveryFailure(task.lease, ex)
         }
         if (shouldAcknowledge) {
             try {
                 acknowledge(task)
             } catch (ex: Exception) {
-                if (task.shipmentLeaseMarker != null) throw OutboxClaimFailure(ex)
-                throw ex
+                throw OutboxClaimFailure(ex)
             }
         }
         return true
+    }
+
+    private fun paymentReceiptUrl(orderId: Long): String? {
+        val order = orderRepository.findById(orderId).orElseThrow {
+            IllegalStateException("Cannot send payment confirmation for missing order $orderId")
+        }
+        val paymentIntentId = order.paymentIntentId ?: order.stripeCheckoutSessionId?.let { sessionId ->
+            stripeService.retrieveCheckoutSession(sessionId).paymentIntentId?.also { resolvedPaymentIntentId ->
+                transactions.executeWithoutResult {
+                    orderRepository.attachPaymentIntentToStripeCheckoutSession(sessionId, resolvedPaymentIntentId)
+                }
+            }
+        }
+        return paymentIntentId?.let(stripeService::retrievePaymentReceiptUrl)
     }
 
     private fun dispatch(storedEvent: DeliveryTask): Boolean {
         val storedAggregateId = storedEvent.aggregateId
         when (storedEvent.aggregateType) {
             "ORDER" -> when (storedEvent.eventType) {
-                "PAID" -> {
-                    val order = orderRepository.findById(storedAggregateId).orElseThrow {
-                        IllegalStateException("Cannot send payment confirmation for missing order $storedAggregateId")
-                    }
-                    val paymentIntentId = order.paymentIntentId ?: order.stripeCheckoutSessionId?.let { sessionId ->
-                        stripeService.retrieveCheckoutSession(sessionId).paymentIntentId?.also { resolvedPaymentIntentId ->
-                            transactions.executeWithoutResult {
-                                orderRepository.attachPaymentIntentToStripeCheckoutSession(
-                                    sessionId,
-                                    resolvedPaymentIntentId,
-                                )
-                            }
-                        }
-                    }
-                    orderMailService.sendPaymentConfirmation(
-                        storedAggregateId,
-                        paymentIntentId?.let(stripeService::retrievePaymentReceiptUrl),
-                    )
-                }
                 "PAYMENT_RECONCILE" -> paymentService.reconcilePayment(storedAggregateId)
                 "PAYMENT_CANCEL_OR_REFUND" -> paymentService.reconcileCancellation(storedAggregateId)
                 "PAYMENT_CONFLICT_REFUND" -> paymentService.reconcileConflictRefund(
@@ -117,26 +187,12 @@ class OutboxMessageHandler(
                 PaymentInventoryReview.EVENT_TYPE -> {
                     transactions.executeWithoutResult {
                         val review = repository.lockById(storedEvent.id) ?: return@executeWithoutResult
-                        if (review.status == OutboxEvent.Status.ACKNOWLEDGED) return@executeWithoutResult
+                        if (!storedEvent.lease.owns(review)) return@executeWithoutResult
                         review.status = OutboxEvent.Status.NEEDS_REPLAY
                         review.nextAttemptAt = null
                         review.lastErrorCode = PaymentInventoryReview.ERROR_CODE
                     }
                     return false
-                }
-                "REFUND_REQUESTED_NOTICE", "REFUND_CONFIRMED" -> {
-                    val notice = PaymentRefundNoticeCodec.decode(storedEvent.payload)
-                    require(notice.orderId == storedAggregateId) {
-                        "Refund notice orderId does not match the outbox aggregate"
-                    }
-                    if (storedEvent.eventType == "REFUND_CONFIRMED") {
-                        require(notice.refund.status == PaymentRefundStatus.SUCCEEDED) {
-                            "Refund confirmation requires a succeeded refund"
-                        }
-                        orderMailService.sendRefundConfirmation(notice)
-                    } else {
-                        orderMailService.sendRefundRequested(notice)
-                    }
                 }
             }
             "PAYMENT" -> when (storedEvent.eventType) {
@@ -152,16 +208,15 @@ class OutboxMessageHandler(
                     paymentService.processWebhookEvent(stripeEventId.asString())
                 }
             }
-            "SHIPMENT" -> when (storedEvent.eventType) {
-                "SHIPMENT_DISPATCHED" -> shipmentDispatchNotification.send(storedAggregateId)
-                else -> shipmentOutboxProcessor.handle(storedAggregateId, storedEvent.eventType)
-            }
+            "SHIPMENT" -> shipmentOutboxProcessor.handle(storedAggregateId, storedEvent.eventType)
         }
         return true
     }
 
-    private fun claimShipmentDelivery(event: OutboxEvent, deliveryToken: String?): DeliveryDecision {
-        if (event.status == OutboxEvent.Status.NEEDS_REPLAY || event.status == OutboxEvent.Status.DEAD) {
+    private fun claimDelivery(event: OutboxEvent, deliveryToken: String?): DeliveryDecision {
+        if (event.status == OutboxEvent.Status.ACKNOWLEDGED ||
+            event.status == OutboxEvent.Status.NEEDS_REPLAY || event.status == OutboxEvent.Status.DEAD
+        ) {
             return DeliveryDecision(acknowledgeStream = true, task = null)
         }
         val recordId = deliveryToken ?: return DeliveryDecision(acknowledgeStream = false, task = null)
@@ -169,17 +224,24 @@ class OutboxMessageHandler(
             ?: return DeliveryDecision(acknowledgeStream = false, task = null)
         val marker = event.lastErrorCode
         if (event.status == OutboxEvent.Status.PENDING) {
-            // A failed, committed attempt may be XACKed. An uncommitted XADD has no such marker.
-            return DeliveryDecision(acknowledgeStream = marker?.startsWith("$RETRY_PREFIX$recordId:") == true, task = null)
+            val failedId = marker?.takeIf { it.startsWith(RETRY_PREFIX) }
+                ?.removePrefix(RETRY_PREFIX)?.substringBefore(':')?.toStreamRecordId()
+            // Only acknowledge deliveries already superseded by a committed failure.
+            return DeliveryDecision(acknowledgeStream = failedId != null && incomingId <= failedId, task = null)
         }
-        val leaseMarker = ShipmentOutboxLease(recordId)
-        if (marker == leaseMarker.value) {
+        val isMail = OutboxMailReview.isMail(event.aggregateType, event.eventType)
+        val lease = OutboxDeliveryLease(recordId, mailPreparation = isMail)
+        if (marker == lease.value) {
             return DeliveryDecision(acknowledgeStream = false, task = null)
         }
         if (event.status != OutboxEvent.Status.SENT || marker != "$SENT_PREFIX$recordId") {
             val committedId = when {
                 marker?.startsWith(SENT_PREFIX) == true -> marker.removePrefix(SENT_PREFIX)
                 marker?.startsWith(LEASE_PREFIX) == true -> marker.removePrefix(LEASE_PREFIX)
+                marker?.startsWith(OutboxMailReview.PREPARATION_PREFIX) == true ->
+                    marker.removePrefix(OutboxMailReview.PREPARATION_PREFIX)
+                marker?.startsWith(OutboxMailReview.ATTEMPT_PREFIX) == true ->
+                    marker.removePrefix(OutboxMailReview.ATTEMPT_PREFIX)
                 else -> null
             }?.toStreamRecordId()
             // A newer XADD may have survived a database rollback, so only XACK a known older record.
@@ -189,12 +251,12 @@ class OutboxMessageHandler(
             )
         }
 
-        require(leaseMarker.value.length < MAX_ERROR_CODE_LENGTH) { "Shipment delivery token is too long" }
-        event.lastErrorCode = leaseMarker.value
+        require(lease.value.length < MAX_ERROR_CODE_LENGTH) { "Outbox delivery token is too long" }
+        event.lastErrorCode = lease.value
         event.nextAttemptAt = clock.instant().plusSeconds(properties.outboxAckSlaSeconds.coerceAtLeast(1))
         return DeliveryDecision(
             acknowledgeStream = true,
-            task = event.toDeliveryTask(leaseMarker),
+            task = DeliveryTask(requireNotNull(event.id), event.aggregateType, event.aggregateId, event.eventType, event.payload, lease),
         )
     }
 
@@ -205,30 +267,19 @@ class OutboxMessageHandler(
         return StreamRecordId(millis, sequence)
     }
 
-    private fun OutboxEvent.toDeliveryTask(leaseMarker: ShipmentOutboxLease? = null) = DeliveryTask(
-        id = requireNotNull(id),
-        aggregateType = aggregateType,
-        aggregateId = aggregateId,
-        eventType = eventType,
-        payload = payload,
-        shipmentLeaseMarker = leaseMarker,
-    )
-
     private fun acknowledge(task: DeliveryTask) {
         transactions.executeWithoutResult {
             val event = repository.lockById(task.id) ?: return@executeWithoutResult
-            if (event.status == OutboxEvent.Status.ACKNOWLEDGED) return@executeWithoutResult
-            val leaseMarker = task.shipmentLeaseMarker
-            if (leaseMarker != null &&
-                (event.status != OutboxEvent.Status.SENT || event.lastErrorCode != leaseMarker.value)
-            ) {
-                return@executeWithoutResult
-            }
-            event.status = OutboxEvent.Status.ACKNOWLEDGED
-            event.acknowledgedAt = clock.instant()
-            event.nextAttemptAt = null
-            event.lastErrorCode = null
+            if (!task.lease.owns(event)) return@executeWithoutResult
+            event.acknowledgeDelivery()
         }
+    }
+
+    private fun OutboxEvent.acknowledgeDelivery() {
+        status = OutboxEvent.Status.ACKNOWLEDGED
+        acknowledgedAt = clock.instant()
+        nextAttemptAt = null
+        lastErrorCode = null
     }
 
     private fun refundAttemptKey(payload: String): String? {
@@ -245,27 +296,20 @@ class OutboxMessageHandler(
     fun recordFailure(
         outboxId: Long,
         errorCode: String? = null,
-        shipmentLeaseMarker: ShipmentOutboxLease? = null,
+        lease: OutboxDeliveryLease? = null,
     ): Boolean {
         val event = repository.lockById(outboxId) ?: return false
-        if (event.status == OutboxEvent.Status.ACKNOWLEDGED) return false
-        if (event.aggregateType == "SHIPMENT") {
-            if (shipmentLeaseMarker == null || event.status != OutboxEvent.Status.SENT ||
-                event.lastErrorCode != shipmentLeaseMarker.value
-            ) {
-                return false
-            }
-        } else if (shipmentLeaseMarker != null) {
-            return false
-        }
+        if (lease == null || !lease.owns(event)) return false
         event.attempts += 1
         val exhausted = event.attempts >= properties.outboxMaxAttempts
         event.status = if (exhausted) OutboxEvent.Status.NEEDS_REPLAY else OutboxEvent.Status.PENDING
-        val safeErrorCode = errorCode?.take(MAX_ERROR_CODE_LENGTH)
-        event.lastErrorCode = if (exhausted || shipmentLeaseMarker == null) {
+        val safeErrorCode = if (lease.mailPreparation) OutboxMailReview.PREPARATION_ERROR else {
+            errorCode?.take(MAX_ERROR_CODE_LENGTH)
+        }
+        event.lastErrorCode = if (exhausted) {
             safeErrorCode
         } else {
-            val retryPrefix = "$RETRY_PREFIX${shipmentLeaseMarker.recordId}:"
+            val retryPrefix = "$RETRY_PREFIX${lease.recordId}:"
             retryPrefix + (safeErrorCode ?: "OUTBOX_CONSUMER_FAILED").take(MAX_ERROR_CODE_LENGTH - retryPrefix.length)
         }
         event.nextAttemptAt = if (exhausted) null else {
@@ -285,8 +329,10 @@ class OutboxMessageHandler(
         val aggregateId: Long,
         val eventType: String,
         val payload: String,
-        val shipmentLeaseMarker: ShipmentOutboxLease?,
-    )
+        val lease: OutboxDeliveryLease,
+    ) {
+        val isEmail: Boolean get() = lease.mailPreparation
+    }
 
     private data class StreamRecordId(val millis: ULong, val sequence: ULong) : Comparable<StreamRecordId> {
         override fun compareTo(other: StreamRecordId): Int =
@@ -296,22 +342,42 @@ class OutboxMessageHandler(
     companion object {
         private const val MAX_ERROR_CODE_LENGTH = 64
         private val STREAM_ID_PATTERN = Regex("[0-9]+-[0-9]+")
+        private val logger = LoggerFactory.getLogger(OutboxMessageHandler::class.java)
     }
 }
 
-internal object ShipmentOutboxMarkers {
+internal object OutboxDeliveryMarkers {
     const val SENT_PREFIX = "OUTBOX_SENT:"
     const val LEASE_PREFIX = "OUTBOX_LEASE:"
     const val RETRY_PREFIX = "OUTBOX_RETRY:"
+
+    fun publicErrorCode(code: String?): String? = when {
+        code == null -> null
+        code.startsWith(SENT_PREFIX) || code.startsWith(LEASE_PREFIX) ||
+            code.startsWith(OutboxMailReview.PREPARATION_PREFIX) || code.startsWith(OutboxMailReview.ATTEMPT_PREFIX) -> null
+        code.startsWith(OutboxMailReview.UNCERTAIN_PREFIX) -> OutboxMailReview.UNCERTAIN_ERROR
+        code.startsWith(RETRY_PREFIX) -> code.removePrefix(RETRY_PREFIX).substringAfter(':', "").ifBlank { null }
+        else -> code
+    }
 }
 
-data class ShipmentOutboxLease(val recordId: String) {
-    internal val value: String get() = "$LEASE_PREFIX$recordId"
+data class OutboxDeliveryLease(val recordId: String, internal val mailPreparation: Boolean = false) {
+    internal val value: String
+        get() = (if (mailPreparation) OutboxMailReview.PREPARATION_PREFIX else LEASE_PREFIX) + recordId
+
+    internal fun owns(event: OutboxEvent): Boolean =
+        event.status == OutboxEvent.Status.SENT && event.lastErrorCode == value
 }
 
 internal class OutboxClaimFailure(cause: Throwable) : RuntimeException(cause)
 
-internal class ShipmentDeliveryFailure(
-    val leaseMarker: ShipmentOutboxLease,
+internal class OutboxDeliveryFailure(
+    val lease: OutboxDeliveryLease,
     cause: Exception,
 ) : RuntimeException(cause)
+
+internal fun OutboxEvent.parkMail(errorCode: String) {
+    status = OutboxEvent.Status.NEEDS_REPLAY
+    lastErrorCode = errorCode
+    nextAttemptAt = null
+}

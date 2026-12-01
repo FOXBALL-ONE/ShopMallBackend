@@ -94,6 +94,44 @@ class ShipmentRecoveryServiceImplTest {
     }
 
     @Test
+    fun `shipment recovery cannot bypass manual mail review`() {
+        val shipment = shipment(ShipmentStatus.IN_TRANSIT)
+        val event = task("SHIPMENT_DISPATCHED", OutboxEvent.Status.NEEDS_REPLAY).apply {
+            lastErrorCode = "OUTBOX_MAYBE:172-0"
+        }
+        stubLockedShipment(shipment, event)
+        `when`(shipmentRepository.findByShipmentNo("S-1")).thenReturn(shipment)
+        `when`(orderRepository.findById(42)).thenReturn(Optional.of(order()))
+        `when`(outboxRepository.findShipmentMailReviewTaskIds(7, PaymentTaskScope.failedStatuses))
+            .thenReturn(listOf(9, 8))
+
+        val result = service.get(99, "S-1")
+        assertEquals(false, result.retryable)
+        assertEquals(OutboxMailReview.UNCERTAIN_ERROR, result.lastErrorCode)
+        assertEquals(listOf(9L, 8L), result.mailReviewTaskIds)
+        assertFailsWith<ShipmentStatusException> { service.retry(99, "S-1", "请求重试") }
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        verifyNoInteractions(auditRepository)
+    }
+
+    @Test
+    fun `ordinary shipment mail recovery rejects reserved audit markers before changing the task`() {
+        val event = task("SHIPMENT_DISPATCHED", OutboxEvent.Status.NEEDS_REPLAY).apply {
+            lastErrorCode = OutboxMailReview.PREPARATION_ERROR
+        }
+        stubLockedShipment(shipment(ShipmentStatus.IN_TRANSIT), event)
+
+        assertFailsWith<IllegalArgumentException> {
+            service.retry(99, "S-1", "[DELIVERY_CONFIRMED] 已修复模板")
+        }
+
+        assertEquals(OutboxEvent.Status.NEEDS_REPLAY, event.status)
+        assertEquals(OutboxMailReview.PREPARATION_ERROR, event.lastErrorCode)
+        assertNull(event.lastReplayedBy)
+        verifyNoInteractions(auditRepository)
+    }
+
+    @Test
     fun `retry resets failed label task in place and appends an audit record`() {
         val shipment = shipment(ShipmentStatus.LABEL_PENDING)
         val event = task("SHIPMENT_LABEL_REQUESTED", OutboxEvent.Status.NEEDS_REPLAY).apply {
@@ -140,8 +178,8 @@ class ShipmentRecoveryServiceImplTest {
     }
 
     @Test
-    fun `retry rejects terminal shipments and does not touch their task`() {
-        val shipment = shipment(ShipmentStatus.DELIVERED)
+    fun `retry rejects cancelled shipments before looking up a task`() {
+        val shipment = shipment(ShipmentStatus.CANCELLED)
         val identity = identity()
         `when`(shipmentRepository.findIdentityByShipmentNo("S-1")).thenReturn(identity)
         `when`(orderRepository.lockById(42)).thenReturn(order())

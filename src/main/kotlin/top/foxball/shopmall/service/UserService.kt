@@ -10,6 +10,8 @@ interface UserService {
     /** 创建单个用户；明文密码会被加密后持久化。 */
     fun createUser(user: User): User
 
+    fun requireAvailableRegistrationIdentity(username: String, email: String)
+
     /** 按主键查询用户；不存在时返回 `null`。 */
     fun getUserById(id: Long): User?
 

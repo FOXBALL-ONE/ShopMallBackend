@@ -8,6 +8,7 @@ import com.stripe.model.StripeObject
 import com.stripe.model.checkout.Session
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.mockingDetails
 import org.mockito.Mockito.never
@@ -34,6 +35,7 @@ import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentItemRepository
 import top.foxball.shopmall.repository.ShipmentRepository
+import top.foxball.shopmall.repository.ShipmentTrackRepository
 import top.foxball.shopmall.repository.StripeWebhookEventRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
@@ -88,6 +90,7 @@ class OrderPaymentServiceImplTest {
     private val clock = mock(Clock::class.java)
     private val paymentInventoryService = PaymentInventoryService(
         orderItemRepository, productVariantRepository, shipmentRepository, shipmentItemRepository,
+        mock(ShipmentTrackRepository::class.java),
         outboxRepository, eventPublisher, mock(CarrierRegistry::class.java), clock,
     )
     private val service = OrderPaymentServiceImpl(
@@ -114,6 +117,11 @@ class OrderPaymentServiceImplTest {
                 .filter { it.arguments[2] == "REFUND_CONFIRMED" }
                 .map { it.getArgument<String>(3) }
         }
+        `when`(outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", 10, "REFUND_REQUESTED_NOTICE"))
+            .thenAnswer {
+                mockingDetails(eventPublisher).invocations.filter { it.arguments[2] == "REFUND_REQUESTED_NOTICE" }
+                    .map { OutboxEvent(payload = it.getArgument<String>(3)) }
+            }
     }
 
     @Test
@@ -198,7 +206,7 @@ class OrderPaymentServiceImplTest {
         val shippedItem = OrderItem(id = 1, order = order, productId = 180, variantId = 18, sku = "SHIPPED", quantity = 2)
         val unshippedItem = OrderItem(id = 2, order = order, productId = 181, variantId = 19, sku = "UNSHIPPED", quantity = 1)
         `when`(shipmentRepository.lockAllByOrderId(10)).thenReturn(listOf(shipped, unshipped))
-        `when`(shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(setOf(30L))).thenReturn(
+        `when`(shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(listOf(30L, 32L))).thenReturn(
             listOf(ShipmentItem(id = 31, shipment = shipped, orderItemId = 1, orderItemSnapshot = "shipped", quantity = 2)),
         )
         `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(10)).thenReturn(listOf(shippedItem, unshippedItem))
@@ -682,9 +690,11 @@ class OrderPaymentServiceImplTest {
         )
 
         service.reconcileRequestedRefund(10)
+        service.reconcileRequestedRefund(10)
 
         assertEquals("re_already_created", order.stripeRefundId)
         assertEquals(OrderStatus.REFUNDING, order.status)
+        assertEquals(listOf("re_already_created"), refundNoticeIds("REFUND_REQUESTED_NOTICE"))
         verifyNoInteractions(coordinator, productVariantRepository)
     }
 
@@ -879,8 +889,9 @@ class OrderPaymentServiceImplTest {
         verify(coordinator).refund("pi_order", "attempt-admin-retry-uuid")
     }
 
-    @Test
-    fun `cancellation and conflict compensation share one stable refund without duplicate submission`() {
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `cancellation and conflict compensation share one stable refund without duplicate submission`(delayed: Boolean) {
         val order = pendingOrder().apply {
             status = OrderStatus.CANCELLED
             paymentStatus = OrderPaymentStatus.CANCELLED
@@ -889,24 +900,70 @@ class OrderPaymentServiceImplTest {
             refundAttemptKey = "attempt-cancellation-uuid"
         }
         bindOrder(order)
-        `when`(stripeService.retrieveCheckoutSession("cs_order")).thenReturn(
-            StripeCheckoutSession("cs_order", "pi_order", null, "complete", null, "paid"),
-        )
+        checkoutSession()
         val pending = refundDetails("re_cancelled", PaymentRefundStatus.PENDING, attemptKey = order.refundAttemptKey)
-        `when`(stripeService.listPaymentRefunds("pi_order")).thenReturn(emptyList(), listOf(pending))
+        val firstObservation = if (delayed) emptyList() else listOf(pending)
+        `when`(stripeService.listPaymentRefunds("pi_order")).thenReturn(
+            emptyList(), firstObservation, firstObservation, listOf(pending),
+        )
         `when`(coordinator.cancelOrRefund("cs_order", "pi_order", "attempt-cancellation-uuid"))
             .thenReturn(stripeRefund("re_cancelled"))
 
         service.reconcileCancellation(10)
         service.reconcileConflictRefund(10)
 
+        val expectedNoticeIds = listOf("re_cancelled")
         assertEquals(OrderStatus.CANCELLED, order.status)
         assertEquals(OrderPaymentStatus.REFUNDING, order.paymentStatus)
         assertEquals("attempt-cancellation-uuid", order.refundAttemptKey)
         assertEquals("re_cancelled", order.stripeRefundId)
         assertTrue(order.paymentCancellationPending)
+        assertEquals(if (delayed) emptyList() else expectedNoticeIds, refundNoticeIds("REFUND_REQUESTED_NOTICE"))
+        assertEquals(!delayed, order.refundRequestedAt != null)
+
+        service.reconcilePayment(10)
+        service.reconcileCancellation(10)
+        service.reconcileConflictRefund(10)
+
+        assertEquals("re_cancelled", order.stripeRefundId)
+        assertNotNull(order.refundRequestedAt)
+        assertEquals(expectedNoticeIds, refundNoticeIds("REFUND_REQUESTED_NOTICE"))
         verify(coordinator).cancelOrRefund("cs_order", "pi_order", "attempt-cancellation-uuid")
         verify(coordinator, never()).refund("pi_order", "attempt-cancellation-uuid")
+    }
+
+    @Test
+    fun `a prebound cancellation refund requires matching metadata and keeps its existing notice`() {
+        val order = refundingOrder(OrderStatus.CANCELLED).apply {
+            status = OrderStatus.CANCELLED
+            paymentCancellationPending = true
+            stripeRefundId = "re_prebound"
+            refundRequestedAt = null
+        }
+        bindOrder(order)
+        val pending = refundDetails("re_prebound", PaymentRefundStatus.PENDING, attemptKey = order.refundAttemptKey)
+        val wrongAttempt = pending.copy(attemptKey = "attempt-from-another-refund")
+        val differentRefund = refundDetails("re_unrelated", PaymentRefundStatus.PENDING, attemptKey = order.refundAttemptKey)
+        `when`(stripeService.listPaymentRefunds("pi_order")).thenReturn(
+            listOf(differentRefund), listOf(wrongAttempt), listOf(pending),
+        )
+        `when`(outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", 10, "REFUND_REQUESTED_NOTICE"))
+            .thenReturn(listOf(OutboxEvent(payload = """{"refund":{"providerRefundId":"re_prebound"}}""")))
+
+        service.reconcileConflictRefund(10)
+        assertEquals("re_prebound", order.stripeRefundId)
+        assertNull(order.refundRequestedAt)
+        assertFailsWith<IllegalStateException> { service.reconcileConflictRefund(10) }
+        assertNull(order.refundRequestedAt)
+
+        service.reconcileConflictRefund(10)
+        service.reconcileConflictRefund(10)
+
+        assertEquals("re_prebound", order.stripeRefundId)
+        assertNotNull(order.refundRequestedAt)
+        assertTrue(refundNoticeIds("REFUND_REQUESTED_NOTICE").isEmpty())
+        verify(outboxRepository, times(2)).findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", 10, "REFUND_REQUESTED_NOTICE")
+        verifyNoInteractions(coordinator)
     }
 
     @Test
@@ -1228,7 +1285,7 @@ class OrderPaymentServiceImplTest {
         `when`(orderItemRepository.findAllByOrder_IdOrderByVariantIdAsc(10))
             .thenReturn(listOf(shippedItem, unshippedItem))
         `when`(shipmentRepository.lockAllByOrderId(10)).thenReturn(listOf(shipment))
-        `when`(shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(setOf(30L)))
+        `when`(shipmentItemRepository.findAllByShipment_IdInOrderByShipment_IdAscIdAsc(listOf(30L)))
             .thenReturn(listOf(shipmentItem))
         `when`(stripeService.listPaymentRefunds("pi_order")).thenReturn(
             listOf(refundDetails("re_full", PaymentRefundStatus.SUCCEEDED)),

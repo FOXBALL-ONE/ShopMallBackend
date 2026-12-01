@@ -1,10 +1,10 @@
 package top.foxball.shopmall.service
 
+import org.springframework.core.io.Resource
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.Pageable
 import org.springframework.web.multipart.MultipartFile
 import top.foxball.shopmall.entity.jdbc.StoredFile
-import java.nio.file.Path
 import java.time.LocalDateTime
 import java.util.UUID
 
@@ -16,9 +16,9 @@ data class FileDetails(
     val scope: String,
 )
 
-/** 已完成下载授权、可由控制器输出的本地文件内容描述。 */
+/** 已授权的可重复读取资源。响应写入方负责关闭每次打开的流。 */
 data class DownloadableFile(
-    val path: Path,
+    val resource: Resource,
     val originalFilename: String,
     val contentType: String?,
     val sizeBytes: Long,
@@ -48,6 +48,9 @@ interface FileService {
 
     /** 打开已经由所属业务校验读取权限的文件。 */
     fun openAuthorizedFile(file: StoredFile): DownloadableFile
+
+    /** 校验并锁定新增或已更改的受管图片引用。空地址和外链跳过文件行锁。 */
+    fun lockManagedImageReferences(imageUrls: Collection<String>)
 
     /** 校验文件、scope、到期时间与 HMAC 签名后打开本地文件。 */
     fun openSignedDownload(

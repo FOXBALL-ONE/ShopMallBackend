@@ -11,6 +11,7 @@ import org.springframework.data.jpa.repository.JpaSpecificationExecutor
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
+import top.foxball.shopmall.config.FileProperties
 import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.ProductCategoryRepository
 import top.foxball.shopmall.repository.ProductImageSummary
@@ -47,6 +48,7 @@ class ProductServiceImplTest {
         optionSignatureService,
         productVariantService,
         storedFileRepository,
+        FileProperties(),
     )
 
     @Test
@@ -167,7 +169,7 @@ class ProductServiceImplTest {
         val command = createCommand(Product.Status.INACTIVE, ProductVariant.Status.INACTIVE).copy(
             images = listOf(
                 ProductImageInput(
-                    url = "https://files.example.test/api/product-images/$fileId?signature=abc",
+                    url = StableMediaLinks(FileProperties()).create(fileId, StableMediaKind.IMAGE),
                     altText = null,
                     primary = true,
                 ),

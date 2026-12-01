@@ -53,6 +53,7 @@ class DevTokenManager(
             development = true,
             adminSession = adminAccess.databaseEnabled,
             authVersion = authVersion,
+            environmentAuthVersion = if (adminAccess.databaseEnabled) 0L else admin.authVersion,
         )
         resolvedUserId = userId
         println("⚠ DEV 固定 JWT 已启用，绑定管理员 '${admin.username}' (id=$userId)。切勿用于生产！")

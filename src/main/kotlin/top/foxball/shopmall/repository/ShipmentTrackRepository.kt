@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Repository
+import top.foxball.shopmall.entity.jdbc.NormalizedTrackingStatus
 import top.foxball.shopmall.entity.jdbc.ShipmentTrack
 import top.foxball.shopmall.entity.jdbc.TrackSource
 import top.foxball.shopmall.logistics.TrackingEvent
@@ -16,6 +17,12 @@ interface ShipmentTrackRepository : JpaRepository<ShipmentTrack, Long>, Shipment
     fun findAllByShipment_IdInOrderByShipment_IdAscOccurredAtAscCarrierEventIdAsc(
         shipmentIds: Collection<Long>,
     ): List<ShipmentTrack>
+
+    @Query("select distinct t.shipment.id from ShipmentTrack t where t.shipment.id in :ids and t.normalizedStatus in :statuses")
+    fun findShipmentIdsWithStatuses(
+        @Param("ids") shipmentIds: Collection<Long>,
+        @Param("statuses") statuses: Collection<NormalizedTrackingStatus>,
+    ): List<Long>
 
     @Modifying(flushAutomatically = true)
     @Query("delete from ShipmentTrack t where t.shipment.id = :shipmentId")

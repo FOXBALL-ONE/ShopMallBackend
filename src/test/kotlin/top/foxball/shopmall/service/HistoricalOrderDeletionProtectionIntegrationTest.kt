@@ -42,6 +42,7 @@ import top.foxball.shopmall.repository.ShoppingCartRepository
 import top.foxball.shopmall.repository.StoredFileRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.AdminProductServiceImpl
+import top.foxball.shopmall.service.impl.CustomerReviewServiceImpl
 import top.foxball.shopmall.service.impl.ProductVariantServiceImpl
 import top.foxball.shopmall.service.impl.UserServiceImpl
 import java.math.BigDecimal
@@ -58,6 +59,7 @@ import kotlin.test.assertTrue
 @ActiveProfiles("test")
 @Import(
     UserServiceImpl::class,
+    CustomerReviewServiceImpl::class,
     SupportRoleAuthorizationStore::class,
     AdminAccessService::class,
     AdminProductServiceImpl::class,
@@ -267,9 +269,9 @@ class HistoricalOrderDeletionProtectionIntegrationTest @Autowired constructor(
         val deleted = userRepository.findById(userId).orElseThrow()
         assertEquals(Status.DELETED, deleted.status)
         assertFalse(deleted.enabled)
+        assertEquals(1L, deleted.authVersion)
         assertTrue(orderRepository.existsById(requireNotNull(order.id)))
-        verify(loginTokenAuthentication).revokeAll(userId)
-        verifyNoInteractions(fileService)
+        verifyNoInteractions(fileService, loginTokenAuthentication)
     }
 
     @ParameterizedTest

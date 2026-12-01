@@ -5,9 +5,7 @@ import jakarta.validation.constraints.Max
 import jakarta.validation.constraints.Min
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
-import org.springframework.core.io.FileSystemResource
 import org.springframework.core.io.Resource
-import org.springframework.http.ContentDisposition
 import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -21,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RequestPart
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.multipart.MultipartFile
+import top.foxball.shopmall.config.SupportTicketProperties
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
@@ -31,7 +30,6 @@ import top.foxball.shopmall.service.SupportTicketPageQuery
 import top.foxball.shopmall.service.SupportTicketService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
-import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
 
@@ -42,6 +40,7 @@ import java.util.UUID
 @RestController
 class SupportTicketController(
     private val supportTicketService: SupportTicketService,
+    private val supportTicketProperties: SupportTicketProperties,
     private val builder: ResponseBuilder,
 ) {
     @GetMapping("/api/support-tickets/options")
@@ -53,6 +52,8 @@ class SupportTicketController(
             val priorities: List<OptionData>,
             @param:JsonProperty("default_priority")
             val defaultPriority: String,
+            @param:JsonProperty("idempotency_ttl_seconds")
+            val idempotencyTtlSeconds: Long,
         )
 
         val rs = Response(
@@ -66,6 +67,7 @@ class SupportTicketController(
                 OptionData(SupportTicketPriority.HIGH.name, "高"),
             ),
             defaultPriority = SupportTicketPriority.LOW.name,
+            idempotencyTtlSeconds = supportTicketProperties.idempotencyTtlSeconds,
         )
         return builder.ok().data(rs).build()
     }
@@ -74,6 +76,7 @@ class SupportTicketController(
     fun createSupportTicket(
         @AuthenticationPrincipal userId: Long,
         @RequestHeader("Idempotency-Key") @NotBlank @Size(min = 8, max = 128) idempotencyKey: String,
+        @RequestParam("replay_only", defaultValue = "false") replayOnly: Boolean,
         @RequestParam("service_type") serviceType: SupportServiceType,
         @RequestParam("priority", defaultValue = "LOW") priority: SupportTicketPriority,
         @RequestParam("order_no", required = false) @Size(max = 32) orderNo: String?,
@@ -109,7 +112,7 @@ class SupportTicketController(
 
         val ticket = supportTicketService.create(
             userId,
-            CreateSupportTicketCommand(serviceType, priority, orderNo, subject, content, idempotencyKey),
+            CreateSupportTicketCommand(serviceType, priority, orderNo, subject, content, idempotencyKey, replayOnly),
         )
         val rs = Response(
             id = ticket.id,
@@ -310,22 +313,11 @@ class SupportTicketController(
         @AuthenticationPrincipal userId: Long,
         @PathVariable("ticket_id") @Min(1) ticketId: Long,
         @PathVariable("attachment_id") @Min(1) attachmentId: Long,
+        @RequestHeader(HttpHeaders.RANGE, required = false) range: String?,
     ): ResponseEntity<Resource> {
         val file = supportTicketService.downloadCustomerAttachment(userId, ticketId, attachmentId)
             ?: throw ResourceNotFoundException("工单附件不存在")
-        val contentType = file.contentType
-            ?.let { runCatching { MediaType.parseMediaType(it) }.getOrNull() }
-            ?: MediaType.APPLICATION_OCTET_STREAM
-        val disposition = ContentDisposition.attachment()
-            .filename(file.originalFilename, StandardCharsets.UTF_8)
-            .build()
-        return ResponseEntity.ok()
-            .contentType(contentType)
-            .contentLength(file.sizeBytes)
-            .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
-            .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
-            .header("X-Content-Type-Options", "nosniff")
-            .body(FileSystemResource(file.path))
+        return file.toDownloadResponse(range, privateAttachment = true)
     }
 
     @PostMapping(
@@ -336,6 +328,7 @@ class SupportTicketController(
         @AuthenticationPrincipal userId: Long,
         @PathVariable("ticket_id") @Min(1) ticketId: Long,
         @RequestHeader("Idempotency-Key") @NotBlank @Size(min = 8, max = 128) idempotencyKey: String,
+        @RequestParam("replay_only", defaultValue = "false") replayOnly: Boolean,
         @RequestPart("content", required = false) @Size(max = 5_000) content: String?,
         @RequestPart("files", required = false) @Size(max = 10) files: List<MultipartFile>?,
     ): ResponseEntity<Response> {
@@ -369,7 +362,9 @@ class SupportTicketController(
         val message = supportTicketService.sendCustomerMessage(
             userId,
             ticketId,
-            SendSupportTicketMessageCommand(content = content, files = files ?: emptyList(), idempotencyKey = idempotencyKey),
+            SendSupportTicketMessageCommand(
+                content = content, files = files ?: emptyList(), idempotencyKey = idempotencyKey, replayOnly = replayOnly,
+            ),
         ) ?: return builder.notFound().message("工单不存在").build()
         val rs = Response(
             ticketId = ticketId,

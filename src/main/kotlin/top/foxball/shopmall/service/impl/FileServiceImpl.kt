@@ -1,9 +1,13 @@
 package top.foxball.shopmall.service.impl
 
+import org.slf4j.LoggerFactory
+import org.springframework.core.io.AbstractResource
 import org.springframework.stereotype.Service
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.Pageable
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionOperations
 import org.springframework.transaction.support.TransactionSynchronization
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.multipart.MultipartFile
@@ -18,12 +22,24 @@ import top.foxball.shopmall.service.DownloadableFile
 import top.foxball.shopmall.service.FileDetails
 import top.foxball.shopmall.service.FileLinkSigner
 import top.foxball.shopmall.service.FileService
+import top.foxball.shopmall.service.StableMediaKind
+import top.foxball.shopmall.service.StableMediaLinks
+import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -31,6 +47,7 @@ import java.time.ZoneOffset
 import java.util.HexFormat
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 基于本地文件系统的文件服务实现。
@@ -44,6 +61,9 @@ class FileServiceImpl(
     private val linkSigner: FileLinkSigner,
 ) : FileService {
     private val storageRoot: Path = Paths.get(properties.storagePath).toAbsolutePath().normalize()
+    private val deletionRoot = storageRoot.resolve(DELETION_STAGING_DIRECTORY)
+    private val stableMediaLinks = StableMediaLinks(properties)
+    private val log = LoggerFactory.getLogger(javaClass)
 
     init {
         Files.createDirectories(storageRoot)
@@ -69,21 +89,26 @@ class FileServiceImpl(
         try {
             files.forEach { stored += storeUpload(ownerId, it) }
             val saved = fileRepository.saveAllAndFlush(stored.map { it.metadata })
+            val response = result(saved)
             if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                val storedPaths = stored.map { it.path }
                 TransactionSynchronizationManager.registerSynchronization(
                     object : TransactionSynchronization {
                         override fun afterCompletion(status: Int) {
-                            if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
-                                storedPaths.forEach(::deletePathQuietly)
+                            if (status == TransactionSynchronization.STATUS_UNKNOWN) {
+                                log.warn("Unknown upload transaction status for files {}", stored.map { it.metadata.id })
+                            }
+                            stored.forEach {
+                                finishUpload(it, removeContent = status == TransactionSynchronization.STATUS_ROLLED_BACK)
                             }
                         }
                     },
                 )
+            } else {
+                stored.forEach { finishUpload(it, removeContent = false) }
             }
-            return result(saved)
-        } catch (ex: Exception) {
-            stored.forEach { deletePathQuietly(it.path) }
+            return response
+        } catch (ex: Throwable) {
+            stored.forEach { finishUpload(it, removeContent = true) }
             throw ex
         }
     }
@@ -130,14 +155,90 @@ class FileServiceImpl(
 
     override fun openAuthorizedFile(file: StoredFile): DownloadableFile {
         if (file.storage != LOCAL_STORAGE) throw fileNotFound()
-        val path = resolveStoredPath(file.relativePath)
-        if (!Files.isRegularFile(path)) throw fileNotFound()
+        val original = resolveStoredPath(file.relativePath)
+        val resource = object : AbstractResource() {
+            override fun getDescription(): String = "Stored file ${file.id}"
+
+            override fun getFilename(): String = file.originalFilename
+
+            override fun contentLength(): Long = file.sizeBytes
+
+            override fun getInputStream(): InputStream = openStoredContent(file, original)
+        }
+        // Preserve the pre-response 404 without keeping a handle open for HEAD or 416 responses.
+        try {
+            resource.inputStream.use { }
+        } catch (ex: IOException) {
+            log.warn("Unable to open local file {} at {}", file.id, original, ex)
+            throw fileNotFound()
+        }
         return DownloadableFile(
-            path = path,
+            resource = resource,
             originalFilename = file.originalFilename,
             contentType = file.contentType,
             sizeBytes = file.sizeBytes,
         )
+    }
+
+    private fun openStoredContent(file: StoredFile, original: Path): InputStream {
+        fun open(path: Path): FileChannel? {
+            if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return null
+            val channel = try {
+                FileChannel.open(path, StandardOpenOption.READ, NOFOLLOW_LINKS)
+            } catch (_: NoSuchFileException) {
+                return null
+            }
+            try {
+                if (channel.size() == file.sizeBytes) return channel
+                log.warn("Local file length differs from metadata for file {} at {}", file.id, path)
+            } catch (ex: Throwable) {
+                try {
+                    channel.close()
+                } catch (closeFailure: IOException) {
+                    ex.addSuppressed(closeFailure)
+                }
+                throw ex
+            }
+            channel.close()
+            return null
+        }
+
+        open(original)?.let { return Channels.newInputStream(it) }
+        // A committed row can outlive the process that staged its bytes. Try opening each
+        // candidate directly. If reconciliation moves one first, recheck the original path.
+        if (Files.isDirectory(deletionRoot, NOFOLLOW_LINKS)) {
+            val candidates = try {
+                Files.newDirectoryStream(deletionRoot, "${file.id}-*").use { candidates ->
+                    candidates.filter { STAGED_FILENAME.matches(it.fileName.toString()) }
+                }
+            } catch (_: NoSuchFileException) {
+                emptyList()
+            }
+            candidates.firstNotNullOfOrNull(::open)?.let { return Channels.newInputStream(it) }
+        }
+        return Channels.newInputStream(open(original) ?: throw NoSuchFileException(original.toString()))
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    override fun lockManagedImageReferences(imageUrls: Collection<String>) {
+        val ids = imageUrls.mapNotNull { value ->
+            val reference = stableMediaLinks.imageReference(value) ?: return@mapNotNull null
+            val id = reference.fileId
+            val signature = reference.signature
+            if (id == null || signature == null || !stableMediaLinks.isValid(id, StableMediaKind.IMAGE, signature)) {
+                throw ParamErrorException("请选择通过商品图片上传后返回的完整图片地址")
+            }
+            id
+        }.toSet()
+        if (ids.isEmpty()) return
+
+        val files = fileRepository.findAllByIdForUpdate(ids)
+        if (files.size != ids.size) throw ParamErrorException("上传图片文件不存在或已被删除")
+        if (files.any { !StableMediaKind.IMAGE.accepts(it) } ||
+            fileRepository.findReferencedTicketAttachmentIds(ids).isNotEmpty()
+        ) {
+            throw ParamErrorException("请选择通过商品图片上传的 JPEG、PNG、WebP 或 GIF 文件")
+        }
     }
 
     @Transactional
@@ -182,13 +283,19 @@ class FileServiceImpl(
 
     private fun ensureNotReferenced(files: Collection<StoredFile>) {
         if (findReferencedFileIds(files).isNotEmpty()) {
-            throw ForbiddenException("文件仍被商品、历史订单或工单附件引用，不能删除")
+            throw ForbiddenException("文件仍被商品、历史订单、工单附件、用户头像或首页分类引用，不能删除")
         }
     }
 
     private fun findReferencedFileIds(files: Collection<StoredFile>): Set<UUID> {
         val ids = files.map(StoredFile::id)
-        return fileRepository.findReferencedProductMediaIds(ids) + fileRepository.findReferencedTicketAttachmentIds(ids)
+        val candidateIds = ids.toSet()
+        return fileRepository.findReferencedProductMediaIds(ids) +
+            fileRepository.findReferencedTicketAttachmentIds(ids) +
+            fileRepository.findCandidateAvatarOrHomeCategoryImageUrls(ids).mapNotNull { url ->
+                // Keep genuine legacy references even when their stored address predates validation.
+                stableMediaLinks.imageReference(url)?.fileId?.takeIf { it in candidateIds }
+            }
     }
 
     private fun validateUploadBatch(files: List<MultipartFile>) {
@@ -232,40 +339,56 @@ class FileServiceImpl(
         val storedFilename = "$identifier${extensionOf(originalFilename)}"
         val relativePath = "$datePath/$storedFilename"
         val target = resolveStoredPath(relativePath)
+        val contentType = multipartFile.contentType?.take(255)
+        val sizeBytes = multipartFile.size
         Files.createDirectories(target.parent)
 
-        val sha256 = try {
-            writeAndHash(multipartFile, target)
-        } catch (ex: Exception) {
-            deletePathQuietly(target)
+        check(activeUploads.add(target)) { "Local upload path is already in use." }
+        val channel = try {
+            FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        } catch (ex: Throwable) {
+            activeUploads.remove(target)
             throw ex
         }
-        return StoredUpload(
-            metadata = StoredFile(
-                id = identifier,
-                ownerId = ownerId,
-                originalFilename = originalFilename,
-                storedFilename = storedFilename,
-                relativePath = relativePath,
-                contentType = multipartFile.contentType?.take(255),
-                sizeBytes = multipartFile.size,
-                sha256 = sha256,
-            ),
-            path = target,
-        )
+        try {
+            // The orphan sweep tries the same lock. Keep it through the outer transaction's completion.
+            channel.lock(UPLOAD_LOCK_OFFSET, 1L, false)
+            val sha256 = writeAndHash(multipartFile, channel)
+            if (channel.size() != sizeBytes) throw IOException("Upload stream length differs from multipart metadata.")
+            return StoredUpload(
+                metadata = StoredFile(
+                    id = identifier,
+                    ownerId = ownerId,
+                    originalFilename = originalFilename,
+                    storedFilename = storedFilename,
+                    relativePath = relativePath,
+                    contentType = contentType,
+                    sizeBytes = sizeBytes,
+                    sha256 = sha256,
+                ),
+                path = target,
+                channel = channel,
+            )
+        } catch (ex: Throwable) {
+            closeUploadChannel(channel, identifier, target)
+            deleteLocalContent(identifier, target)
+            throw ex
+        }
     }
 
-    private fun writeAndHash(file: MultipartFile, target: Path): String {
+    private fun writeAndHash(file: MultipartFile, channel: FileChannel): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream.use { input ->
-            Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { output ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    digest.update(buffer, 0, read)
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            val bytes = ByteBuffer.wrap(buffer)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                bytes.clear().limit(read)
+                while (bytes.hasRemaining()) {
+                    channel.write(bytes)
                 }
+                digest.update(buffer, 0, read)
             }
         }
         return HexFormat.of().formatHex(digest.digest())
@@ -346,17 +469,18 @@ class FileServiceImpl(
             restoreStagedFiles(staged)
             throw ex
         }
-        if (!synchronizationActive) staged.forEach { deletePathQuietly(it.stagedPath) }
+        if (!synchronizationActive) staged.forEach { deleteLocalContent(it.fileId, it.stagedPath) }
     }
 
     private fun registerDeletionSynchronization(staged: List<StagedDeletion>) {
         TransactionSynchronizationManager.registerSynchronization(
             object : TransactionSynchronization {
                 override fun afterCompletion(status: Int) {
-                    if (status == TransactionSynchronization.STATUS_COMMITTED) {
-                        staged.forEach { deletePathQuietly(it.stagedPath) }
-                    } else {
-                        restoreStagedFiles(staged)
+                    when (status) {
+                        TransactionSynchronization.STATUS_COMMITTED ->
+                            staged.forEach { deleteLocalContent(it.fileId, it.stagedPath) }
+                        TransactionSynchronization.STATUS_ROLLED_BACK -> restoreStagedFiles(staged)
+                        else -> log.warn("Unknown deletion transaction status for files {}", staged.map { it.fileId })
                     }
                 }
             },
@@ -366,21 +490,129 @@ class FileServiceImpl(
     private fun stageForDeletion(stored: StoredFile): StagedDeletion? {
         val originalPath = resolveStoredPath(stored.relativePath)
         if (!Files.exists(originalPath)) return null
-        val stagedPath = storageRoot.resolve(DELETION_STAGING_DIRECTORY)
-            .resolve("${stored.id}-${UUID.randomUUID()}")
+        val stagedPath = deletionRoot.resolve("${stored.id}-${UUID.randomUUID()}")
         Files.createDirectories(stagedPath.parent)
+        check(Files.isDirectory(deletionRoot, NOFOLLOW_LINKS)) { "File deletion staging must be a directory." }
         moveFile(originalPath, stagedPath)
-        return StagedDeletion(originalPath, stagedPath)
+        return StagedDeletion(stored.id, originalPath, stagedPath)
     }
 
     private fun restoreStagedFiles(staged: List<StagedDeletion>) {
         staged.asReversed().forEach { deletion ->
-            runCatching {
-                if (Files.exists(deletion.stagedPath) && !Files.exists(deletion.originalPath)) {
-                    moveFile(deletion.stagedPath, deletion.originalPath)
-                }
+            try {
+                restoreStagedFile(deletion.stagedPath, deletion.originalPath)
+            } catch (ex: IOException) {
+                log.warn("Unable to restore local file {} from {}", deletion.fileId, deletion.stagedPath, ex)
             }
         }
+    }
+
+    private fun restoreStagedFile(stagedPath: Path, originalPath: Path): Boolean {
+        if (Files.notExists(stagedPath, NOFOLLOW_LINKS) || Files.exists(originalPath, NOFOLLOW_LINKS)) return false
+        Files.createDirectories(originalPath.parent)
+        return try {
+            Files.move(stagedPath, originalPath)
+            true
+        } catch (_: FileAlreadyExistsException) {
+            // Keep the staged copy for reconciliation if a concurrent restore created the target.
+            false
+        } catch (ex: NoSuchFileException) {
+            if (!Files.isRegularFile(originalPath, NOFOLLOW_LINKS)) throw ex
+            false
+        }
+    }
+
+    internal fun reconcileStorage(transactions: TransactionOperations, orphanCutoff: FileTime) {
+        var failed = 0
+        var restored = 0
+        var removed = 0
+        try {
+            if (Files.isDirectory(deletionRoot, NOFOLLOW_LINKS)) {
+                Files.newDirectoryStream(deletionRoot).use { entries ->
+                    for (path in entries) {
+                        val match = STAGED_FILENAME.matchEntire(path.fileName.toString()) ?: continue
+                        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) continue
+                        val id = UUID.fromString(match.groupValues[1])
+                        try {
+                            // A live deletion holds this row lock until its database outcome is known.
+                            transactions.executeWithoutResult {
+                                val record = fileRepository.findAllByIdForUpdate(listOf(id)).singleOrNull()
+                                if (record == null) {
+                                    if (Files.deleteIfExists(path)) removed++
+                                } else if (Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+                                    val original = resolveStoredPath(record.relativePath)
+                                    check(record.storage == LOCAL_STORAGE && Files.size(path) == record.sizeBytes) {
+                                        "Staged content differs from file metadata."
+                                    }
+                                    if (Files.notExists(original, NOFOLLOW_LINKS)) {
+                                        if (restoreStagedFile(path, original)) restored++
+                                    } else {
+                                        check(
+                                            Files.isRegularFile(original, NOFOLLOW_LINKS) &&
+                                                Files.mismatch(original, path) == -1L,
+                                        ) {
+                                            "Original and staged file content differ."
+                                        }
+                                        if (Files.deleteIfExists(path)) removed++
+                                    }
+                                }
+                            }
+                        } catch (ex: Exception) {
+                            failed++
+                            log.warn("Unable to reconcile staged local file {} at {}", id, path, ex)
+                        }
+                    }
+                }
+            }
+        } catch (ex: Exception) {
+            failed++
+            log.warn("Unable to scan local file deletion staging at {}", deletionRoot, ex)
+        }
+        try {
+            Files.find(storageRoot, 4, { path, attributes ->
+                attributes.isRegularFile && attributes.lastModifiedTime() < orphanCutoff &&
+                    STORAGE_DATE_PATH.matches(storageRoot.relativize(path).joinToString("/") { it.toString() })
+            }).use { entries ->
+                val candidates = entries.iterator().asSequence().map { path ->
+                    UUID.fromString(path.fileName.toString().substringBefore('.')) to path
+                }
+                for (batch in candidates.chunked(RECONCILIATION_BATCH_SIZE)) {
+                    val existingIds = fileRepository.findAllById(batch.map { (id, _) -> id })
+                        .mapTo(mutableSetOf(), StoredFile::id)
+                    for ((id, path) in batch) {
+                        if (id in existingIds || path in activeUploads) continue
+                        try {
+                            if (removeOrphan(id, path, orphanCutoff)) removed++
+                        } catch (ex: Exception) {
+                            failed++
+                            log.warn("Unable to reconcile local upload {} at {}", id, path, ex)
+                        }
+                    }
+                }
+            }
+        } catch (ex: Exception) {
+            failed++
+            log.warn("Unable to scan local uploads at {}", storageRoot, ex)
+        }
+        if (failed + restored + removed > 0) {
+            log.info("Local file reconciliation restored={} removed={} failed={}", restored, removed, failed)
+        }
+    }
+
+    private fun removeOrphan(id: UUID, path: Path, cutoff: FileTime): Boolean {
+        val orphan = try {
+            FileChannel.open(path, StandardOpenOption.WRITE, NOFOLLOW_LINKS).use { channel ->
+                val lock = channel.tryLock(UPLOAD_LOCK_OFFSET, 1L, false) ?: return false
+                lock.use {
+                    Files.getLastModifiedTime(path, NOFOLLOW_LINKS) < cutoff && !fileRepository.existsById(id)
+                }
+            }
+        } catch (_: OverlappingFileLockException) {
+            return false
+        } catch (_: NoSuchFileException) {
+            return false
+        }
+        return orphan && Files.deleteIfExists(path)
     }
 
     private fun moveFile(source: Path, target: Path) {
@@ -420,16 +652,37 @@ class FileServiceImpl(
         return if (extension.matches(EXTENSION_PATTERN)) ".${extension.lowercase(Locale.ROOT)}" else ""
     }
 
-    private fun deletePathQuietly(path: Path) {
-        runCatching { Files.deleteIfExists(path) }
+    private fun deleteLocalContent(id: UUID, path: Path) {
+        try {
+            Files.deleteIfExists(path)
+        } catch (ex: IOException) {
+            log.warn("Unable to remove local file {} at {}", id, path, ex)
+        }
+    }
+
+    private fun finishUpload(upload: StoredUpload, removeContent: Boolean) {
+        closeUploadChannel(upload.channel, upload.metadata.id, upload.path)
+        if (removeContent) deleteLocalContent(upload.metadata.id, upload.path)
+    }
+
+    private fun closeUploadChannel(channel: FileChannel, id: UUID, path: Path) {
+        try {
+            channel.close()
+        } catch (ex: IOException) {
+            log.warn("Unable to close local upload {} at {}", id, path, ex)
+        } finally {
+            activeUploads.remove(path)
+        }
     }
 
     private data class StoredUpload(
         val metadata: StoredFile,
         val path: Path,
+        val channel: FileChannel,
     )
 
     private data class StagedDeletion(
+        val fileId: UUID,
         val originalPath: Path,
         val stagedPath: Path,
     )
@@ -440,6 +693,13 @@ class FileServiceImpl(
         const val DELETE_CHARACTER = 127
         const val LOCAL_STORAGE = "local"
         const val DELETION_STAGING_DIRECTORY = ".deleting"
+        const val UPLOAD_LOCK_OFFSET = Long.MAX_VALUE - 1
+        const val RECONCILIATION_BATCH_SIZE = 256
+        const val UUID_PATTERN = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        val STAGED_FILENAME = Regex("($UUID_PATTERN)-$UUID_PATTERN")
+        val STORAGE_DATE_PATH = Regex("[0-9]{4}/[0-9]{2}/[0-9]{2}/$UUID_PATTERN(?:\\.[a-z0-9]{1,10})?")
         val EXTENSION_PATTERN = Regex("[A-Za-z0-9]{1,10}")
+        // Some platforms drop a process's file locks when another channel to the same file closes.
+        val activeUploads: MutableSet<Path> = ConcurrentHashMap.newKeySet()
     }
 }

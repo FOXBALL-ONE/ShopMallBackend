@@ -3,9 +3,12 @@ package top.foxball.shopmall.service.impl
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.core.io.ClassPathResource
 import org.springframework.data.redis.core.StringRedisTemplate
+import org.springframework.data.redis.core.script.DefaultRedisScript
 import org.springframework.mail.javamail.JavaMailSender
 import org.springframework.mail.javamail.MimeMessageHelper
 import org.springframework.stereotype.Service
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import top.foxball.shopmall.config.MailProperties
 import top.foxball.shopmall.handler.EmailSendFailedException
 import top.foxball.shopmall.handler.VerificationCodeInvalidException
@@ -15,15 +18,16 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Duration
+import java.util.UUID
 
 /**
  * [MailService] 的实现：验证码记录、校验失败计数、发送间隔锁、每日计数与 IP 计数均经
  * [StringRedisTemplate] 以可读 key 存储（见 [top.foxball.shopmall.config.RedisTemplateConfig] 关于可读 key 的说明）。
  *
- * - 验证码记录：`mail:verification:code:{email}` → Redis Hash{code,ua,uid}，TTL = [MailProperties.ttlSeconds]
+ * - 验证码记录：`mail:verification:code:{email}` → Redis Hash{code,ua,uid,issueId,reservation}，TTL = [MailProperties.ttlSeconds]
  * - 校验失败计数：`mail:verification:attempts:{email}`，首次失败起 TTL = [MailProperties.ttlSeconds]；
  *   签发新验证码或校验通过时清零，达 [MailProperties.maxAttempts] 后拒绝继续校验
- * - 发送间隔锁：`mail:verification:lock:{email}`，TTL = [MailProperties.sendIntervalSeconds]
+ * - 发送间隔锁：`mail:verification:lock:{email}`，先保留投递窗口，成功后设为 [MailProperties.sendIntervalSeconds]
  * - 每日计数：`mail:verification:daily:{email}`，首次自增起 24 小时失效
  * - IP 计数：`mail:verification:ip:{ip}`，首次自增起 1 小时失效；达 [MailProperties.ipHourlyLimit] 后拒绝
  *
@@ -46,17 +50,13 @@ class MailServiceImpl(
         .use { it.readText() }
 
     override fun sendCode(email: String, userAgent: String, userId: Long?, ip: String) {
-        val target = normalizeEmail(email)
+        val target = normalizeAccountEmail(email)
 
         // 单 IP 频率限制：限制同一来源 IP 跨邮箱的发送总量，防止遍历邮箱轰炸
         val ipCountKey = ipKey(ip)
         val sentFromIp = redis.opsForValue().get(ipCountKey)?.toLongOrNull() ?: 0L
         if (sentFromIp >= properties.ipHourlyLimit) {
             throw VerificationCodeRateLimitException("请求过于频繁，请稍后再试")
-        }
-        // 发送间隔锁：同一邮箱短时间内只允许一次，避免邮件轰炸
-        if (redis.hasKey(lockKey(target))) {
-            throw VerificationCodeRateLimitException("验证码发送过于频繁，请稍后再试")
         }
         // 每日上限：超过则拒绝，防止针对单一邮箱的持续骚扰
         val dailyKey = dailyKey(target)
@@ -65,29 +65,58 @@ class MailServiceImpl(
             throw VerificationCodeRateLimitException("今日验证码发送次数已达上限")
         }
 
-        // 先存后发：即使投递失败也只是留下一条过期记录，不影响用户立即重试
+        val lockValue = UUID.randomUUID().toString()
+        val deliveryLease = Duration.ofSeconds(maxOf(properties.ttlSeconds, properties.sendIntervalSeconds))
+        if (redis.opsForValue().setIfAbsent(
+                lockKey(target), lockValue, deliveryLease,
+            ) != true
+        ) {
+            throw VerificationCodeRateLimitException("验证码发送过于频繁，请稍后再试")
+        }
+
         val code = generateCode()
-        val fields = hashMapOf(
-            FIELD_CODE to code,
-            FIELD_UA to userAgent,
-            FIELD_UID to (userId?.toString() ?: ""),
-        )
-        codes.putAll(codeKey(target), fields)
-        redis.expire(codeKey(target), Duration.ofSeconds(properties.ttlSeconds))
-        // 新验证码重置失败计数：每个验证码都获得完整的校验预算
-        redis.delete(attemptsKey(target))
+        try {
+            sendMail(target, code)
+            // 只有本次投递仍持有发送窗口时，才替换验证码并重置校验次数。
+            if (redis.execute(
+                    publishCode,
+                    listOf(lockKey(target), codeKey(target), attemptsKey(target)),
+                    lockValue, code, userAgent, userId?.toString().orEmpty(),
+                    properties.ttlSeconds.toString(), properties.sendIntervalSeconds.toString(),
+                ) != 1L
+            ) {
+                throw EmailSendFailedException()
+            }
+        } catch (ex: RuntimeException) {
+            runCatching { redis.execute(releaseSendLock, listOf(lockKey(target)), lockValue) }
+                .onFailure(ex::addSuppressed)
+            throw ex
+        }
 
-        sendMail(target, code)
-
-        // 投递成功后再记账：设置间隔锁、累计当日次数与 IP 计数（均为首次自增时设置 TTL）
-        redis.opsForValue().set(lockKey(target), "1", Duration.ofSeconds(properties.sendIntervalSeconds))
+        // 投递成功后累计当日次数与 IP 计数（均为首次自增时设置 TTL）
         incrementWithTtl(dailyKey, Duration.ofDays(1))
         incrementWithTtl(ipCountKey, Duration.ofHours(1))
     }
 
     override fun verifyCode(email: String, code: String, userAgent: String, userId: Long?) {
-        val target = normalizeEmail(email)
+        verifyCode(email, code, userAgent, userId, reserveInTransaction = false) {}
+    }
+
+    override fun verifyCode(email: String, code: String, userAgent: String, userId: Long?, beforeConsume: () -> Unit) {
+        verifyCode(email, code, userAgent, userId, reserveInTransaction = true, beforeConsume = beforeConsume)
+    }
+
+    private fun verifyCode(
+        email: String,
+        code: String,
+        userAgent: String,
+        userId: Long?,
+        reserveInTransaction: Boolean,
+        beforeConsume: () -> Unit,
+    ) {
+        val target = normalizeAccountEmail(email)
         val attemptsKey = attemptsKey(target)
+        val codeKey = codeKey(target)
 
         // 频率限制：同一邮箱错误次数达上限即拒绝，避免对 6 位验证码暴力枚举
         val failed = redis.opsForValue().get(attemptsKey)?.toIntOrNull() ?: 0
@@ -95,7 +124,7 @@ class MailServiceImpl(
             throw VerificationCodeRateLimitException("验证码错误次数过多，请重新获取验证码")
         }
 
-        val fields = codes.entries(codeKey(target))
+        val fields = codes.entries(codeKey)
         if (fields.isEmpty()) throw VerificationCodeInvalidException()
         val storedCode = fields[FIELD_CODE] ?: throw VerificationCodeInvalidException()
         val storedUa = fields[FIELD_UA] ?: throw VerificationCodeInvalidException()
@@ -113,13 +142,31 @@ class MailServiceImpl(
             throw VerificationCodeInvalidException()
         }
 
-        // 一次性：校验通过后清除验证码与失败计数
-        redis.delete(codeKey(target))
-        redis.delete(attemptsKey)
+        beforeConsume()
+        val transactional = reserveInTransaction && TransactionSynchronizationManager.isActualTransactionActive() &&
+            TransactionSynchronizationManager.isSynchronizationActive()
+        val reservation = if (transactional) UUID.randomUUID().toString() else ""
+        if (redis.execute(
+                reserveOrConsumeCode, listOf(codeKey, attemptsKey),
+                storedCode, storedUa, fields[FIELD_UID].orEmpty(), fields[FIELD_ISSUE_ID].orEmpty(), reservation,
+            ) != 1L
+        ) {
+            throw VerificationCodeInvalidException()
+        }
+        if (transactional) {
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCompletion(status: Int) {
+                    // 提交状态不明时让预占随原验证码过期。
+                    val action = when (status) {
+                        TransactionSynchronization.STATUS_COMMITTED -> "consume"
+                        TransactionSynchronization.STATUS_ROLLED_BACK -> "release"
+                        else -> return
+                    }
+                    redis.execute(completeReservation, listOf(codeKey, attemptsKey), reservation, action)
+                }
+            })
+        }
     }
-
-    /** 邮箱归一化为小写并去空白，确保 send/verify 两端命中同一 Redis key。 */
-    private fun normalizeEmail(email: String): String = email.trim().lowercase()
 
     private fun codeKey(email: String): String = "$KEY_PREFIX_CODE$email"
     private fun attemptsKey(email: String): String = "$KEY_PREFIX_ATTEMPTS$email"
@@ -166,6 +213,58 @@ class MailServiceImpl(
     private fun resolveFrom(): String = properties.from.ifBlank { mailUsername }
 
     private companion object {
+        val publishCode = DefaultRedisScript(
+            """
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+                return 0
+            end
+            redis.call('DEL', KEYS[2], KEYS[3])
+            redis.call('HSET', KEYS[2], 'issueId', ARGV[1], 'code', ARGV[2], 'ua', ARGV[3], 'uid', ARGV[4])
+            redis.call('EXPIRE', KEYS[2], ARGV[5])
+            redis.call('EXPIRE', KEYS[1], ARGV[6])
+            return 1
+            """.trimIndent(),
+            Long::class.java,
+        )
+        val reserveOrConsumeCode = DefaultRedisScript(
+            """
+            if redis.call('HGET', KEYS[1], 'code') == ARGV[1]
+                and redis.call('HGET', KEYS[1], 'ua') == ARGV[2]
+                and redis.call('HGET', KEYS[1], 'uid') == ARGV[3]
+                and (redis.call('HGET', KEYS[1], 'issueId') or '') == ARGV[4]
+                and redis.call('HEXISTS', KEYS[1], 'reservation') == 0 then
+                if ARGV[5] == '' then
+                    redis.call('DEL', KEYS[1], KEYS[2])
+                else
+                    redis.call('HSET', KEYS[1], 'reservation', ARGV[5])
+                end
+                return 1
+            end
+            return 0
+            """.trimIndent(),
+            Long::class.java,
+        )
+        val releaseSendLock = DefaultRedisScript(
+            """
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                return redis.call('DEL', KEYS[1])
+            end
+            return 0
+            """.trimIndent(),
+            Long::class.java,
+        )
+        val completeReservation = DefaultRedisScript(
+            """
+            if redis.call('HGET', KEYS[1], 'reservation') == ARGV[1] then
+                if ARGV[2] == 'consume' then
+                    return redis.call('DEL', KEYS[1], KEYS[2])
+                end
+                return redis.call('HDEL', KEYS[1], 'reservation')
+            end
+            return 0
+            """.trimIndent(),
+            Long::class.java,
+        )
         const val KEY_PREFIX_CODE = "mail:verification:code:"
         const val KEY_PREFIX_ATTEMPTS = "mail:verification:attempts:"
         const val KEY_PREFIX_LOCK = "mail:verification:lock:"
@@ -174,6 +273,7 @@ class MailServiceImpl(
         const val FIELD_CODE = "code"
         const val FIELD_UA = "ua"
         const val FIELD_UID = "uid"
+        const val FIELD_ISSUE_ID = "issueId"
         val secureRandom = SecureRandom()
     }
 }

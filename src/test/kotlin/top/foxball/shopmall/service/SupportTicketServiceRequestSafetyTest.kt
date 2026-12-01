@@ -3,6 +3,7 @@ package top.foxball.shopmall.service
 import org.junit.jupiter.api.BeforeEach
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyList
+import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.doThrow
@@ -50,7 +51,7 @@ class SupportTicketServiceRequestSafetyTest {
     private val adminAccessService = mock(AdminAccessService::class.java)
     private val fileService = mock(FileService::class.java)
     private val requestProtection = mock(SupportTicketRequestProtection::class.java)
-    private val idempotencyToken = SupportTicketRequestProtection.Token("key", "pending", "completed:")
+    private val idempotencyToken = SupportTicketRequestProtection.Token("create", 7, "key-hash", "fingerprint")
     private val now = Instant.parse("2026-08-03T02:00:00Z")
     private val service = SupportTicketServiceImpl(
         supportTicketRepository,
@@ -70,7 +71,7 @@ class SupportTicketServiceRequestSafetyTest {
         `when`(requestProtection.normalizeIdempotencyKey(anyString())).thenAnswer { it.getArgument(0) }
         `when`(requestProtection.fingerprint(anyList(), anyList())).thenReturn("fingerprint")
         `when`(
-            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
+            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean()),
         ).thenReturn(SupportTicketRequestProtection.Acquisition.Acquired(idempotencyToken))
     }
 
@@ -228,7 +229,7 @@ class SupportTicketServiceRequestSafetyTest {
             updatedAt = now,
         )
         `when`(
-            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
+            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean()),
         ).thenReturn(SupportTicketRequestProtection.Acquisition.Completed(12))
         `when`(supportTicketRepository.findByIdAndCustomerId(12, 7)).thenReturn(ticket)
 
@@ -252,7 +253,7 @@ class SupportTicketServiceRequestSafetyTest {
     @Test
     fun `pending create request fails without performing business side effects`() {
         `when`(
-            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
+            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean()),
         ).thenReturn(SupportTicketRequestProtection.Acquisition.Pending)
 
         assertFailsWith<SupportTicketRequestInProgressException> {
@@ -296,7 +297,7 @@ class SupportTicketServiceRequestSafetyTest {
         val attachment = SupportTicketMessageAttachment(id = 26, message = message, file = file)
         `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
         `when`(
-            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
+            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean()),
         ).thenReturn(SupportTicketRequestProtection.Acquisition.Completed(20))
         `when`(supportTicketMessageRepository.findByIdAndTicket_Id(20, 3)).thenReturn(message)
         `when`(supportTicketMessageAttachmentRepository.findAllWithFileByMessageIds(listOf(20)))
@@ -339,7 +340,7 @@ class SupportTicketServiceRequestSafetyTest {
         }
         `when`(supportTicketRepository.findById(3)).thenReturn(Optional.of(ticket))
         `when`(
-            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
+            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean()),
         ).thenReturn(SupportTicketRequestProtection.Acquisition.Completed(3))
 
         val result = service.updateByAdmin(

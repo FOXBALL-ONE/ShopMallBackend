@@ -2,6 +2,7 @@ package top.foxball.shopmall.service
 
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyList
+import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.inOrder
@@ -38,7 +39,7 @@ import top.foxball.shopmall.repository.SupportTicketRepository
 import top.foxball.shopmall.service.impl.SupportTicketServiceImpl
 import java.time.Clock
 import java.time.Instant
-import java.nio.file.Path
+import org.springframework.core.io.ByteArrayResource
 import java.time.ZoneOffset
 import java.util.Optional
 import java.util.UUID
@@ -55,7 +56,7 @@ class SupportTicketServiceImplTest {
     private val adminAccessService = mock(AdminAccessService::class.java)
     private val fileService = mock(FileService::class.java)
     private val requestProtection = mock(SupportTicketRequestProtection::class.java)
-    private val idempotencyToken = SupportTicketRequestProtection.Token("key", "pending", "completed:")
+    private val idempotencyToken = SupportTicketRequestProtection.Token("create", 7, "key-hash", "fingerprint")
     private val now = Instant.parse("2026-08-03T02:00:00Z")
     private val service = SupportTicketServiceImpl(
         supportTicketRepository,
@@ -76,7 +77,7 @@ class SupportTicketServiceImplTest {
         `when`(requestProtection.normalizeIdempotencyKey(anyString())).thenAnswer { it.getArgument(0) }
         `when`(requestProtection.fingerprint(anyList(), anyList())).thenReturn("fingerprint")
         `when`(
-            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString()),
+            requestProtection.acquire(anyString(), anyLong(), anyString(), anyString(), anyBoolean()),
         ).thenReturn(SupportTicketRequestProtection.Acquisition.Acquired(idempotencyToken))
     }
     @Test
@@ -644,7 +645,7 @@ class SupportTicketServiceImplTest {
         val ticket = ticket(SupportTicketStatus.RESOLVED)
         val file = StoredFile(originalFilename = "evidence.txt")
         val attachment = SupportTicketMessageAttachment(id = 25, file = file)
-        val downloadable = DownloadableFile(Path.of("evidence.txt"), "evidence.txt", "text/plain", 12)
+        val downloadable = DownloadableFile(ByteArrayResource("ticket notes".toByteArray()), "evidence.txt", "text/plain", 12)
         `when`(adminAccessService.requireTicketStaff(77, forUpdate = false)).thenReturn(agent)
         `when`(adminAccessService.requireTicketStaff(99, forUpdate = false)).thenReturn(admin)
         `when`(adminAccessService.requireTicketStaff(77, forUpdate = true)).thenReturn(agent)

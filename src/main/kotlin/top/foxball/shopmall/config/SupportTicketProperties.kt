@@ -13,7 +13,7 @@ data class SupportTicketProperties(
     val messageRateLimit: Int = 30,
     /** 工单消息限流窗口，单位秒。 */
     val messageRateWindowSeconds: Long = 60,
-    /** 工单幂等记录在 Redis 中的保存时间，单位秒。 */
+    /** 工单幂等结果和 Redis 占用的有效期，单位秒。 */
     val idempotencyTtlSeconds: Long = 900,
     /** 单条工单消息允许的最大附件数量。 */
     val maxFilesPerMessage: Int = 10,

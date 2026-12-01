@@ -25,6 +25,7 @@ import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.ProductVariantListAggregate
 import top.foxball.shopmall.repository.AdminProductVariantListRow
 import top.foxball.shopmall.repository.ProductVariantRepository
+import top.foxball.shopmall.repository.ShoppingCartRepository
 import java.math.BigDecimal
 import top.foxball.shopmall.service.impl.AdminProductServiceImpl
 import java.time.LocalDateTime
@@ -39,9 +40,10 @@ class AdminProductServiceImplTest {
     private val orderItemRepository = mock(OrderItemRepository::class.java)
     private val stockAdjustmentRepository = mock(ProductStockAdjustmentRepository::class.java)
     private val productTypeRepository = mock(ProductTypeRepository::class.java)
+    private val shoppingCartRepository = mock(ShoppingCartRepository::class.java)
     private val service = AdminProductServiceImpl(
         productRepository, variantRepository, orderItemRepository, stockAdjustmentRepository, productTypeRepository,
-        mock(AdminAccessService::class.java), mock(OutboxEventRepository::class.java),
+        shoppingCartRepository, mock(AdminAccessService::class.java), mock(OutboxEventRepository::class.java),
     )
 
     @Test
@@ -137,7 +139,7 @@ class AdminProductServiceImplTest {
         val error = assertFailsWith<ParamErrorException> { service.permanentlyDelete(listOf(20, 10, 20)) }
 
         assertTrue(error.message.orEmpty().contains("历史订单"))
-        val sequence = inOrder(variantRepository, productRepository, productTypeRepository, orderItemRepository)
+        val sequence = inOrder(variantRepository, productRepository, productTypeRepository, orderItemRepository, shoppingCartRepository)
         sequence.verify(productRepository).findProductTypeIdById(10)
         sequence.verify(productRepository).findProductTypeIdById(20)
         sequence.verify(productTypeRepository).findByIdForUpdate(1)
@@ -179,7 +181,7 @@ class AdminProductServiceImplTest {
 
         assertEquals(2, service.permanentlyDelete(listOf(20, 10, 20)))
 
-        val sequence = inOrder(variantRepository, productRepository, productTypeRepository, orderItemRepository)
+        val sequence = inOrder(variantRepository, productRepository, productTypeRepository, orderItemRepository, shoppingCartRepository)
         sequence.verify(productRepository).findProductTypeIdById(10)
         sequence.verify(productRepository).findProductTypeIdById(20)
         sequence.verify(productTypeRepository).findByIdForUpdate(1)
@@ -187,6 +189,7 @@ class AdminProductServiceImplTest {
         sequence.verify(variantRepository).findAllByProductIdsForUpdate(listOf(10, 20))
         sequence.verify(orderItemRepository).existsByProductIdIn(listOf(10, 20))
         sequence.verify(orderItemRepository).existsByVariantIdIn(listOf(21, 31))
+        sequence.verify(shoppingCartRepository).lockCartIdsByProductIdsForUpdate(listOf(10, 20))
         sequence.verify(productRepository).deleteCartItemsForProducts(listOf(10, 20))
         sequence.verify(productRepository).deleteReviewsForProducts(listOf(10, 20))
         sequence.verify(productRepository).deleteAll(listOf(first, second))
@@ -215,6 +218,7 @@ class AdminProductServiceImplTest {
 
         verifyNoInteractions(
             productRepository, variantRepository, orderItemRepository, stockAdjustmentRepository, productTypeRepository,
+            shoppingCartRepository,
         )
     }
 

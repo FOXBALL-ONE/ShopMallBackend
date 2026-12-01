@@ -56,6 +56,22 @@ interface StoredFileRepository : JpaRepository<StoredFile, UUID> {
     fun findReferencedProductMediaIds(ids: Collection<UUID>): Set<UUID> =
         findReferencedProductMediaFiles(ids).mapTo(linkedSetOf(), StoredFile::id)
 
+    @Query(
+        value = """
+            select u.avatar from users u where exists (
+                select 1 from file_metadata f where f.id in (:ids)
+                and u.avatar ~* concat('(^|/)api/product-images/', cast(f.id as varchar), '([?#]|$)')
+            )
+            union
+            select c.image_url from home_recommendation_categories c where exists (
+                select 1 from file_metadata f where f.id in (:ids)
+                and c.image_url ~* concat('(^|/)api/product-images/', cast(f.id as varchar), '([?#]|$)')
+            )
+        """,
+        nativeQuery = true,
+    )
+    fun findCandidateAvatarOrHomeCategoryImageUrls(@Param("ids") ids: Collection<UUID>): List<String>
+
     @Query("select distinct a.file.id from SupportTicketMessageAttachment a where a.file.id in :ids")
     fun findReferencedTicketAttachmentIds(@Param("ids") ids: Collection<UUID>): Set<UUID>
 }

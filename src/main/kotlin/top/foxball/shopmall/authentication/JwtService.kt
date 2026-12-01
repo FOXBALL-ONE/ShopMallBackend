@@ -69,6 +69,7 @@ class JwtService(secret: String) {
         val development: Boolean = false,
         val adminSession: Boolean = false,
         val authVersion: Long? = null,
+        val environmentAuthVersion: Long = 0,
     )
 
     /**
@@ -102,6 +103,7 @@ class JwtService(secret: String) {
         development: Boolean = false,
         adminSession: Boolean = false,
         authVersion: Long? = null,
+        environmentAuthVersion: Long = 0,
     ): IssuedToken {
         require(ttlSeconds > 0) { "JWT 有效期必须大于 0" }
         require(runCatching { UUID.fromString(jti) }.isSuccess) { "jti 必须是合法 UUID" }
@@ -118,6 +120,9 @@ class JwtService(secret: String) {
         require(validSessionBinding(role, supportGrant, sessionVersion, authVersion, adminSession)) {
             "令牌的授权模式、角色或会话入口不匹配"
         }
+        require(environmentAuthVersion >= 0 && (authVersion == null || environmentAuthVersion == 0L)) {
+            "环境会话版本无效"
+        }
         require(!development || type == TokenType.ACCESS && role == "ADMIN") { "开发令牌必须是管理员访问令牌" }
         // iat/exp 约定为秒级，统一截断到秒，使签发与回读的时间戳严格相等；以 UTC 表达以匹配 JWT 纪元定义
         val now = LocalDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS)
@@ -129,6 +134,7 @@ class JwtService(secret: String) {
             if (supportGrant != null) append(""","grant":"$supportGrant"""")
             if (sessionVersion != null) append(""","ver":"$sessionVersion"""")
             if (authVersion != null) append(""","auth_version":$authVersion""")
+            if (environmentAuthVersion > 0) append(""","env_auth_version":$environmentAuthVersion""")
             if (development) append(""","dev":true""")
             if (adminSession) append(""","aud":"admin"""")
             else if (authVersion != null) append(""","aud":"storefront"""")
@@ -224,6 +230,11 @@ class JwtService(secret: String) {
         val sessionVersion = VERSION_REGEX.find(payload)?.groupValues?.get(1)?.let(UUID::fromString)
         val authVersion = AUTH_VERSION_REGEX.find(payload)?.groupValues?.get(1)?.toLongOrNull()
         if (authVersion == null && AUTH_VERSION_PROPERTY.containsMatchIn(payload)) return null
+        val environmentAuthVersion = if (ENV_AUTH_VERSION_PROPERTY.containsMatchIn(payload)) {
+            if (authVersion != null) return null
+            ENV_AUTH_VERSION_REGEX.find(payload)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0 }
+                ?: return null
+        } else 0L
         val audience = AUDIENCE_REGEX.find(payload)?.groupValues?.get(1)
         if (audience != "admin" && audience != if (authVersion == null) null else "storefront") return null
         val adminSession = audience == "admin"
@@ -242,6 +253,7 @@ class JwtService(secret: String) {
             development = DEV_REGEX.containsMatchIn(payload),
             adminSession = adminSession,
             authVersion = authVersion,
+            environmentAuthVersion = environmentAuthVersion,
         )
     }
 
@@ -280,6 +292,8 @@ class JwtService(secret: String) {
         val VERSION_REGEX = Regex(""""ver"\s*:\s*"([^"]*)"""")
         val AUTH_VERSION_PROPERTY = Regex(""""auth_version"\s*:""")
         val AUTH_VERSION_REGEX = Regex(""""auth_version"\s*:\s*(\d+)\s*[,}]""")
+        val ENV_AUTH_VERSION_PROPERTY = Regex(""""env_auth_version"\s*:""")
+        val ENV_AUTH_VERSION_REGEX = Regex(""""env_auth_version"\s*:\s*(\d+)\s*[,}]""")
         val DEV_REGEX = Regex(""""dev"\s*:\s*true\b""")
         val AUDIENCE_REGEX = Regex(""""aud"\s*:\s*"([^"]*)"""")
     }
