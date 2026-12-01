@@ -45,8 +45,9 @@ export interface CustomerProfile {
 }
 
 export interface CustomerProfileUpdateInput {
-  first_name: string
-  last_name: string
+  first_name?: string
+  last_name?: string
+  // An empty phone, avatar or birthday clears the stored value. Omitted fields are preserved.
   phone?: string
   avatar?: string
   locale?: string
@@ -62,7 +63,7 @@ export interface CustomerProfileUpdateInput {
   weight_unit?: string
   height?: NullableNumber
   length_unit?: string
-  marketing_consent: boolean
+  marketing_consent?: boolean
 }
 
 export interface CustomerProfileUpdateResponse {

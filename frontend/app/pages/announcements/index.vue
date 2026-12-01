@@ -22,6 +22,7 @@ const filters = reactive({
   type: '' as CustomerAnnouncementType | '',
   year: '' as number | '',
 })
+let historyRequestId = 0
 
 const yearOptions = computed(() => {
   const currentYear = new Date().getFullYear()
@@ -49,6 +50,7 @@ async function loadCurrentAnnouncements() {
 }
 
 async function loadHistory() {
+  const requestId = ++historyRequestId
   isHistoryLoading.value = true
   errorMessage.value = ''
   try {
@@ -59,17 +61,19 @@ async function loadHistory() {
       ...(filters.year ? { year: filters.year } : {}),
       ...(filters.keyword.trim() ? { keyword: filters.keyword.trim() } : {}),
     })
+    if (requestId !== historyRequestId) return
     historyItems.value = response.items
     page.value = response.page
     totalPages.value = response.total_pages
     totalElements.value = response.total_elements
   } catch {
+    if (requestId !== historyRequestId) return
     historyItems.value = []
     totalPages.value = 0
     totalElements.value = 0
     errorMessage.value = t('announcement.page.loadFailed')
   } finally {
-    isHistoryLoading.value = false
+    if (requestId === historyRequestId) isHistoryLoading.value = false
   }
 }
 

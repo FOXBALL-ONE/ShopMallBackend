@@ -12,6 +12,7 @@ export interface CustomerSupportTicketOptions {
   service_types: SupportTicketOption<SupportServiceType>[]
   priorities: SupportTicketOption<SupportTicketPriority>[]
   default_priority: SupportTicketPriority
+  idempotency_ttl_seconds?: number
 }
 
 export interface CustomerSupportTicketListQuery {

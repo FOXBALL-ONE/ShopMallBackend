@@ -7,7 +7,9 @@ import ts from 'typescript'
 import * as vue from 'vue'
 import * as customerOrder from '../app/utils/customer-order.ts'
 import * as customerDisplay from '../app/utils/customer-display.ts'
+import * as backCustomerDisplay from '../../back/app/utils/customer-display.ts'
 import * as customerPayment from '../app/utils/customer-payment.ts'
+import * as backCustomerOrder from '../../back/app/utils/customer-order.ts'
 import { customerRequestDetails, customerRequestMessage } from '../app/composables/useCustomerAccountApi.ts'
 
 const require = createRequire(import.meta.url)
@@ -27,8 +29,8 @@ const i18n = {
   formatMoney: String,
 }
 
-function compile(file, expose = '') {
-  const source = readFileSync(new URL(`../app/${file}`, import.meta.url), 'utf8')
+function compile(file, expose = '', appPath = '../app/') {
+  const source = readFileSync(new URL(`${appPath}${file}`, import.meta.url), 'utf8')
     .replace('</script>', `${expose ? `\ndefineExpose({ ${expose} })\n` : ''}</script>`)
   const { descriptor, errors } = parse(source, { filename: file })
   assert.deepEqual(errors, [])
@@ -76,6 +78,29 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 
 test('order pages and cart restoration compile as Vue SFCs', () => {
   for (const file of [accountOrders, logistics, orderDetail, paymentResult, paymentCancelled, rebuy]) compile(file)
+})
+
+test('both order lists show the current payment state after a refund reversal and lost dispute', () => {
+  const order = { status: 'REFUNDED', payment_status: 'CANCELLED', payment_cancellation_pending: false }
+  const storefronts = [
+    { path: '../app/', display: customerDisplay, orders: customerOrder },
+    { path: '../../back/app/', display: backCustomerDisplay, orders: backCustomerOrder },
+  ]
+  for (const { path, display, orders } of storefronts) {
+    compile(accountOrders, '', path)
+    const page = readFileSync(new URL(`${path}${accountOrders}`, import.meta.url), 'utf8')
+    assert.match(page, /t\(customerOrderPaymentLabelKey\(order\)\)/)
+    assert.match(page, /customerOrderFulfillmentStatus\(order\)/)
+    assert.equal(display.customerOrderPaymentLabelKey(order), 'orderPaymentStatus.CANCELLED')
+    assert.equal(display.customerOrderDisplayStatus(order), 'CANCELLED')
+    assert.equal(display.customerPaymentResultState(order), 'failed')
+    assert.equal(orders.customerOrderFulfillmentStatus(order), 'UNSHIPPED')
+
+    const refunded = { ...order, payment_status: 'REFUNDED', shipped_at: '2026-11-26T12:00:00' }
+    assert.equal(display.customerOrderPaymentLabelKey(refunded), 'orderPaymentStatus.REFUNDED')
+    assert.equal(orders.customerOrderFulfillmentStatus(refunded), 'SHIPPED')
+    assert.equal(display.customerOrderPaymentLabelKey({ ...order, payment_cancellation_pending: true }), 'customerPayment.cancelling')
+  }
 })
 
 test('fulfillment survives refunds and a single parcel cannot mark a whole order delivered', () => {

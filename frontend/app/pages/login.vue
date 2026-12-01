@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import type { ApiResult } from '~/types/http'
+import { resolveStorefrontPath } from '~/utils/announcementActionUrl'
 
 type AuthMode = 'login' | 'register'
 
@@ -28,6 +29,8 @@ const authApi = useCustomerAuthApi()
 
 const mode = ref<AuthMode>(route.query.mode === 'register' ? 'register' : 'login')
 const isSubmitting = ref(false)
+const formReady = ref(false)
+onMounted(() => { formReady.value = true })
 const isSendingCode = ref(false)
 const showLoginPassword = ref(false)
 const showRegisterPassword = ref(false)
@@ -52,9 +55,7 @@ const registerForm = reactive({
 const redirectTarget = computed(() => {
   const redirect = Array.isArray(route.query.redirect) ? route.query.redirect[0] : route.query.redirect
 
-  return typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')
-    ? redirect
-    : '/'
+  return resolveStorefrontPath(router, redirect) ?? '/'
 })
 
 const codeButtonLabel = computed(() => {
@@ -288,7 +289,7 @@ onBeforeUnmount(() => {
           </div>
 
           <Transition name="form-shift" mode="out-in">
-            <form v-if="mode === 'login'" key="login" class="auth-form" @submit.prevent="submitLogin">
+            <form v-if="mode === 'login'" key="login" class="auth-form" method="post" :inert="!formReady" @submit.prevent="submitLogin">
               <div class="form-heading">
                 <p class="eyebrow">{{ t('auth.login.eyebrow') }}</p>
                 <h2>{{ t('auth.login.titleStart') }}<br><em>{{ t('auth.login.titleEmphasis') }}</em></h2>
@@ -348,7 +349,7 @@ onBeforeUnmount(() => {
                 <span>{{ t('auth.login.sessionNote') }}</span>
               </div>
 
-              <button class="submit-button" type="submit" :disabled="isSubmitting">
+              <button class="submit-button" type="submit" :disabled="!formReady || isSubmitting">
                 <span v-if="isSubmitting" class="spinner" aria-hidden="true" />
                 <span>{{ isSubmitting ? t('auth.login.submitting') : t('auth.login.submit') }}</span>
                 <UIcon v-if="!isSubmitting" name="i-lucide-arrow-up-right" />
@@ -360,7 +361,7 @@ onBeforeUnmount(() => {
               </p>
             </form>
 
-            <form v-else key="register" class="auth-form register-form" @submit.prevent="submitRegistration">
+            <form v-else key="register" class="auth-form register-form" method="post" :inert="!formReady" @submit.prevent="submitRegistration">
               <div class="form-heading compact">
                 <p class="eyebrow">{{ t('auth.register.combinedEyebrow') }}</p>
                 <h2>{{ t('auth.register.combinedTitleStart') }}<br><em>{{ t('auth.register.combinedTitleEmphasis') }}</em></h2>
@@ -535,7 +536,7 @@ onBeforeUnmount(() => {
                 <span>{{ t('auth.register.marketing') }} <small>{{ t('auth.register.optional') }}</small></span>
               </label>
 
-              <button class="submit-button" type="submit" :disabled="isSubmitting">
+              <button class="submit-button" type="submit" :disabled="!formReady || isSubmitting">
                 <span v-if="isSubmitting" class="spinner" aria-hidden="true" />
                 <span>{{ isSubmitting ? t('auth.register.submitting') : t('auth.register.submit') }}</span>
                 <UIcon v-if="!isSubmitting" name="i-lucide-arrow-up-right" />

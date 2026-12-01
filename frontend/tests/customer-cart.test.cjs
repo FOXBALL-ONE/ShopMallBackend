@@ -8,6 +8,7 @@ const vue = require('vue')
 
 const app = path.resolve(__dirname, '../app')
 const backApp = path.resolve(__dirname, '../../back/app')
+const cartItemUpdatedAt = '2026-11-29T10:20:30.123456'
 
 function execute(file, globals = {}, imports = {}, probe = '', asyncSetup = false) {
   let source = fs.readFileSync(path.resolve(app, file), 'utf8')
@@ -39,7 +40,7 @@ function cartData(owner, ids) {
     items: ids.map(id => ({
       id, variant_id: id, product_id: id, sku: `SKU-${id}`, name: `Product ${id}`,
       color: 'BLACK', size: 'M', quantity: 1, stock: 5, product_status: 'ACTIVE',
-      purchasable: true, line_total: 10, unit_price: 10,
+      purchasable: true, line_total: 10, unit_price: 10, updated_at: cartItemUpdatedAt,
     })),
   }
 }
@@ -178,6 +179,28 @@ function harness(api, mobile = false, appDirectory = app) {
         '~/composables/useShippingPolicy': shippingPolicyImports,
       }, '\nexport { updateQuantity };').updateQuantity
     },
+    backCartPage(navigateTo) {
+      return executeStorefront('pages/cart.vue', {
+        ...globals, definePageMeta() {}, useHead() {}, navigateTo,
+        useCustomerCart: () => factory.useCustomerCart(),
+        useToast: () => ({ add: notice => notices.push(notice) }),
+      }, {
+        '~/composables/useCustomerAccountApi': { ...accountApi, useCustomerAccountApi: () => api },
+        '~/composables/useStorefrontI18n': { useStorefrontI18n: () => i18n },
+        '~/utils/customer-display': display,
+      }, '\nexport { beginCheckout, changeQuantity, commitQuantity, maxQuantity };')
+    },
+    paymentResult(orderNo, { query = {}, ...pageGlobals } = {}) {
+      return executeStorefront('pages/orders/[orderNo]/payment/result.vue', {
+        ...globals, definePageMeta() {}, useHead() {},
+        useRoute: () => ({ params: { orderNo }, query }),
+        ...pageGlobals,
+      }, {
+        '~/composables/useCustomerAccountApi': { ...accountApi, useCustomerAccountApi: () => api },
+        '~/utils/customer-display': display,
+        '~/utils/customer-payment': customerPayment,
+      }, '\nexport { loadResult, state, isPolling, message };')
+    },
     checkout(orderNo, file = 'pages/checkout/index.vue') {
       const checkoutGlobals = {
         ...globals,
@@ -219,6 +242,9 @@ function harness(api, mobile = false, appDirectory = app) {
         setTimeout: () => 0,
       }, {
         '~/composables/useCustomerAccountApi': accountApi,
+        '~/composables/useProductReviews': {
+          useProductReviews: () => ({ reviews: vue.ref([]), reviewsStatus: vue.ref('success') }),
+        },
         '~/utils/catalog-images': executeStorefront('utils/catalog-images.ts'),
         '~/utils/catalog-variants': executeStorefront('utils/catalog-variants.ts'),
       }, '\nexport const probe = { selectOption, quantity, maximumQuantity, canAddToCart, addButtonLabel, addToCart, addError };', true)
@@ -278,6 +304,236 @@ const payableOrder = orderNo => ({
   currency: 'USD', payment_provider: 'stripe', items: [],
   expires_at: new Date(Date.now() + 300_000).toISOString(),
 })
+
+test('back cart navigation leaves checkout able to quote, create and pay for the selected items', async () => {
+  const order = payableOrder('cart-entry-order')
+  const navigations = []
+  const submissions = []
+  const h = harness({
+    getCart: async () => cartData(1, [11]),
+    getAddresses: defaultAddresses,
+    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'cart-entry-key' }),
+    placeOrder: async (input, key) => {
+      submissions.push([Array.from(input.variant_ids), Array.from(input.quantities), key])
+      return { ...order }
+    },
+    getOrderPayment: async () => ({ ...order }),
+    openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/cart-entry-order' }),
+    removeCartItem: async () => cartData(1, []),
+  }, false, backApp)
+  await h.cart.refresh(true)
+  const cartPage = h.backCartPage(async url => { navigations.push(url) })
+  await cartPage.beginCheckout()
+  assert.deepEqual(navigations, ['/checkout'])
+  assert.equal(h.cart.isBusy.value, false)
+
+  const checkout = h.checkout()
+  await checkout.loadCheckout()
+  await tick()
+  assert.ok(checkout.currentQuote.value)
+  assert.equal(checkout.canPay.value, true)
+  await checkout.openPaymentCheckout()
+  assert.deepEqual(submissions, [[[11], [1], 'cart-entry-key']])
+  assert.deepEqual(h.redirects, ['https://checkout.stripe.com/c/pay/cart-entry-order'])
+  assert.equal(h.cart.isBusy.value, false)
+})
+
+test('back cart navigation can be retried after failure without leaving the cart locked', async () => {
+  const h = harness({ getCart: async () => cartData(1, [11]) }, false, backApp)
+  await h.cart.refresh(true)
+  const navigations = []
+  const cartPage = h.backCartPage(async url => {
+    navigations.push(url)
+    if (navigations.length === 1) throw new Error('Navigation failed')
+  })
+  await cartPage.beginCheckout()
+  assert.equal(h.cart.isBusy.value, false)
+  assert.equal(h.cart.canCheckout.value, true)
+  assert.deepEqual(h.notices.map(({ title, description, color }) => [title, description, color]), [
+    ['checkoutPage.errors.temporarilyUnavailable', 'checkoutPage.errors.prepare', 'error'],
+  ])
+  await cartPage.beginCheckout()
+  assert.deepEqual(navigations, ['/checkout', '/checkout'])
+})
+
+test('back cart input saves an absolute quantity after the update succeeds and restores rejected edits', async () => {
+  const server = cartData(1, [11])
+  server.items[0].stock = 20
+  const firstUpdate = deferred()
+  const writes = []
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    updateCartItem: async (id, quantity) => {
+      writes.push([id, quantity])
+      if (quantity === 4) await firstUpdate.promise
+      if (quantity === 5) throw new Error('Could not save quantity')
+      server.items[0].quantity = quantity
+      server.items[0].line_total = quantity * 10
+      server.total_quantity = quantity
+      server.subtotal = quantity * 10
+      return structuredClone(server)
+    },
+  }, false, backApp)
+  await h.cart.refresh(true)
+  const page = h.backCartPage(async () => {})
+  const source = fs.readFileSync(path.join(backApp, 'pages/cart.vue'), 'utf8')
+  assert.match(source, /<input\s+:value="item\.quantity"[^>]+@change="commitQuantity\(item, \$event\)"/)
+  const input = { value: '4', valueAsNumber: 4 }
+  const saving = page.commitQuantity(h.cart.items.value[0], { target: input })
+  await tick()
+  assert.equal(input.value, '1')
+  assert.equal(h.cart.items.value[0].quantity, 1)
+  assert.equal(h.cart.totalQuantity.value, 1)
+  assert.deepEqual(writes, [[11, 4]])
+  firstUpdate.resolve()
+  await saving
+  assert.equal(h.cart.items.value[0].quantity, 4)
+  assert.equal(h.cart.totalQuantity.value, 4)
+
+  const rejectedInput = { value: '5', valueAsNumber: 5 }
+  await page.commitQuantity(h.cart.items.value[0], { target: rejectedInput })
+  assert.equal(rejectedInput.value, '4')
+  assert.equal(h.cart.items.value[0].quantity, 4)
+  assert.equal(h.notices.at(-1).description, 'Could not save quantity')
+  await h.cart.refresh(true)
+  assert.equal(h.cart.items.value[0].quantity, 4)
+  assert.deepEqual(writes, [[11, 4], [11, 5]])
+})
+
+test('back cart input and buttons share stock and 99-unit bounds and reject invalid or unavailable edits', async () => {
+  const server = cartData(1, [11])
+  const writes = []
+  const h = harness({
+    getCart: async () => structuredClone(server),
+    updateCartItem: async (id, quantity) => {
+      writes.push([id, quantity])
+      server.items[0].quantity = quantity
+      return structuredClone(server)
+    },
+  }, false, backApp)
+  const page = h.backCartPage(async () => {})
+  await h.cart.refresh(true)
+  assert.equal(page.maxQuantity(h.cart.items.value[0]), 5)
+  await page.changeQuantity(h.cart.items.value[0], 25)
+  assert.deepEqual(writes, [[11, 5]])
+
+  server.items[0].stock = 120
+  server.items[0].quantity = 10
+  await h.cart.refresh(true)
+  assert.equal(page.maxQuantity(h.cart.items.value[0]), 99)
+  await page.changeQuantity(h.cart.items.value[0], 11)
+  for (const requested of [NaN, 0, -1, 1.5, 11]) {
+    const input = { value: String(requested), valueAsNumber: requested }
+    await page.commitQuantity(h.cart.items.value[0], { target: input })
+    assert.equal(input.value, '11')
+  }
+  await page.commitQuantity(h.cart.items.value[0], { target: { value: '100', valueAsNumber: 100 } })
+  assert.equal(h.cart.items.value[0].quantity, 99)
+  await page.changeQuantity(h.cart.items.value[0], 100)
+
+  server.items[0].variant_status = 'INACTIVE'
+  await h.cart.refresh(true)
+  await page.commitQuantity(h.cart.items.value[0], { target: { value: '1', valueAsNumber: 1 } })
+  assert.deepEqual(writes, [[11, 5], [11, 11], [11, 99]])
+})
+
+for (const [name, storefront] of [['frontend', app], ['back', backApp]]) {
+  test(`${name} terminal result recovers a missing receipt and removes only unchanged purchased lines`, async () => {
+    const server = cartData(1, [11, 22, 33])
+    const orderNo = 'receipt-recovery-order'
+    const removed = []
+    const h = harness({
+      getOrder: async () => ({ order_no: orderNo, status: 'PAID', payment_status: 'PAID', items: [] }),
+      getCart: async () => structuredClone(server),
+      removeCartItem: async (id, quantity, updatedAt) => {
+        removed.push([id, quantity, updatedAt])
+        server.items = server.items.filter(item => item.id !== id)
+        return structuredClone(server)
+      },
+    }, false, storefront)
+    h.setCheckoutContext({
+      customerId: 1, idempotencyKey: 'receipt-recovery-key', orderNo,
+      startedAt: new Date().toISOString(), cartItems: structuredClone(server.items.slice(0, 2)),
+    })
+    server.items[1].updated_at = '2026-11-29T10:21:00.000001'
+    const result = h.paymentResult(orderNo)
+    await result.loadResult()
+    assert.equal(result.state.value, 'success')
+    assert.equal(h.checkoutSession.read(), null)
+    assert.deepEqual(Array.from(h.checkoutSession.readCartCleanups()[0].items, item => item.id), [11, 22])
+    await h.cart.refresh(true)
+    await h.cart.completeCheckout()
+    assert.deepEqual(removed, [[11, 1, cartItemUpdatedAt]])
+    assert.deepEqual(Array.from(h.cart.items.value, item => item.id), [22, 33])
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+  })
+
+  test(`${name} terminal result leaves existing partial and completed receipts intact`, async () => {
+    const orderNo = 'existing-receipt-order'
+    const items = cartData(1, [11, 22]).items
+    const h = harness({
+      getOrder: async () => ({ order_no: orderNo, status: 'PAID', payment_status: 'PAID', items: [] }),
+    }, false, storefront)
+    const context = { customerId: 1, idempotencyKey: 'existing-receipt-key', orderNo,
+      startedAt: new Date().toISOString(), cartItems: items }
+    for (const remaining of [[items[1]], []]) {
+      h.setCheckoutContext(context)
+      h.checkoutSession.writeCartCleanup(1, orderNo, remaining)
+      await h.paymentResult(orderNo).loadResult()
+      assert.equal(h.checkoutSession.read(), null)
+      assert.deepEqual(Array.from(h.checkoutSession.readCartCleanups()[0].items, item => item.id), remaining.map(item => item.id))
+    }
+  })
+
+  test(`${name} terminal result retains a snapshot on receipt write failure and recovers on reloading`, async () => {
+    const orderNo = 'storage-retry-order'
+    const h = harness({
+      getOrder: async () => ({ order_no: orderNo, status: 'PAID', payment_status: 'PAID', items: [] }),
+    }, false, storefront)
+    const cartItems = cartData(1, [11]).items
+    h.setCheckoutContext({ customerId: 1, idempotencyKey: 'storage-retry-key', orderNo,
+      startedAt: new Date().toISOString(), cartItems })
+    const store = h.storage.set.bind(h.storage)
+    let rejectReceipt = true
+    h.storage.set = (key, value) => {
+      if (rejectReceipt && key.startsWith('pelissa_order_cart_cleanup:')) throw new Error('Quota exceeded')
+      return store(key, value)
+    }
+    const result = h.paymentResult(orderNo)
+    await result.loadResult()
+    assert.equal(result.state.value, 'success')
+    assert.equal(h.checkoutSession.read().orderNo, orderNo)
+    assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+    rejectReceipt = false
+    await result.loadResult()
+    assert.equal(result.state.value, 'success')
+    assert.equal(h.checkoutSession.read(), null)
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items[0].updated_at, cartItemUpdatedAt)
+  })
+
+  test(`${name} terminal result keeps unrelated orders and a newly signed-in customer's context`, async () => {
+    const orderNo = 'old-result-order'
+    const response = deferred()
+    const h = harness({ getOrder: async () => ({ ...await response.promise }) }, false, storefront)
+    h.setCheckoutContext({ customerId: 1, idempotencyKey: 'old-key', orderNo: 'newer-order',
+      startedAt: new Date().toISOString(), cartItems: cartData(1, [11]).items })
+    const result = h.paymentResult(orderNo)
+    const loading = result.loadResult()
+    await tick()
+    h.session.userId.value = 2
+    h.setCheckoutContext({ customerId: 2, idempotencyKey: 'second-key', orderNo,
+      startedAt: new Date().toISOString(), cartItems: cartData(2, [22]).items })
+    response.resolve({ order_no: orderNo, status: 'PAID', payment_status: 'PAID', items: [] })
+    await loading
+    assert.equal(h.checkoutSession.read().orderNo, orderNo)
+    assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+
+    h.session.userId.value = 1
+    await h.paymentResult(orderNo).loadResult()
+    assert.equal(h.checkoutSession.read().orderNo, 'newer-order')
+    assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+  })
+}
 
 test('an unavailable cart refresh blocks pricing and payment until the customer retries', async () => {
   let cartUnavailable = false
@@ -341,7 +597,7 @@ test('new checkout quotes only fresh items and pays while another receipt is blo
     getOrderPayment: async () => ({ ...newOrder }),
     openOrderCheckout: async () => ({ ...newOrder, checkout_url: 'https://checkout.stripe.com/c/pay/new' }),
   })
-  h.checkoutSession.queueCartCleanup(1, 'old-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'old-order', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   const page = h.checkout()
   await page.loadCheckout()
   await tick()
@@ -378,7 +634,7 @@ test('a late cart read cannot restore an item already removed by receipt cleanup
   })
   let readOldSnapshot = false
   await h.cart.refresh(true)
-  h.checkoutSession.queueCartCleanup(1, 'paid-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'paid-order', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   const cleanup = h.cart.completeCheckout()
   await beginDelete.promise
   readOldSnapshot = true
@@ -406,7 +662,7 @@ test('a saved request replays its original order with a failed cart and address 
   })
   h.setCheckoutContext({
     customerId: 1, orderNo: null, idempotencyKey: 'original-key', startedAt: new Date().toISOString(),
-    cartItems: [{ id: 11, variant_id: 11, quantity: 1 }],
+    cartItems: [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }],
     submission: { input, quote: quoteFor(input, input.quote_id) },
   })
   const page = h.checkout()
@@ -588,7 +844,7 @@ test('stock invalidated during checkout is refreshed before the customer can quo
   assert.equal(checkout.canPay.value, true)
 })
 
-test('cart cleanup serializes expected quantity as a DELETE query while manual removal omits it', async () => {
+test('cart cleanup serializes expected quantity and item timestamp while manual removal omits them', async () => {
   const requests = []
   const http = execute('composables/useHttp.ts', {
     Headers, URL,
@@ -605,17 +861,179 @@ test('cart cleanup serializes expected quantity as a DELETE query while manual r
       return { status: 200, data: cartData(1, []) }
     } },
   }).useHttp()
-  const api = execute('composables/useCustomerAccountApi.ts', { useHttp: () => http }).useCustomerAccountApi()
-  await api.removeCartItem(11, 2)
-  await api.removeCartItem(22)
-  assert.equal(requests[0].url, '/cart/items/11')
-  assert.equal(requests[0].options.method, 'DELETE')
-  assert.equal(requests[0].options.query.expected_quantity, 2)
-  assert.deepEqual(Object.keys(requests[0].options.query), ['expected_quantity'])
-  assert.equal(requests[0].options.body, undefined)
-  assert.equal(requests[1].url, '/cart/items/22')
-  assert.equal(requests[1].options.query, undefined)
+  for (const appDirectory of [app, backApp]) {
+    const api = execute(path.join(appDirectory, 'composables/useCustomerAccountApi.ts'), {
+      useHttp: () => http,
+    }).useCustomerAccountApi()
+    await api.removeCartItem(11, 2, cartItemUpdatedAt)
+    await api.removeCartItem(22)
+    const [cleanup, manual] = requests.splice(0)
+    assert.equal(cleanup.url, '/cart/items/11')
+    assert.equal(cleanup.options.method, 'DELETE')
+    assert.equal(cleanup.options.query.expected_quantity, 2)
+    assert.equal(cleanup.options.query.expected_updated_at, cartItemUpdatedAt)
+    assert.deepEqual(Object.keys(cleanup.options.query), ['expected_quantity', 'expected_updated_at'])
+    assert.equal(cleanup.options.body, undefined)
+    assert.equal(manual.url, '/cart/items/22')
+    assert.equal(manual.options.query, undefined)
+  }
 })
+
+for (const appDirectory of [app, backApp]) {
+  const storefront = path.basename(path.dirname(appDirectory))
+
+  test(`${storefront}: cart refresh recovers a confirmed checkout after receipt and API failures`, async () => {
+    let server = cartData(1, [11])
+    let submissions = 0
+    let blockReceiptWrite = true
+    let blockRemoval = true
+    const removals = []
+    const order = payableOrder('confirmed-refresh-order')
+    const h = harness({
+      getCart: async () => structuredClone(server),
+      getAddresses: defaultAddresses,
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: 'confirmed-refresh-key' }),
+      placeOrder: async () => { submissions++; return { ...order } },
+      getOrderPayment: async () => ({ ...order }),
+      openOrderCheckout: async () => ({ ...order, checkout_url: 'https://checkout.stripe.com/c/pay/confirmed-refresh' }),
+      removeCartItem: async (...args) => {
+        removals.push(args)
+        if (blockRemoval) throw new Error('Temporary cart API failure')
+        server = cartData(1, [])
+        return structuredClone(server)
+      },
+    }, false, appDirectory)
+    const setStorage = h.storage.set.bind(h.storage)
+    h.storage.set = (key, value) => {
+      if (blockReceiptWrite && key === 'pelissa_order_cart_cleanup:1') throw new Error('Temporary receipt write failure')
+      return setStorage(key, value)
+    }
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    await checkout.openPaymentCheckout()
+    assert.equal(h.checkoutSession.read().orderNo, order.order_no)
+    assert.equal(h.redirects.length, 1)
+
+    await h.cart.refresh(true)
+    assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+    assert.equal(h.cart.pendingCleanupIds.value.has(11), true)
+    assert.equal(h.cart.canCheckout.value, false)
+    assert.deepEqual(removals, [])
+
+    blockReceiptWrite = false
+    await h.cart.refresh(true)
+    await tick()
+    assert.deepEqual(removals, [[11, 1, cartItemUpdatedAt]])
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 1)
+    assert.equal(h.cart.canCheckout.value, false)
+
+    blockRemoval = false
+    await h.cart.refresh()
+    await tick()
+    await h.cart.refresh(true)
+    await tick()
+    assert.deepEqual(removals, [[11, 1, cartItemUpdatedAt], [11, 1, cartItemUpdatedAt]])
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+    assert.equal(h.cart.items.value.length, 0)
+    assert.equal(submissions, 1)
+  })
+
+  test(`${storefront}: confirmed snapshot recovery respects account, variant, quantity and timestamp`, async () => {
+    let customer = 1
+    const server = cartData(1, [11, 22, 33, 44, 55])
+    server.items[1].updated_at = '2026-11-29T10:20:31.123456'
+    server.items[2].quantity = 2
+    server.items[4].variant_id = 56
+    const items = [11, 22, 33, 44, 55].map(id => ({
+      id, variant_id: id, quantity: 1, updated_at: id === 44 ? undefined : cartItemUpdatedAt,
+    }))
+    const removals = []
+    const h = harness({
+      getCart: async () => customer === 1 ? structuredClone(server) : cartData(customer, [11]),
+      removeCartItem: async (...args) => {
+        removals.push(args)
+        server.items = server.items.filter(item => item.id !== args[0])
+        return structuredClone(server)
+      },
+    }, false, appDirectory)
+    const confirmed = {
+      customerId: 1, idempotencyKey: 'account-confirmed-key', orderNo: 'account-confirmed-order',
+      startedAt: cartItemUpdatedAt, cartItems: items,
+    }
+    h.setCheckoutContext(confirmed)
+    customer = 2
+    h.session.userId.value = 2
+    h.storage.set('pelissa_order_checkout:2', JSON.stringify(confirmed))
+    await h.cart.refresh(true)
+    assert.equal(h.cart.canCheckout.value, true)
+    h.setCheckoutContext({ ...confirmed, customerId: 2, orderNo: null })
+    await h.cart.refresh(true)
+    assert.equal(h.cart.canCheckout.value, true)
+    assert.equal(h.checkoutSession.readCartCleanups().length, 0)
+    assert.deepEqual(removals, [])
+
+    customer = 1
+    h.session.userId.value = 1
+    await h.cart.refresh(true)
+    await h.cart.completeCheckout()
+    assert.deepEqual(removals, [[11, 1, cartItemUpdatedAt]])
+    assert.deepEqual(Array.from(h.cart.items.value, item => item.id), [22, 33, 44, 55])
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+  })
+
+  test(`${storefront}: legacy cleanup receipts preserve edited lines and retire without API calls`, async () => {
+    const requests = []
+    const server = cartData(1, [11, 22])
+    server.items[0].quantity = 2
+    const h = harness({
+      getCart: async () => { requests.push('GET'); return structuredClone(server) },
+      removeCartItem: async (...args) => { requests.push(args); return cartData(1, []) },
+    }, false, appDirectory)
+    const legacyItems = [
+      { id: 11, variant_id: 11, quantity: 2 },
+      { id: 22, variant_id: 22, quantity: 1, updated_at: null },
+    ]
+    h.storage.set('pelissa_order_cart_cleanup:1', JSON.stringify([{ orderNo: 'legacy-order', items: legacyItems }]))
+    // The original quantity was 2, but the line was edited to 3 and back to 2 before this app loaded.
+    await h.cart.completeCheckout()
+
+    assert.deepEqual(requests, [])
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+    h.checkoutSession.queueCartCleanup(1, 'legacy-order', legacyItems)
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+    await h.cart.refresh(true)
+    assert.deepEqual(Array.from(h.cart.selectedItems.value, item => [item.id, item.quantity]), [[11, 2], [22, 1]])
+    assert.deepEqual(requests, ['GET'])
+  })
+
+  test(`${storefront}: mixed cleanup receipt sends only the lines matching the complete snapshot`, async () => {
+    const requests = []
+    const server = cartData(1, [11, 22, 33, 44])
+    server.items[1].updated_at = '2026-11-29T10:20:31.123456'
+    server.items[3].updated_at = null
+    const h = harness({
+      getCart: async () => structuredClone(server),
+      removeCartItem: async (...args) => {
+        requests.push(args)
+        server.items = server.items.filter(item => item.id !== args[0])
+        return structuredClone(server)
+      },
+    }, false, appDirectory)
+    h.checkoutSession.queueCartCleanup(1, 'mixed-order', [
+      { id: 11, variant_id: 11, quantity: 1 },
+      { id: 22, variant_id: 22, quantity: 1, updated_at: cartItemUpdatedAt },
+      { id: 33, variant_id: 33, quantity: 1, updated_at: cartItemUpdatedAt },
+      { id: 44, variant_id: 44, quantity: 1, updated_at: cartItemUpdatedAt },
+    ])
+    await h.cart.refresh(true)
+    await h.cart.completeCheckout()
+
+    assert.deepEqual(requests, [[33, 1, cartItemUpdatedAt]])
+    assert.deepEqual(Array.from(h.cart.items.value, item => item.id), [11, 22, 44])
+    assert.equal(h.checkoutSession.readCartCleanups()[0].items.length, 0)
+  })
+}
 
 test('server quantity changed by another tab after refresh is preserved by conditional cleanup', async () => {
   const server = cartData(1, [11])
@@ -630,14 +1048,14 @@ test('server quantity changed by another tab after refresh is preserved by condi
       return structuredClone(server)
     },
   })
-  h.checkoutSession.queueCartCleanup(1, 'confirmed-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'confirmed-order', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   await h.cart.refresh(true)
   await h.cart.completeCheckout()
   assert.deepEqual(requests, [[11, 1]])
   assert.equal(h.cart.items.value[0].quantity, 2)
   assert.equal(h.checkoutSession.readCartCleanups().find(entry => entry.orderNo === 'confirmed-order').items.length, 0)
   server.items[0].quantity = 1
-  h.checkoutSession.queueCartCleanup(1, 'confirmed-order', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'confirmed-order', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   await h.cart.refresh(true)
   assert.equal(requests.length, 1, 'a protected later edit must not be retried as an old purchase')
   assert.equal(h.cart.items.value[0].quantity, 1)
@@ -817,7 +1235,7 @@ test('a confirmed unpaid order pays while cart cleanup is still running and reta
   })
   h.setCheckoutContext({
     customerId: 1, idempotencyKey: 'confirmed-key', orderNo: order.order_no, startedAt: new Date().toISOString(),
-    cartItems: [{ id: 11, variant_id: 11, quantity: 1 }],
+    cartItems: [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }],
   })
   const checkout = h.checkout()
   await checkout.loadCheckout()
@@ -1016,29 +1434,37 @@ test('an unconfigured storefront preference leaves cart checkout available for a
 })
 
 test('confirmed orders remove only submitted unchanged cart lines even when payment launch fails', async () => {
-  let server = cartData(1, [11, 22])
-  const removed = []
-  let submitted = 0
-  const order = { order_no: 'clean-order', status: 'PENDING_PAYMENT', payment_status: 'PENDING_PAYMENT', currency: 'USD', payment_provider: 'stripe', items: [], expires_at: new Date(Date.now() + 300000).toISOString() }
-  const h = harness({
-    getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
-    issueOrderIdempotencyKey: async () => ({ idempotency_key: 'clean-key' }),
-    placeOrder: async () => { submitted++; return { ...order } },
-    getOrderPayment: async () => ({ ...order }),
-    openOrderCheckout: async () => { throw new Error('payment temporarily unavailable') },
-    removeCartItem: async id => { removed.push(id); server.items = server.items.filter(item => item.id !== id); return structuredClone(server) },
-  })
-  const checkout = h.checkout()
-  await checkout.loadCheckout()
-  h.cart.selectItem(22, false)
-  await tick()
-  await checkout.openPaymentCheckout()
-  assert.deepEqual(removed, [11])
-  assert.deepEqual(server.items.map(item => item.id), [22])
-  assert.equal(h.checkoutSession.read().orderNo, order.order_no)
-  await checkout.openPaymentCheckout()
-  assert.equal(submitted, 1)
-  assert.deepEqual(removed, [11])
+  for (const appDirectory of [app, backApp]) {
+    const server = cartData(1, [11, 22])
+    const removed = []
+    let submitted = 0
+    const order = payableOrder('clean-order')
+    const h = harness({
+      getCart: async () => structuredClone(server), getAddresses: defaultAddresses,
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: 'clean-key' }),
+      placeOrder: async () => { submitted++; return { ...order } },
+      getOrderPayment: async () => ({ ...order }),
+      openOrderCheckout: async () => { throw new Error('payment temporarily unavailable') },
+      removeCartItem: async (id, quantity, updatedAt) => {
+        removed.push([id, quantity, updatedAt])
+        server.items = server.items.filter(item => item.id !== id)
+        return structuredClone(server)
+      },
+    }, false, appDirectory)
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    h.cart.selectItem(22, false)
+    await tick()
+    await checkout.openPaymentCheckout()
+    assert.deepEqual(removed, [[11, 1, cartItemUpdatedAt]])
+    assert.deepEqual(server.items.map(item => item.id), [22])
+    const context = h.checkoutSession.read()
+    assert.equal(context.orderNo, order.order_no)
+    assert.equal(context.cartItems[0].updated_at, cartItemUpdatedAt)
+    await checkout.openPaymentCheckout()
+    assert.equal(submitted, 1)
+    assert.deepEqual(removed, [[11, 1, cartItemUpdatedAt]])
+  }
 })
 
 test('failed cleanup persists independently and retries safely after order context is cleared', async () => {
@@ -1051,7 +1477,7 @@ test('failed cleanup persists independently and retries safely after order conte
       server.items = server.items.filter(item => item.id !== id)
       return structuredClone(server)
     } })
-  h.checkoutSession.queueCartCleanup(1, 'created', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'created', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   await h.cart.refresh(true)
   await assert.rejects(h.cart.completeCheckout(), /offline/)
   assert.equal(h.cart.isBusy.value, false)
@@ -1066,7 +1492,7 @@ test('failed cleanup persists independently and retries safely after order conte
   assert.equal(fresh.cart.items.value.length, 0)
   assert.equal(attempts, 2)
   server = cartData(1, [33])
-  fresh.checkoutSession.queueCartCleanup(1, 'created', [{ id: 33, variant_id: 33, quantity: 1 }])
+  fresh.checkoutSession.queueCartCleanup(1, 'created', [{ id: 33, variant_id: 33, quantity: 1, updated_at: cartItemUpdatedAt }])
   await fresh.cart.refresh(true)
   assert.equal(fresh.cart.items.value.length, 1, 'a completed order cannot be queued for cleanup a second time')
   assert.equal(attempts, 2)
@@ -1078,15 +1504,19 @@ test('cleanup retains changed quantities and new same-SKU lines, and isolates ac
   server.items[2].variant_id = 11
   let removed = 0
   const h = harness({ getCart: async () => structuredClone(server), removeCartItem: async () => { removed++; return server } })
-  h.checkoutSession.queueCartCleanup(1, 'earlier', [{ id: 11, variant_id: 11, quantity: 1 }, { id: 99, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'earlier', [
+    { id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt },
+    { id: 99, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt },
+  ])
   await h.cart.refresh(true)
+  await h.cart.completeCheckout()
   assert.equal(removed, 0)
   assert.equal(h.cart.items.value.length, 3)
   server.items[0].quantity = 1
-  h.checkoutSession.queueCartCleanup(1, 'earlier', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'earlier', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   await h.cart.refresh(true)
   assert.equal(removed, 0, 'an intentionally retained edit must not be removed by a later refresh')
-  h.checkoutSession.queueCartCleanup(1, 'pending-account-a', [{ id: 22, variant_id: 22, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'pending-account-a', [{ id: 22, variant_id: 22, quantity: 1, updated_at: cartItemUpdatedAt }])
   h.session.userId.value = 2
   assert.equal(h.checkoutSession.readCartCleanups().length, 0)
   h.checkoutSession.writeCartCleanup(1, 'pending-account-a', [])
@@ -1105,7 +1535,7 @@ test('queued cart additions finish before cleanup compares the original purchase
   const refresh = h.cart.refresh(true)
   await tick()
   const add = h.cart.addItem(11, 1)
-  h.checkoutSession.queueCartCleanup(1, 'created', [{ id: 11, variant_id: 11, quantity: 1 }])
+  h.checkoutSession.queueCartCleanup(1, 'created', [{ id: 11, variant_id: 11, quantity: 1, updated_at: cartItemUpdatedAt }])
   read.resolve(cartData(1, [11]))
   await Promise.all([refresh, add])
   await h.cart.completeCheckout()
@@ -1826,29 +2256,22 @@ test('the result page polls local status through processing and ignores payment 
     { status: 'CANCELLED', payment_status: 'CANCELLED', payment_cancellation_pending: true },
     { status: 'PAID', payment_status: 'PAID' },
   ]
-  const clearedOrders = []
   const timers = []
   const ordersChecked = []
-  const api = {
+  const h = harness({
     getOrder: async () => ({ ...actualOrder }),
     getOrderPayment: async orderNo => {
       ordersChecked.push(orderNo)
       return { ...actualOrder, ...states.shift() }
     },
-  }
-  const result = execute('pages/orders/[orderNo]/payment/result.vue', {
-    definePageMeta() {}, useHead() {},
-    useRoute: () => ({ params: { orderNo: actualOrder.order_no }, query: { session_id: 'unrelated', status: 'PAID' } }),
-    useStorefrontI18n: () => ({ t: key => key }),
-    useCustomerSession: () => ({ requireSignIn: async () => 1 }),
-    useOrderCheckoutSession: () => ({ clear: orderNo => clearedOrders.push(orderNo) }),
+  })
+  h.setCheckoutContext({ customerId: 1, idempotencyKey: 'polling-key', orderNo: actualOrder.order_no,
+    startedAt: new Date().toISOString(), cartItems: cartData(1, [11]).items })
+  const result = h.paymentResult(actualOrder.order_no, {
+    query: { session_id: 'unrelated', status: 'PAID' },
     setTimeout: callback => (timers.push(callback), timers.length),
     clearTimeout() {},
-  }, {
-    '~/composables/useCustomerAccountApi': { useCustomerAccountApi: () => api },
-    '~/utils/customer-display': display,
-    '~/utils/customer-payment': customerPayment,
-  }, '\nexport const probe = { loadResult, state, isPolling };').probe
+  })
 
   await result.loadResult()
   assert.equal(result.state.value, 'verifying')
@@ -1856,17 +2279,38 @@ test('the result page polls local status through processing and ignores payment 
   await tick()
   assert.equal(result.state.value, 'processing')
   assert.equal(result.isPolling.value, true)
-  assert.deepEqual(clearedOrders, [])
+  assert.equal(h.checkoutSession.read().orderNo, actualOrder.order_no)
+  assert.equal(h.checkoutSession.readCartCleanups().length, 0)
   timers.shift()()
   await tick()
   assert.equal(result.state.value, 'verifying')
   assert.equal(result.isPolling.value, true)
-  assert.deepEqual(clearedOrders, [])
+  assert.equal(h.checkoutSession.read().orderNo, actualOrder.order_no)
+  assert.equal(h.checkoutSession.readCartCleanups().length, 0)
   timers.shift()()
   await tick()
   assert.equal(result.state.value, 'success')
   assert.equal(result.isPolling.value, false)
   assert.deepEqual(ordersChecked, ['order-1', 'order-1', 'order-1', 'order-1'])
-  assert.deepEqual(clearedOrders, ['order-1'])
+  assert.equal(h.checkoutSession.read(), null)
+  assert.equal(h.checkoutSession.readCartCleanups()[0].orderNo, actualOrder.order_no)
+  assert.equal(h.checkoutSession.readCartCleanups()[0].items[0].updated_at, cartItemUpdatedAt)
   assert.deepEqual(timers, [])
+})
+
+test('a payment polling error displays the API error and keeps checkout recovery available', async () => {
+  const order = payableOrder('polling-error-order')
+  const h = harness({
+    getOrder: async () => ({ ...order }),
+    getOrderPayment: async () => { throw orderError(503, 'Payment status temporarily unavailable') },
+  })
+  h.setCheckoutContext({ customerId: 1, idempotencyKey: 'polling-error-key', orderNo: order.order_no,
+    startedAt: new Date().toISOString(), cartItems: cartData(1, [11]).items })
+  const result = h.paymentResult(order.order_no)
+  await result.loadResult()
+  assert.equal(result.state.value, 'error')
+  assert.equal(result.message.value, 'Payment status temporarily unavailable')
+  assert.equal(result.isPolling.value, false)
+  assert.equal(h.checkoutSession.read().orderNo, order.order_no)
+  assert.equal(h.checkoutSession.readCartCleanups().length, 0)
 })

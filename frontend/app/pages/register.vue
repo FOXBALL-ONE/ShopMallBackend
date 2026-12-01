@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { ApiResult } from '~/types/http'
+import { resolveStorefrontPath } from '~/utils/announcementActionUrl'
 
 interface ErrorShape {
   data?: ApiResult<unknown>
@@ -25,6 +26,8 @@ const toast = useToast()
 const authApi = useCustomerAuthApi()
 
 const isSubmitting = ref(false)
+const formReady = ref(false)
+onMounted(() => { formReady.value = true })
 const isSendingCode = ref(false)
 const showPassword = ref(false)
 const showConfirmPassword = ref(false)
@@ -48,9 +51,7 @@ const registerForm = reactive({
 const redirectTarget = computed(() => {
   const redirect = Array.isArray(route.query.redirect) ? route.query.redirect[0] : route.query.redirect
 
-  return typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')
-    ? redirect
-    : '/'
+  return resolveStorefrontPath(router, redirect) ?? '/'
 })
 
 const codeButtonLabel = computed(() => {
@@ -60,6 +61,7 @@ const codeButtonLabel = computed(() => {
 })
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const maxEmailLength = 100
 let cooldownTimer: ReturnType<typeof setInterval> | null = null
 
 function getErrorMessage(error: unknown): string {
@@ -121,6 +123,10 @@ async function sendVerificationCode() {
   const email = registerForm.email.trim()
   formError.value = ''
 
+  if (email.length > maxEmailLength) {
+    formError.value = t('auth.register.validation.emailLength')
+    return
+  }
   if (!emailPattern.test(email)) {
     formError.value = t('auth.register.validation.validEmailForCode')
     return
@@ -151,7 +157,9 @@ async function submitRegistration() {
   const firstName = registerForm.firstName.trim()
   const lastName = registerForm.lastName.trim()
 
-  if (!emailPattern.test(email)) formError.value = t('auth.register.validation.validEmail')
+  if (email.length > maxEmailLength) formError.value = t('auth.register.validation.emailLength')
+  else if (!emailPattern.test(email)) formError.value = t('auth.register.validation.validEmail')
+  else if (username.includes('@')) formError.value = t('auth.register.validation.usernameNoAt')
   else if (username.length < 3 || username.length > 50) formError.value = t('auth.register.validation.usernameLength')
   else if (registerForm.password.length < 8 || registerForm.password.length > 72) formError.value = t('auth.register.validation.passwordLength')
   else if (registerForm.password !== registerForm.confirmPassword) formError.value = t('auth.register.validation.passwordMismatch')
@@ -162,7 +170,7 @@ async function submitRegistration() {
 
   isSubmitting.value = true
   try {
-    await authApi.registerAccount({
+    const registered = await authApi.registerAccount({
       email,
       username,
       password: registerForm.password,
@@ -172,7 +180,7 @@ async function submitRegistration() {
       marketingConsent: registerForm.marketingConsent
     })
     try {
-      const session = await authApi.login(username, registerForm.password)
+      const session = await authApi.login(registered.email, registerForm.password)
       const displayName = session.user_info.first_name.trim() || session.user_info.username
       toast.add({
         title: t('auth.register.welcome', { name: displayName }),
@@ -254,7 +262,7 @@ onBeforeUnmount(() => {
             <p>{{ t('auth.register.intro') }}</p>
           </div>
 
-          <form class="auth-form register-form" @submit.prevent="submitRegistration">
+          <form class="auth-form register-form" method="post" :inert="!formReady" @submit.prevent="submitRegistration">
             <div v-if="formError" class="error-banner" role="alert">
               <UIcon name="i-lucide-circle-alert" />
               <span>{{ formError }}</span>
@@ -431,7 +439,7 @@ onBeforeUnmount(() => {
               <span>{{ t('auth.register.marketing') }} <small>{{ t('auth.register.optional') }}</small></span>
             </label>
 
-            <button class="submit-button" type="submit" :disabled="isSubmitting">
+            <button class="submit-button" type="submit" :disabled="!formReady || isSubmitting">
               <span v-if="isSubmitting" class="spinner" aria-hidden="true" />
               <span>{{ isSubmitting ? t('auth.register.submitting') : t('auth.register.submit') }}</span>
               <UIcon v-if="!isSubmitting" name="i-lucide-arrow-up-right" />

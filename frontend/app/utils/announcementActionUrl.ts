@@ -1,3 +1,5 @@
+import type { Router } from 'vue-router'
+
 function containsUnsafeCharacters(value: string) {
   for (const character of value) {
     const codePoint = character.charCodeAt(0)
@@ -40,4 +42,22 @@ export function isSafeHttpsAnnouncementActionUrl(url: string | null | undefined)
 
 export function isSafeAnnouncementActionUrl(url: string | null | undefined) {
   return isSafeInternalAnnouncementActionUrl(url) || isSafeHttpsAnnouncementActionUrl(url)
+}
+
+export function resolveStorefrontPath(router: Pick<Router, 'resolve'>, url: string | null | undefined) {
+  if (!url || !isSafeInternalAnnouncementActionUrl(url)) return null
+
+  const path = url.split(/[?#]/, 1)[0]!
+  const destination = path.replace(/\/$/, '')
+  let target = url
+  if (destination === '/account/security') target = '/account/profile' + url.slice(path.length)
+  if (destination === '/help/shipping') target = '/shipping-returns' + url.slice(path.length)
+  return router.resolve(target).matched.length ? target : null
+}
+
+export function resolveStorefrontLink(router: Pick<Router, 'resolve'>, url: string | null | undefined) {
+  const path = resolveStorefrontPath(router, url)
+  if (path) return { href: path, external: false }
+  if (url && isSafeHttpsAnnouncementActionUrl(url)) return { href: url, external: true }
+  return null
 }

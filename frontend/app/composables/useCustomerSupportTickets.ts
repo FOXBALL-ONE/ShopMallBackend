@@ -4,6 +4,7 @@ import { useSupportTicketApi } from '~/composables/useSupportTicketApi'
 import { useStorefrontI18n } from '~/composables/useStorefrontI18n'
 import type { CustomerProfile } from '~/types/customer-account'
 import type {
+  CreateCustomerSupportTicketInput,
   CustomerSupportTicketAttachment,
   CustomerSupportTicketDetail,
   CustomerSupportTicketMessage,
@@ -15,11 +16,11 @@ import type {
 import {
   compareSupportTicketMessages,
   mergeSupportTicketMessages,
-  newSupportTicketKey,
   supportTicketAttachmentAccept,
   supportTicketAttachmentError,
   supportTicketSessionScope
 } from '~/utils/customer-support-ticket'
+import { createSupportTicketRequestKeys } from '~/utils/support-ticket-request-keys'
 
 type TicketFilter = 'ALL' | SupportTicketStatus
 type TicketWrite = 'create' | 'reply' | 'close'
@@ -30,7 +31,6 @@ interface ReplyDraft {
   files: File[]
   error: string
   closeError: string
-  key: string | undefined
   action: Exclude<TicketWrite, 'create'> | null
   needsRefresh: boolean
 }
@@ -47,6 +47,7 @@ export function useCustomerSupportTickets() {
   const route = useRoute()
   const router = useRouter()
   const toast = useToast()
+  const requestKeys = createSupportTicketRequestKeys()
 
   let accountRequest = new AbortController()
   let mounted = false
@@ -70,12 +71,14 @@ export function useCustomerSupportTickets() {
   const serviceOptions = ref(defaultServices)
   const priorityOptions = ref(defaultPriorities)
   let defaultPriority: SupportTicketPriority = 'LOW'
-  let optionsRequested = false
+  let idempotencyTtlSeconds: number | undefined
+  let optionsRequest: Promise<void> | undefined
+  const reviewRequired = new Map<string, boolean>()
   let formVersion = 0
-  let createKey: string | undefined
   const isCreateFormOpen = ref(false)
   const isCreating = ref(false)
   const createError = ref('')
+  const createReview = shallowRef<{ key: string, candidates: CustomerSupportTicketSummary[] } | null>(null)
   const ticketForm = reactive({
     serviceType: 'PRE_SALES' as SupportServiceType, priority: 'LOW' as SupportTicketPriority,
     orderNo: '', subject: '', content: ''
@@ -115,7 +118,6 @@ export function useCustomerSupportTickets() {
       const draft = selectedReply.value
       if (!draft || draft.action || draft.content === content) return
       draft.content = content
-      draft.key = undefined
       draft.error = ''
     }
   })
@@ -205,29 +207,87 @@ export function useCustomerSupportTickets() {
       serviceType: orderNo ? 'AFTER_SALES' : serviceOptions.value[0] ?? 'PRE_SALES',
       priority: defaultPriority, orderNo, subject: '', content: ''
     })
-    createKey = undefined
     createError.value = ''
     orderSearch.value = ''
     orderError.value = ''
     isVerifyingOrder.value = false
   }
 
-  async function loadOptions() {
-    if (!userId.value || optionsRequested || delayActive('read')) return
-    optionsRequested = true
+  function loadOptions() {
+    if (!userId.value || delayActive('read')) return
+    if (optionsRequest) return optionsRequest
     const account = accountRequest
     const version = formVersion
-    try {
-      const options = await ticketApi.getOptions()
+    optionsRequest = ticketApi.getOptions().then(options => {
       if (account.signal.aborted) return
       serviceOptions.value = options.service_types.length ? options.service_types.map(option => option.value) : defaultServices
       priorityOptions.value = options.priorities.length ? options.priorities.map(option => option.value) : defaultPriorities
       defaultPriority = priorityOptions.value.includes(options.default_priority) ? options.default_priority : priorityOptions.value[0] ?? 'LOW'
-      if (version === formVersion && !isCreating.value && !createKey) ticketForm.priority = defaultPriority
-    } catch (error: unknown) {
+      const ttl = options.idempotency_ttl_seconds
+      idempotencyTtlSeconds = typeof ttl === 'number' && Number.isSafeInteger(ttl) && ttl > 0 ? ttl : undefined
+      if (version === formVersion && !isCreating.value) ticketForm.priority = defaultPriority
+    }).catch((error: unknown) => {
       if (account.signal.aborted) return
-      optionsRequested = false
+      optionsRequest = undefined
       readError(error, 'partial')
+    })
+    return optionsRequest
+  }
+
+  async function submitWithRequestKey<T>(
+    operation: 'create' | 'reply',
+    fields: readonly (string | number | null)[],
+    files: readonly File[],
+    signal: AbortSignal,
+    send: (key: string, replayOnly: boolean) => Promise<T>,
+    showReviewNotice: () => void,
+    refresh: (key: string) => Promise<true | undefined>,
+    approveReplacement: (key: string) => boolean | undefined,
+    isCurrent = () => !signal.aborted
+  ) {
+    async function refreshForReview(key: string) {
+      reviewRequired.set(key, false)
+      showReviewNotice()
+      const refreshed = await refresh(key)
+      if (isCurrent() && refreshed) reviewRequired.set(key, true)
+    }
+
+    await loadOptions()
+    if (!isCurrent()) return
+    const reservation = await requestKeys.reserve(operation, fields, files, signal, idempotencyTtlSeconds)
+    if (!reservation || !isCurrent()) return
+
+    const { key } = reservation
+    const mustReview = key !== undefined && (!reservation.submit || reviewRequired.has(key))
+    if (mustReview) {
+      const approved = reviewRequired.get(key) ? approveReplacement(key) : undefined
+      if (approved === undefined) {
+        await refreshForReview(key)
+        return
+      }
+      if (!approved) {
+        showReviewNotice()
+        return
+      }
+    }
+    if (!isCurrent()) return
+    const request = mustReview ? reservation.replace() : reservation.submit?.()
+    if (!request) return
+    if (mustReview) reviewRequired.delete(key)
+
+    try {
+      const result = await send(request.key, request.replayOnly)
+      request.complete()
+      return { result }
+    } catch (error: unknown) {
+      if (!isCurrent()) return
+      const details = customerRequestDetails(error)
+      if (details.status === 429) request.allowRateLimitedRetry()
+      if (details.error === 'SUPPORT_TICKET_RESULT_UNKNOWN') {
+        await refreshForReview(request.key)
+        return
+      }
+      throw error
     }
   }
 
@@ -302,8 +362,8 @@ export function useCustomerSupportTickets() {
 
   watch(() => [ticketForm.serviceType, ticketForm.priority, ticketForm.orderNo, ticketForm.subject, ticketForm.content], () => {
     ++formVersion
-    createKey = undefined
     createError.value = ''
+    createReview.value = null
   }, { flush: 'sync' })
 
   watch(() => isCreateFormOpen.value && ticketForm.serviceType === 'AFTER_SALES', active => {
@@ -343,7 +403,7 @@ export function useCustomerSupportTickets() {
         if (requestedPage <= totalPages.value) {
           page.value = requestedPage
           tickets.value = result.list
-          return
+          return true as const
         }
         requestedPage = totalPages.value
       }
@@ -386,7 +446,7 @@ export function useCustomerSupportTickets() {
     messagePage = 1
     clearAttachmentDownloads()
     if (id !== null && !replies.has(id)) {
-      replies.set(id, reactive({ content: '', files: [], error: '', closeError: '', key: undefined, action: null, needsRefresh: false }))
+      replies.set(id, reactive({ content: '', files: [], error: '', closeError: '', action: null, needsRefresh: false }))
     }
     selectedReply.value = id === null ? null : replies.get(id) ?? null
   }
@@ -447,6 +507,7 @@ export function useCustomerSupportTickets() {
         ? messages.length < latest.message_pagination.total
         : latest.message_pagination.has_more ?? latest.message_pagination.count > 1
       if (selectedReply.value) selectedReply.value.needsRefresh = false
+      return true as const
     } catch (error: unknown) {
       if (current() && !handleTicketReadFailure(id, error)) detailError.value = readError(error, 'open')
     } finally {
@@ -454,7 +515,7 @@ export function useCustomerSupportTickets() {
     }
   }
 
-  async function openTicket(id: number) {
+  async function openTicket(id: number, focusDetail = false) {
     if (selectedTicketId.value === id) {
       selectTicket(null)
       return
@@ -463,7 +524,7 @@ export function useCustomerSupportTickets() {
     const opened = selection
     const loading = loadDetail()
     await nextTick()
-    if (opened === selection && import.meta.client && window.matchMedia('(max-width: 760px)').matches) {
+    if (opened === selection && import.meta.client && (focusDetail || window.matchMedia('(max-width: 760px)').matches)) {
       detailPanel.value?.focus({ preventScroll: true })
       detailPanel.value?.scrollIntoView({ block: 'start' })
     }
@@ -513,8 +574,43 @@ export function useCustomerSupportTickets() {
     }
   }
 
-  async function createTicket() {
-    if (!userId.value || isCreating.value || isVerifyingOrder.value || delayActive('create')) return
+  async function reviewPreviousCreate(
+    key: string,
+    input: CreateCustomerSupportTicketInput,
+    signal: AbortSignal,
+    current: () => boolean
+  ) {
+    if (delayActive('read')) return
+    const candidates = new Map<number, CustomerSupportTicketSummary>()
+    try {
+      // The visible list may be filtered or on another page. Its ordering is by last update,
+      // so even the latest matching submission can be outside the first page.
+      let lastPage = 1
+      for (let candidatePage = 1; candidatePage <= lastPage; ++candidatePage) {
+        const result = await ticketApi.listTickets({ page: candidatePage, size: 100 }, signal)
+        if (!current()) return
+        lastPage = result.pagination.count
+        if (!Number.isSafeInteger(lastPage) || lastPage < 0) throw new Error('Unexpected support ticket pagination')
+        for (const ticket of result.list) {
+          if (ticket.subject === input.subject && ticket.service_type === input.service_type
+            && (ticket.order_no ?? undefined) === input.order_no) {
+            candidates.set(ticket.id, ticket)
+          }
+        }
+      }
+      createReview.value = { key, candidates: [...candidates.values()] }
+      return true as const
+    } catch (error: unknown) {
+      if (current() && !expireSession(customerRequestDetails(error).status)) {
+        createError.value = readError(error, 'load')
+      }
+    }
+  }
+
+  async function createTicket(startNewRequest = false) {
+    const customerId = userId.value
+    if (!customerId || isCreating.value || isVerifyingOrder.value || delayActive('create')) return
+    if (startNewRequest && !createReview.value) return
     const subject = ticketForm.subject.trim()
     const content = ticketForm.content.trim()
     const failure = !subject || !content ? 'required'
@@ -529,18 +625,32 @@ export function useCustomerSupportTickets() {
       createError.value = t('accountSupport.errors.orderUnverified')
       return
     }
-    createKey ??= newSupportTicketKey('create')
+    const input: CreateCustomerSupportTicketInput = {
+      service_type: ticketForm.serviceType, priority: ticketForm.priority,
+      order_no: ticketForm.serviceType === 'AFTER_SALES' ? ticketForm.orderNo : undefined, subject, content
+    }
     const account = accountRequest
+    const version = formVersion
+    const current = () => !account.signal.aborted && version === formVersion
     const startingSelection = selection
     isCreating.value = true
     createError.value = ''
     let createdId: number
     try {
-      const created = await ticketApi.createTicket({
-        service_type: ticketForm.serviceType, priority: ticketForm.priority,
-        order_no: ticketForm.serviceType === 'AFTER_SALES' ? ticketForm.orderNo : undefined, subject, content
-      }, createKey, account.signal)
-      createdId = created.id
+      const fields = [customerId, input.service_type, input.priority, input.order_no ?? null, subject, content] as const
+      const submission = await submitWithRequestKey(
+        'create', fields, [], account.signal,
+        (key, replayOnly) => {
+          createReview.value = null
+          return ticketApi.createTicket(input, key, account.signal, replayOnly)
+        },
+        () => { createError.value = t('accountSupport.errors.expiredCreate') },
+        key => reviewPreviousCreate(key, input, account.signal, current),
+        key => createReview.value?.key === key ? startNewRequest : undefined,
+        current
+      )
+      if (!submission || !current()) return
+      createdId = submission.result.id
     } catch (error: unknown) {
       if (!account.signal.aborted && !expireSession(customerRequestDetails(error).status)) {
         createError.value = readError(error, 'create', 'create')
@@ -567,33 +677,30 @@ export function useCustomerSupportTickets() {
     const files = [...draft.files, ...added]
     const error = supportTicketAttachmentError(files)
     draft.error = error ? t(`accountSupport.errors.${error}`) : ''
-    if (!error) {
-      draft.files = files
-      draft.key = undefined
-    }
+    if (!error) draft.files = files
   }
 
   function removeMessageFile(index: number) {
     const draft = selectedReply.value
     if (!draft || ticketActionsDisabled.value || !draft.files[index]) return
     draft.files = draft.files.filter((_, fileIndex) => fileIndex !== index)
-    draft.key = undefined
     draft.error = ''
   }
 
   async function updateTicket(operation: 'reply' | 'close') {
+    const customerId = userId.value
     const ticket = ticketDetail.value
     const draft = selectedReply.value
-    if (!ticket || !draft || selectedTicketIsClosed.value || ticketActionsDisabled.value || delayActive(operation)) return
+    if (!customerId || !ticket || !draft || selectedTicketIsClosed.value || ticketActionsDisabled.value || delayActive(operation)) return
     const content = draft.content.trim()
+    const files = draft.files
     if (operation === 'reply') {
-      const error = supportTicketAttachmentError(draft.files)
-        ?? (!content && !draft.files.length ? 'replyRequired' : content.length > 5000 ? 'replyLength' : null)
+      const error = supportTicketAttachmentError(files)
+        ?? (!content && !files.length ? 'replyRequired' : content.length > 5000 ? 'replyLength' : null)
       if (error) {
         draft.error = t(`accountSupport.errors.${error}`)
         return
       }
-      draft.key ??= newSupportTicketKey('reply')
       draft.error = ''
     } else {
       if (import.meta.client && !window.confirm(t('accountSupport.closeConfirm'))) return
@@ -605,11 +712,18 @@ export function useCustomerSupportTickets() {
     let synchronize = false
     try {
       if (operation === 'reply') {
-        await ticketApi.sendTicketMessage(ticket.id, content || null, draft.files, draft.key!, account.signal)
-        if (!current()) return
+        const fields = [customerId, ticket.id, content || null] as const
+        const submission = await submitWithRequestKey(
+          'reply', fields, files, account.signal,
+          (key, replayOnly) => ticketApi.sendTicketMessage(ticket.id, content || null, files, key, account.signal, replayOnly),
+          () => { draft.error = t('accountSupport.errors.expiredReply') },
+          () => selectedTicketId.value === ticket.id ? loadDetail() : Promise.resolve(undefined),
+          () => import.meta.client && window.confirm(t('accountSupport.confirmExpiredReply')),
+          current
+        )
+        if (!submission || !current()) return
         draft.content = ''
         draft.files = []
-        draft.key = undefined
       } else {
         const closed = await ticketApi.closeTicket(ticket.id, account.signal)
         if (!current()) return
@@ -699,7 +813,9 @@ export function useCustomerSupportTickets() {
     serviceOptions.value = defaultServices
     priorityOptions.value = defaultPriorities
     defaultPriority = 'LOW'
-    optionsRequested = false
+    optionsRequest = undefined
+    idempotencyTtlSeconds = undefined
+    reviewRequired.clear()
     verifiedOrderNumbers.clear()
     orderNumbers.value = []
     orderPage.value = 0
@@ -742,7 +858,7 @@ export function useCustomerSupportTickets() {
     profile, tickets, activeFilter, statusFilterOptions, page, totalPages, pageLabel, resultLabel,
     isLoading, isRefreshing, requestError, setFilter, changePage, refreshSupport, retrySeconds,
     ticketForm, serviceOptions, priorityOptions, isCreateFormOpen, isCreating, createError, openCreateForm,
-    closeCreateForm, createTicket, orderSearch, orderError, availableOrderOptions, isLoadingOrders,
+    closeCreateForm, createTicket, createReview, orderSearch, orderError, availableOrderOptions, isLoadingOrders,
     isSearchingOrder, isVerifyingOrder, hasMoreOrders, searchOrder, loadMoreOrders,
     selectedTicketId, ticketDetail, detailPanel, isDetailLoading, detailError, historyError, attachmentError,
     ticketTimeline, selectedTicketIsClosed, openTicket, loadDetail, canLoadEarlierMessages,

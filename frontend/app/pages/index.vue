@@ -4,7 +4,7 @@ import HomeRecommendationSection from '~/components/home/HomeRecommendationSecti
 
 const recommendationApi = useHomeRecommendationApi()
 const {
-  data: recommendations,
+  data: homePayload,
   status: recommendationRequestStatus,
   error: recommendationRequestError,
   refresh: refreshRecommendations
@@ -27,7 +27,7 @@ const {
 )
 const HERO_CAROUSEL_CODE = 'hero_carousel'
 const HERO_CAROUSEL_MAX_ITEMS = 8
-const recommendationSections = computed(() => (recommendations.value?.sections ?? [])
+const recommendationSections = computed(() => (homePayload.value?.sections ?? [])
   .filter(section => section.code !== HERO_CAROUSEL_CODE)
   .filter(section => section.groups.some(group => group.products.length > 0))
 )
@@ -80,10 +80,10 @@ const categoryImages = [
   '/lingerie/lace-green.jpg'
 ]
 
-const hasConfiguredCategories = computed(() => recommendations.value?.categories_configured === true)
+const hasConfiguredCategories = computed(() => homePayload.value?.categories_configured === true)
 const categories = computed(() => {
   if (hasConfiguredCategories.value) {
-    return recommendations.value!.categories.map(category => ({
+    return homePayload.value!.categories.map(category => ({
       id: category.category_id,
       label: catalogCategoryName(category.code, category.name),
       title: catalogCategoryName(category.code, category.name),
@@ -111,29 +111,30 @@ const activeSlide = ref(0)
 const searchQuery = ref('')
 let carouselTimer: ReturnType<typeof setInterval> | undefined
 
-const heroSection = computed(() => recommendations.value?.sections.find(section => section.code === HERO_CAROUSEL_CODE))
+const heroSection = computed(() => homePayload.value?.sections.find(section => section.code === HERO_CAROUSEL_CODE))
 const heroSlides = computed<HeroSlide[]>(() => {
   const configuredProducts = heroSection.value?.groups[0]?.products ?? []
-  const fallbackProducts = (recommendations.value?.sections ?? [])
+  const fallbackProducts = (homePayload.value?.sections ?? [])
     .filter(section => section.code !== HERO_CAROUSEL_CODE)
     .flatMap(section => section.groups.flatMap(group => group.products))
-  const products = configuredProducts.length > 0 ? configuredProducts : fallbackProducts
-  const seen = new Set<number>()
-
-  return products
-    .filter((product) => {
-      if (seen.has(product.id) || !product.images[0]) return false
+  const toSlides = (products: typeof configuredProducts) => {
+    const seen = new Set<number>()
+    return products.flatMap(product => {
+      const imageIndex = product.images.findIndex(image => image.trim())
+      if (imageIndex < 0 || seen.has(product.id)) return []
       seen.add(product.id)
-      return true
-    })
-    .slice(0, HERO_CAROUSEL_MAX_ITEMS)
-    .map(product => ({
+      return [{ product, imageIndex }]
+    }).slice(0, HERO_CAROUSEL_MAX_ITEMS)
+  }
+  const configuredSlides = toSlides(configuredProducts)
+  return (configuredSlides.length ? configuredSlides : toSlides(fallbackProducts))
+    .map(({ product, imageIndex }) => ({
       productId: product.id,
       eyebrow: (product.is_sale ? t('productCard.sale') : product.is_new ? t('productCard.new') : product.badge) || heroSection.value?.eyebrow || t('home.featuredProduct'),
       title: product.name,
       copy: product.description.trim() || product.highlight.find(Boolean) || t('home.featuredFallback'),
-      image: product.images[0]!,
-      position: product.image_positions?.[0] || 'center',
+      image: product.images[imageIndex]!,
+      position: product.image_positions?.[imageIndex] || 'center',
       to: `/product/${product.id}`
     }))
 })

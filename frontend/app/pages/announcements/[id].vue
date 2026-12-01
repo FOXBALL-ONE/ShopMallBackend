@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import type { CustomerAnnouncementDetail } from '~/types/announcement'
-import { isSafeHttpsAnnouncementActionUrl, isSafeInternalAnnouncementActionUrl } from '~/utils/announcementActionUrl'
+import { resolveStorefrontLink } from '~/utils/announcementActionUrl'
 
 const route = useRoute()
+const router = useRouter()
 const announcementApi = useAnnouncementApi()
 const announcementStore = useAnnouncementStore()
 const customerSession = useCustomerSession()
 const { formatDate: formatLocalizedDate, t } = useStorefrontI18n()
 const announcement = ref<CustomerAnnouncementDetail | null>(null)
+const action = computed(() => resolveStorefrontLink(router, announcement.value?.action_url))
 const isLoading = ref(true)
 const errorKey = ref('')
+let detailRequestId = 0
 
 function typeLabel(type: CustomerAnnouncementDetail['type']) {
   return t(`announcement.types.${type.toLowerCase()}`)
@@ -30,6 +33,7 @@ function reportSeen(id: number, ownerId = customerSession.userId.value ?? null) 
 }
 
 async function loadAnnouncement() {
+  const requestId = ++detailRequestId
   const ownerId = customerSession.userId.value ?? null
   const id = Number(route.params.id)
   announcement.value = null
@@ -44,12 +48,14 @@ async function loadAnnouncement() {
 
   try {
     const response = await announcementApi.getOne(id)
+    if (requestId !== detailRequestId || Number(route.params.id) !== id) return
     announcement.value = response
     reportSeen(response.id, ownerId)
   } catch {
+    if (requestId !== detailRequestId || Number(route.params.id) !== id) return
     errorKey.value = 'unavailable'
   } finally {
-    isLoading.value = false
+    if (requestId === detailRequestId && Number(route.params.id) === id) isLoading.value = false
   }
 }
 
@@ -122,16 +128,13 @@ useHead(() => ({
           <div class="announcement-detail-content">
             <div>{{ announcement.content }}</div>
 
-            <div
-              v-if="isSafeInternalAnnouncementActionUrl(announcement.action_url) || isSafeHttpsAnnouncementActionUrl(announcement.action_url)"
-              class="announcement-detail-action"
-            >
-              <NuxtLink v-if="isSafeInternalAnnouncementActionUrl(announcement.action_url)" :to="announcement.action_url || '/'" @click="reportSeen(announcement.id)">
-                {{ t('announcement.page.continue') }} <UIcon name="i-lucide-arrow-up-right" />
+            <div v-if="action" class="announcement-detail-action">
+              <NuxtLink v-if="!action.external" :to="action.href" @click="reportSeen(announcement.id)">
+                {{ t('announcement.page.openRelated') }} <UIcon name="i-lucide-arrow-up-right" />
               </NuxtLink>
               <a
-                v-else-if="isSafeHttpsAnnouncementActionUrl(announcement.action_url)"
-                :href="announcement.action_url || undefined"
+                v-else
+                :href="action.href"
                 target="_blank"
                 rel="noopener noreferrer"
                 @click="reportSeen(announcement.id)"

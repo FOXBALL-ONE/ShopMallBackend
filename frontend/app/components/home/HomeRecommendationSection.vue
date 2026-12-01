@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CSSProperties } from 'vue'
 import type { HomeRecommendationSection } from '~/types/home-recommendation'
+import { resolveStorefrontLink } from '~/utils/announcementActionUrl'
 
 const props = withDefaults(defineProps<{
   section: HomeRecommendationSection
@@ -32,7 +33,8 @@ const productLayoutStyle = computed<CSSProperties>(() => ({
   '--recommendation-desktop-card-width': `calc((100% - ${(props.section.desktop_columns - 1) * 15}px) / ${props.section.desktop_columns})`,
   '--recommendation-mobile-card-width': `calc((100% - ${(props.section.mobile_columns - 1) * 12}px) / ${props.section.mobile_columns})`,
 }))
-const externalLink = computed(() => /^https:\/\//i.test(props.section.link_url ?? ''))
+const router = useRouter()
+const link = computed(() => resolveStorefrontLink(router, props.section.link_url))
 
 function updateCarouselState() {
   const viewport = carouselViewport.value
@@ -91,15 +93,15 @@ onBeforeUnmount(() => {
         </div>
         <div class="recommendation-heading-actions">
           <a
-            v-if="section.link_url && section.link_label && externalLink"
+            v-if="link?.external && section.link_label"
             class="text-link"
-            :href="section.link_url"
+            :href="link.href"
             target="_blank"
             rel="noopener noreferrer"
           >
             {{ section.link_label }} <UIcon name="i-lucide-arrow-up-right" />
           </a>
-          <NuxtLink v-else-if="section.link_url && section.link_label" class="text-link" :to="section.link_url">
+          <NuxtLink v-else-if="link && section.link_label" class="text-link" :to="link.href">
             {{ section.link_label }} <UIcon name="i-lucide-arrow-right" />
           </NuxtLink>
 

@@ -174,39 +174,25 @@ function closeAddressForm() {
   addressError.value = ''
 }
 
-function buildProfileInput(): CustomerProfileUpdateInput {
-  const current = profile.value
-  const input: CustomerProfileUpdateInput = {
-    first_name: profileForm.firstName.trim(),
-    last_name: profileForm.lastName.trim(),
-    phone: profileForm.phone.trim() || undefined,
-    avatar: profileForm.avatar.trim() || undefined,
-    locale: profileForm.locale.trim() || undefined,
-    currency: profileForm.currency.trim().toUpperCase() || undefined,
-    birthday: profileForm.birthday || undefined,
-    // The backend treats omitted optional measurements as null. Preserve the
-    // current values while this page edits the identity preferences.
-    bust: current?.bust ?? null,
-    waist: current?.waist ?? null,
-    hip: current?.hip ?? null,
-    torso: current?.torso ?? null,
-    bra_size: current?.bra_size || undefined,
-    cup_size: current?.cup_size || undefined,
-    weight: current?.weight ?? null,
-    weight_unit: current?.weight_unit || undefined,
-    height: current?.height ?? null,
-    length_unit: current?.length_unit || undefined,
-    marketing_consent: profileForm.marketingConsent
+function buildProfileInput(current: CustomerProfile): CustomerProfileUpdateInput {
+  return {
+    first_name: profileForm.firstName === current.first_name ? undefined : profileForm.firstName.trim(),
+    last_name: profileForm.lastName === current.last_name ? undefined : profileForm.lastName.trim(),
+    phone: profileForm.phone === (current.phone ?? '') ? undefined : profileForm.phone.trim(),
+    avatar: profileForm.avatar === (current.avatar ?? '') ? undefined : profileForm.avatar.trim(),
+    locale: profileForm.locale === normalizeStorefrontLocale(current.locale) ? undefined : profileForm.locale,
+    currency: profileForm.currency === (current.currency || 'USD') ? undefined : profileForm.currency.trim().toUpperCase(),
+    birthday: profileForm.birthday === (current.birthday ?? '') ? undefined : profileForm.birthday,
+    marketing_consent: profileForm.marketingConsent === current.marketing_consent ? undefined : profileForm.marketingConsent
   }
-  return input
 }
 
-function validateProfile() {
-  if (profileForm.phone.trim() && !addressPhonePattern.test(profileForm.phone.trim())) {
+function validateProfile(input: CustomerProfileUpdateInput) {
+  if (input.phone && !addressPhonePattern.test(input.phone)) {
     profileError.value = t('accountProfile.errors.phone')
     return false
   }
-  if (profileForm.currency.trim().length !== 3) {
+  if (input.currency !== undefined && input.currency.length !== 3) {
     profileError.value = t('accountProfile.errors.currency')
     return false
   }
@@ -216,11 +202,13 @@ function validateProfile() {
 async function saveProfile() {
   const userId = session.userId.value
   profileError.value = ''
-  if (!userId || !validateProfile()) return
+  if (!userId || !profile.value) return
+  const input = buildProfileInput(profile.value)
+  if (!validateProfile(input)) return
 
   isSavingProfile.value = true
   try {
-    const updated = await api.updateProfile(userId, buildProfileInput())
+    const updated = await api.updateProfile(userId, input)
     if (profile.value) {
       profile.value = {
         ...profile.value,

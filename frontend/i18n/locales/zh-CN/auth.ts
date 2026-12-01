@@ -102,7 +102,9 @@ export default defineI18nLocale(() => ({
       validation: {
         validEmailForCode: '请先输入有效的邮箱地址再获取验证码。',
         validEmail: '请输入有效的邮箱地址。',
+        emailLength: '邮箱地址最多可填写 100 个字符。',
         usernameLength: '用户名长度必须为 3 到 50 个字符。',
+        usernameNoAt: "用户名不能包含 {'@'} 字符。",
         passwordLength: '密码长度必须为 8 到 72 个字符。',
         passwordMismatch: '两次输入的密码不一致。',
         code: '请输入邮件中的六位验证码。',

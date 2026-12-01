@@ -4,6 +4,7 @@ import type { CustomerAddress, CustomerOrder, CustomerProfile, CustomerShippingA
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
 import {
   customerCanPayOrder,
+  customerOrderPaymentLabelKey,
   customerStatusTone,
   orderItemCount,
   parseProductSnapshot
@@ -296,7 +297,7 @@ onBeforeUnmount(() => {
               <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderFulfillmentStatus(order))}`">
                 {{ customerOrderFulfillmentStatus(order) === 'UNSHIPPED' ? t('orderFulfillment.unshipped') : orderStatusLabel(customerOrderFulfillmentStatus(order)) }}
               </span>
-              <small>{{ order.payment_cancellation_pending ? t('customerPayment.cancelling') : t(`orderPaymentStatus.${order.payment_status}`) }}</small>
+              <small>{{ t(customerOrderPaymentLabelKey(order)) }}</small>
               <strong>{{ formatMoney(order.total_amount, order.currency) }}</strong>
             </div>
             <button class="order-expand-button" type="button" :aria-expanded="expandedOrderNo === order.order_no" :aria-label="expandedOrderNo === order.order_no ? t('accountOrders.closeOrder', { orderNo: order.order_no }) : t('accountOrders.openOrder', { orderNo: order.order_no })" @click="toggleOrder(order.order_no)">

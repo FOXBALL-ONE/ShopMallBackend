@@ -502,7 +502,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
             idempotencyKey: issued.idempotency_key,
             orderNo: null,
             startedAt: new Date().toISOString(),
-            cartItems: checkoutSelection.items.map(({ id, variant_id, quantity }) => ({ id, variant_id, quantity })),
+            cartItems: checkoutSelection.items.map(({ id, variant_id, quantity, updated_at }) => ({ id, variant_id, quantity, updated_at })),
             submission: { input, quote: purchaseQuote }
           }
           checkoutSession.write(context)

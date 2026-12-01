@@ -8,17 +8,18 @@ import { customerRequestDetails } from '../app/composables/useCustomerAccountApi
 
 const require = createRequire(import.meta.url)
 const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc')
+const { renderToString } = require('vue/server-renderer')
 
 export const customerSupportTicketPages = ['pages/account/support-tickets.vue', '../../back/app/pages/account/support-tickets.vue']
 
 export function setupCustomerSupportTicketPage(file, overrides = {}) {
   const appDirectory = new URL(file.startsWith('pages/') ? '../app/' : '../../back/app/', import.meta.url)
   const mounted = []
-  const userId = vue.ref(7)
+  const userId = vue.ref(overrides.userId ?? 7)
   const accessToken = vue.ref(overrides.accessToken ?? 'test-token')
   const ticketApi = {
     listTickets: async () => ({ list: [], pagination: { count: 1 } }),
-    getOptions: async () => ({ service_types: [], priorities: [], default_priority: 'LOW' }),
+    getOptions: async () => ({ service_types: [], priorities: [], default_priority: 'LOW', idempotency_ttl_seconds: 900 }),
     ...overrides.ticketApi,
   }
   const accountApi = {
@@ -41,7 +42,7 @@ export function setupCustomerSupportTicketPage(file, overrides = {}) {
     useRouter: () => ({ replace: async () => {} }),
     useToast: () => ({ add() {} }),
     window: { confirm: () => true, matchMedia: () => ({ matches: false }), scrollTo() {}, ...overrides.window },
-    setTimeout, clearTimeout, URL, URLSearchParams, FormData, AbortController, Blob, atob, crypto, Date,
+    setTimeout, clearTimeout, URL, URLSearchParams, FormData, AbortController, Blob, atob, crypto, Date, TextEncoder,
     ...overrides.globals,
   }
   const imports = {
@@ -54,7 +55,9 @@ export function setupCustomerSupportTicketPage(file, overrides = {}) {
   }
   if (overrides.fetch) {
     const { createFetch } = createRequire(require.resolve('nuxt/package.json'))('ofetch')
-    imports.ofetch = { createFetch: options => createFetch({ ...options, fetch: overrides.fetch }) }
+    const create = options => createFetch({ ...options, fetch: overrides.fetch })
+    imports.ofetch = { createFetch: create }
+    globals.$fetch ??= create()
   }
   function load(path, source = readFileSync(new URL(path, appDirectory), 'utf8')) {
     const module = { exports: {} }
@@ -72,7 +75,7 @@ export function setupCustomerSupportTicketPage(file, overrides = {}) {
       defineExpose({
         openTicket, loadDetail, loadEarlierMessages, ticketDetail, selectedTicketId, canLoadEarlierMessages,
         detailError, requestError, attachmentError, isLoadingEarlierMessages, detailPanel, refreshSupport, tickets, page, changePage, setFilter,
-        createTicket, openCreateForm, closeCreateForm, ticketForm, createError, retrySeconds, messageDraft, messageFiles,
+        createTicket, createReview, openCreateForm, closeCreateForm, ticketForm, createError, retrySeconds, messageDraft, messageFiles,
         onMessageFilesChange, messageError, sendMessage, closeTicket, orderSearch, searchOrder, availableOrderOptions,
         loadMoreOrders, hasMoreOrders, isCreateFormOpen, downloadAttachment, downloadingAttachmentIds
       })
@@ -80,12 +83,20 @@ export function setupCustomerSupportTicketPage(file, overrides = {}) {
   const { descriptor, errors } = parse(source, { filename: file })
   assert.deepEqual(errors, [])
   const script = compileScript(descriptor, { id: file })
-  assert.deepEqual(compileTemplate({
+  const template = compileTemplate({
     filename: file, source: descriptor.template.content, id: file,
     compilerOptions: { bindingMetadata: script.bindings, expressionPlugins: ['typescript'] },
-  }).errors, [])
+  })
+  assert.deepEqual(template.errors, [])
   const scope = vue.effectScope()
   let page
-  scope.run(() => load(file, script.content).default.setup({}, { expose: value => { page = value } }))
-  return { page, userId, accessToken, load, mount: () => Promise.all(mounted.map(fn => fn())), stop: () => scope.stop() }
+  const bindings = scope.run(() => load(file, script.content).default.setup({}, { expose: value => { page = value } }))
+  async function renderPage() {
+    const { render } = load(file, template.code)
+    const app = vue.createSSRApp({ setup: () => () => render({}, [], {}, vue.proxyRefs(bindings)) })
+    app.component('CustomerAccountShell', (_, { slots }) => vue.h('main', slots.default()))
+    app.component('UIcon', () => null)
+    return renderToString(app)
+  }
+  return { page, userId, accessToken, load, renderPage, mount: () => Promise.all(mounted.map(fn => fn())), stop: () => scope.stop() }
 }

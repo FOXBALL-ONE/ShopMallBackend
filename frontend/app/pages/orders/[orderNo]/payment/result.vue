@@ -97,18 +97,19 @@ async function verifyPayment() {
   }
 
   if (disposed || !isPolling.value) return
+  const customerId = session.userId.value
   if (state.value !== 'processing') state.value = 'verifying'
   attempts.value += 1
 
   try {
     const payment = await api.getOrderPayment(orderNo.value)
-    if (disposed) return
+    if (disposed || session.userId.value !== customerId) return
     if (payment.order_no !== orderNo.value) throw new Error(t('paymentPage.result.loadFailed'))
     if (applyPaymentState(payment)) {
       isPolling.value = false
       if (customerPaymentResultState(payment) === 'success' && order.value && !order.value.paid_at) {
         const confirmedOrder = await api.getOrder(orderNo.value).catch(() => null)
-        if (!disposed && confirmedOrder) order.value.paid_at = confirmedOrder.paid_at
+        if (!disposed && session.userId.value === customerId && confirmedOrder) order.value.paid_at = confirmedOrder.paid_at
       }
       return
     }
@@ -124,7 +125,7 @@ async function verifyPayment() {
       messageKey.value = 'pendingMessage'
     }
   } catch (error: unknown) {
-    if (disposed) return
+    if (disposed || session.userId.value !== customerId) return
     isPolling.value = false
     state.value = 'error'
     requestMessage.value = customerRequestMessage(error, t('paymentPage.result.unavailable'))
@@ -145,7 +146,7 @@ async function loadResult() {
   requestMessage.value = ''
   try {
     const orderResult = await api.getOrder(orderNo.value)
-    if (disposed) return
+    if (disposed || session.userId.value !== userId) return
     if (orderResult.order_no !== orderNo.value) throw new Error(t('paymentPage.result.loadFailed'))
     order.value = orderResult
 
@@ -153,7 +154,7 @@ async function loadResult() {
     isPolling.value = true
     await verifyPayment()
   } catch (error: unknown) {
-    if (disposed) return
+    if (disposed || session.userId.value !== userId) return
     state.value = 'error'
     requestMessage.value = customerRequestMessage(error, t('paymentPage.result.loadFailed'))
   }

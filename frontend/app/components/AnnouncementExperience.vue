@@ -4,20 +4,19 @@ import type {
   CustomerAnnouncementUserState,
   CustomerAutoShowAnnouncement,
 } from '~/types/announcement'
-import {
-  isSafeHttpsAnnouncementActionUrl,
-  isSafeInternalAnnouncementActionUrl,
-} from '~/utils/announcementActionUrl'
+import { resolveStorefrontLink } from '~/utils/announcementActionUrl'
 
 const announcementApi = useAnnouncementApi()
 const announcementCenter = useAnnouncementCenter()
 const announcementStore = useAnnouncementStore()
 const customerSession = useCustomerSession()
 const route = useRoute()
+const router = useRouter()
 const { formatDate, t } = useStorefrontI18n()
 const bannerAnnouncement = announcementCenter.leadingAnnouncement
 const currentAnnouncementCount = announcementCenter.currentCount
 const modalAnnouncement = ref<CustomerAutoShowAnnouncement | null>(null)
+const action = computed(() => resolveStorefrontLink(router, modalAnnouncement.value?.action_url))
 const isModalOpen = ref(false)
 const modalElement = ref<HTMLElement | null>(null)
 let previouslyFocusedElement: HTMLElement | null = null
@@ -133,17 +132,15 @@ async function viewDetails() {
 
 async function openAction() {
   const announcement = modalAnnouncement.value
-  if (!announcement?.action_url) return
-
-  const url = announcement.action_url
-  if (!isSafeInternalAnnouncementActionUrl(url) && !isSafeHttpsAnnouncementActionUrl(url)) return
+  const link = action.value
+  if (!announcement || !link) return
   recordState(announcement.id, 'SEEN')
   isModalOpen.value = false
-  if (isSafeInternalAnnouncementActionUrl(url)) {
-    await navigateTo(url)
+  if (!link.external) {
+    await navigateTo(link.href)
     return
   }
-  window.open(url, '_blank', 'noopener,noreferrer')
+  window.open(link.href, '_blank', 'noopener,noreferrer')
 }
 
 watch(isModalOpen, async open => {
@@ -231,8 +228,8 @@ onMounted(() => {
         </p>
         <div class="announcement-modal__actions">
           <button class="announcement-modal__secondary" type="button" @click="viewDetails">{{ t('common.actions.viewDetails') }}</button>
-          <button v-if="modalAnnouncement.action_url" class="announcement-modal__secondary" type="button" @click="openAction">
-            {{ t('common.actions.continue') }} <UIcon name="i-lucide-arrow-up-right" />
+          <button v-if="action" class="announcement-modal__secondary" type="button" @click="openAction">
+            {{ t('announcement.page.openRelated') }} <UIcon name="i-lucide-arrow-up-right" />
           </button>
           <button class="announcement-modal__primary" type="button" @click="acknowledgeModal">
             {{ t('announcement.markAsRead') }}

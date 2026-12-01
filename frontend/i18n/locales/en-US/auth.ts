@@ -102,7 +102,9 @@ export default defineI18nLocale(() => ({
       validation: {
         validEmailForCode: 'Enter a valid email address before requesting a code.',
         validEmail: 'Enter a valid email address.',
+        emailLength: 'Email address may contain at most 100 characters.',
         usernameLength: 'Username must be between 3 and 50 characters.',
+        usernameNoAt: "Username cannot contain the {'@'} character.",
         passwordLength: 'Password must be between 8 and 72 characters.',
         passwordMismatch: 'The passwords do not match.',
         code: 'Enter the 6-digit verification code from your email.',
