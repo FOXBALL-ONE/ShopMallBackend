@@ -191,6 +191,53 @@ test('shipment list uses submitted criteria, page totals and clamps a deleted fi
   assert.equal(page.shipmentSummary.value.readyToDispatch, 1)
 })
 
+test('archived remote labels retain shipments in the list and confirmation workflow', async t => {
+  const dialogs = []
+  const deletions = []
+  const page = load('pages/shipments/index.vue', {
+    expose: 'columns, canDeleteShipment, shipmentDeletionBlockReason, confirmDeleteShipment',
+    confirmDelete: dialog => dialogs.push(dialog),
+    shipmentApi: {
+      deleteShipment: async shipmentNo => { deletions.push(['archive', shipmentNo]) },
+      permanentlyDeleteShipment: async shipmentNo => { deletions.push(['purge', shipmentNo]) },
+      listAll: async () => ({ list: [], pagination: { page: 1, size: 20, total_items: 0, total_pages: 1 } }),
+    },
+  })
+  t.after(page.stop)
+  const source = readFileSync(new URL('pages/shipments/index.vue', root), 'utf8')
+  assert.match(source, /:disabled="!canDeleteShipment\(selectedShipment\)"/)
+  assert.match(source, /\{\{ shipmentDeletionBlockReason\(selectedShipment\) \}\}/)
+  assert.match(source, /v-if="hasRemoteLabelEvidence\(selected\)">承运商回传的物流轨迹仍可留档/)
+
+  const shipment = (shipmentNo, fields = {}) => ({ shipment: {
+    shipment_no: shipmentNo, status: 'DELETED', carrier: '4px', tracking_no: 'REMOTE-123',
+    shipped_at: null, delivered_at: null, ...fields,
+  } })
+  const renderActions = page.columns.find(column => column.key === 'actions').render
+  const remote = shipment('SHIP-REMOTE')
+  const listAction = renderActions(remote).children.at(-1)
+  assert.match(listAction.props.title, /货权核查/)
+  assert.equal(listAction.children[0].props.disabled, true)
+  listAction.children[0].props.onClick()
+  page.confirmDeleteShipment(remote)
+  assert.equal(dialogs.length, 0)
+  assert.deepEqual(deletions, [])
+  assert.match(page.shipmentDeletionBlockReason(shipment('SHIP-DISPATCHED', {
+    carrier: 'manual', shipped_at: '2026-11-26T12:00:00',
+  })), /履约记录/)
+  assert.equal(page.canDeleteShipment(shipment('SHIP-NO-REMOTE-EVIDENCE', { tracking_no: '  ' })), true)
+
+  const cancelledRemote = shipment('SHIP-REMOTE-CANCELLED', { status: 'CANCELLED' })
+  assert.equal(page.canDeleteShipment(cancelledRemote), true)
+  page.confirmDeleteShipment(cancelledRemote)
+  await dialogs.at(-1).onConfirm()
+  const archivedManual = shipment('SHIP-MANUAL', { carrier: 'manual' })
+  assert.equal(page.canDeleteShipment(archivedManual), true)
+  page.confirmDeleteShipment(archivedManual)
+  await dialogs.at(-1).onConfirm()
+  assert.deepEqual(deletions, [['archive', 'SHIP-REMOTE-CANCELLED'], ['purge', 'SHIP-MANUAL']])
+})
+
 test('shipment recovery binds reason, respects pending/cancelled metadata and surfaces failures', async t => {
   const calls = []
   let state = { retryable: true, task_status: 'NEEDS_REPLAY', last_error_code: 'REMOTE_TIMEOUT', task_type: 'SHIPMENT_LABEL_REQUESTED' }
@@ -233,12 +280,64 @@ test('shipment recovery binds reason, respects pending/cancelled metadata and su
   assert.match(page.messages.at(-1).text, /已取消/)
 })
 
+test('shipment recovery dialog keeps manual mail review links usable and prevents a retry', async t => {
+  const row = { shipment: { shipment_no: 'SHIP-53', order_no: 'ORDER-53', status: 'IN_TRANSIT' } }
+  const pendingReview = {
+    retryable: false,
+    task_status: 'NEEDS_REPLAY',
+    last_error_code: 'OUTBOX_MAIL_DELIVERY_UNCERTAIN',
+    task_type: 'SHIPMENT_DISPATCHED',
+    mail_review_task_ids: [53, 42],
+  }
+  const reads = []
+  const retries = []
+  let state = pendingReview
+  const page = load('pages/shipments/index.vue', {
+    expose: 'openAction, submitAction, actionForm, actionOpen, actionShipment, actionRecoveryBlocked, mailReviewLinks, openRecoveryMailTask',
+    shipmentApi: {
+      get: async () => row,
+      recovery: async shipmentNo => { reads.push(shipmentNo); return state },
+      retryRecovery: async shipmentNo => {
+        retries.push(shipmentNo)
+        state = pendingReview
+        throw new Error('发货邮件需核对外部记录')
+      },
+    },
+  })
+  t.after(page.stop)
+
+  await page.openAction('recovery', row)
+  assert.deepEqual(reads, ['SHIP-53'])
+  assert.equal(page.actionOpen.value, true)
+  assert.equal(page.actionShipment.value.shipment.shipment_no, 'SHIP-53')
+  assert.equal(page.actionRecoveryBlocked.value, true)
+  page.actionForm.reason = '先核对发件记录'
+  await page.submitAction()
+  assert.deepEqual(retries, [])
+  assert.deepEqual(Array.from(page.mailReviewLinks.value, link => link.taskId), [53, 42])
+  await page.openRecoveryMailTask(page.mailReviewLinks.value[1].to)
+  assert.equal(page.actionOpen.value, false)
+  assert.equal(page.navigations[0].path, '/payment-tasks')
+  assert.equal(page.navigations[0].query.task_id, '42')
+
+  state = { ...pendingReview, retryable: true, mail_review_task_ids: [] }
+  await page.openAction('recovery', row)
+  page.actionForm.reason = '重试已确认未发送的邮件'
+  await page.submitAction()
+  assert.deepEqual(retries, ['SHIP-53'])
+  assert.equal(reads.length, 4)
+  assert.equal(page.actionOpen.value, true)
+  assert.equal(page.actionRecoveryBlocked.value, true)
+  assert.equal(page.mailReviewLinks.value[0].to.query.task_id, '53')
+})
+
 test('shipment API uses and validates authoritative logistics and recovery wire shapes', async () => {
   const calls = []
   const responses = [
     { can_create: true, can_dispatch: false, block_reason: '存在争议', carriers: [{ carrier_code: '4px', requires_tracking_no: false }] },
-    { retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED' },
+    { retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED', mail_review_task_ids: [53, 42] },
     { retryable: false, task_status: 'CANCELLED', last_error_code: 'CANCELLED', task_type: 'SHIPMENT_LABEL_REQUESTED' },
+    { retryable: false, mail_review_task_ids: [0] },
   ]
   const { exports } = load('composables/useShipmentApi.ts', { http: {
     get: async (...args) => { calls.push(['get', ...args]); return responses.shift() },
@@ -250,7 +349,7 @@ test('shipment API uses and validates authoritative logistics and recovery wire 
     carriers: [{ carrier_code: '4px', requires_tracking_no: false }],
   })
   assert.deepEqual(await api.recovery('SHIP /1'), {
-    retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED',
+    retryable: false, task_status: 'PENDING', last_error_code: null, task_type: 'SHIPMENT_LABEL_REQUESTED', mail_review_task_ids: [53, 42],
   })
   assert.deepEqual(await api.retryRecovery('SHIP /1', { reason: '人工核对后重试' }), {
     retryable: false, task_status: 'CANCELLED', last_error_code: 'CANCELLED', task_type: 'SHIPMENT_LABEL_REQUESTED',
@@ -259,6 +358,7 @@ test('shipment API uses and validates authoritative logistics and recovery wire 
   assert.equal(calls[1][1], '/shipments/SHIP%20%2F1/recovery')
   assert.equal(calls[2][1], '/shipments/SHIP%20%2F1/recovery')
   assert.deepEqual(calls[2][2], { reason: '人工核对后重试' })
+  await assert.rejects(() => api.recovery('SHIP /1'), /物流任务状态不完整/)
 })
 
 test('manual delivery without shipped_at omits operator-selected occurred_at', async t => {
@@ -373,7 +473,9 @@ test('deletion uses server capabilities and rechecks the confirmed action before
   for (const restricted of [
     order({ status: 'REFUNDED', payment_status: 'REFUND_FAILED', deletion_block_reason: '订单支付或退款尚未结算，不能删除，请先完成资金处理' }),
     order({ status: 'DELETED', payment_status: 'REFUNDED', deletion_block_reason: '订单已有履约历史，不能永久删除' }),
-    order({ status: 'DELETED', payment_status: 'CANCELLED', deletion_block_reason: '有关联支付记录的取消订单需保留，不能永久删除' }),
+    order({ status: 'DELETED', payment_status: 'REFUNDED', deletion_block_reason: '订单有关联渠道支付或退款记录，需保留用于资金对账' }),
+    order({ status: 'DELETED', payment_status: 'REFUNDED', deletion_block_reason: '订单仍有未结案的付款或退款邮件，需保留至通知处理完成' }),
+    order({ status: 'DELETED', payment_status: 'CANCELLED', deletion_block_reason: '订单仍有关联运单。请在运单管理中查看删除资格。已有发货、签收或远程面单证据的运单及关联订单需保留' }),
     order({ status: 'CANCELLED', payment_status: 'PAID', deletion_block_reason: '订单支付或退款尚未结算，不能删除，请先完成资金处理' }),
   ]) {
     page.confirmDelete(restricted)
@@ -920,7 +1022,7 @@ test('inventory review resolves through the manual endpoint and dispute stays in
   assert.equal(page.canResolveTask(dispute), false)
   page.openRetry(dispute)
   assert.equal(page.retryOpen.value, false)
-  const inventory = { id: 2, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY' }
+  const inventory = { id: 2, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY', can_resolve_inventory_review: true }
   assert.equal(page.canRetryTask(inventory), false)
   assert.equal(page.canResolveTask(inventory), true)
   page.openRetry(inventory)
@@ -928,6 +1030,134 @@ test('inventory review resolves through the manual endpoint and dispute stays in
   await page.submitRetry()
   assert.deepEqual(calls, [['resolve', 2, '已核对库存'], ['list', '7']])
   assert.equal(page.retryOpen.value, false)
+})
+
+test('legacy inventory review opens from the table and posts a closure form, then refreshes the order filter', async t => {
+  const review = {
+    id: 42, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY', can_resolve_inventory_review: true,
+    resolved_at: null, resolved_by: null,
+  }
+  let closed = false
+  const calls = []
+  const { exports } = load('composables/usePaymentTaskApi.ts', {
+    http: {
+      get: async (path, query) => {
+        if (path === '/payment-tasks/summary') return { inventory_review: closed ? 0 : 1 }
+        assert.equal(path, '/payment-tasks')
+        assert.equal(query.order_id, '7')
+        calls.push('list')
+        return { items: closed ? [] : [review], total: closed ? 0 : 1, page: 0, size: 20 }
+      },
+      post: async (path, body, options) => {
+        assert.equal(path, '/payment-tasks/42/resolve')
+        assert.ok(body instanceof FormData)
+        assert.equal(body.get('reason'), '已核对货品并完成调账')
+        assert.equal(options.payloadMode, 'json')
+        calls.push('resolve')
+        closed = true
+        return { id: 42, status: 'ACKNOWLEDGED', resolved_at: '2026-11-21T16:09:10', resolved_by: 99 }
+      },
+    },
+  })
+  const page = load('pages/payment-tasks/index.vue', {
+    route: { query: { order_id: '7' } },
+    api: exports.usePaymentTaskApi(),
+    expose: 'columns, loadTasks, tasks, summary, retryOpen, retryForm, retryError, submitRetry',
+  })
+  t.after(page.stop)
+  await page.loadTasks()
+  const actions = page.columns.find(column => column.key === 'actions')
+  const status = page.columns.find(column => column.key === 'status')
+  const button = actions.render(page.tasks.value[0])
+  assert.equal(button.children.default(), '处理库存核查')
+  button.props.onClick()
+  assert.equal(page.retryOpen.value, true)
+  page.retryForm.reason = '   '
+  await page.submitRetry()
+  assert.match(page.retryError.value, /1–200/)
+  page.retryForm.reason = '  已核对货品并完成调账  '
+  await page.submitRetry()
+  assert.deepEqual(calls, ['list', 'resolve', 'list'])
+  assert.equal(page.retryOpen.value, false)
+  assert.equal(page.tasks.value.length, 0)
+  assert.equal(page.summary.value.inventory_review, 0)
+  assert.equal(actions.render(review), '—')
+  assert.equal(status.render(review).children.default(), '库存核查已结案')
+})
+
+test('legacy refund without a snapshot can be closed with verified evidence and cannot be requeued', async t => {
+  const calls = []
+  const page = load('pages/payment-tasks/index.vue', {
+    expose: 'columns, openRetry, retryOpen, retryForm, mailOutcome, mailVerified, mailOutcomes, submitRetry',
+    api: {
+      reviewMail: async (...args) => {
+        calls.push(args)
+        return { id: 5, status: 'ACKNOWLEDGED' }
+      },
+      list: async () => ({ items: [], page: 0, size: 20, total: 0 }),
+      summary: async () => ({}),
+    },
+  })
+  t.after(page.stop)
+  const task = {
+    id: 5, event_type: 'REFUND_CONFIRMED', status: 'DEAD', last_error_code: 'REFUND_NOTICE_SNAPSHOT_UNRECOVERABLE',
+    replay_block_reason: '退款通知缺少可核验的退款快照，请先核对邮件投递记录。',
+    mail_review: { version: 'a'.repeat(64), can_requeue: false },
+  }
+  const actions = page.columns.find(column => column.key === 'actions')
+  const review = page.columns.find(column => column.key === 'review')
+  assert.equal(review.render(task), task.replay_block_reason)
+  assert.equal(actions.render(task).children.default(), '处理邮件核查')
+  page.openRetry(task)
+  assert.equal(page.retryOpen.value, true)
+  assert.equal(page.mailOutcomes.value.some(option => option.value === 'REQUEUE_CONFIRMED_NOT_SENT'), false)
+  page.retryForm.reason = '邮件记录已核对'
+  page.mailOutcome.value = 'REQUEUE_CONFIRMED_NOT_SENT'
+  page.mailVerified.value = true
+  await page.submitRetry()
+  page.mailOutcome.value = 'DELIVERY_CONFIRMED'
+  page.mailVerified.value = false
+  await page.submitRetry()
+  assert.equal(calls.length, 0)
+  page.mailVerified.value = true
+  await page.submitRetry()
+  assert.deepEqual(calls, [[5, 'DELIVERY_CONFIRMED', 'a'.repeat(64), true, '邮件记录已核对']])
+  assert.equal(page.retryOpen.value, false)
+})
+
+test('mail review submits an explicit audited requeue only for an eligible refund snapshot', async t => {
+  const fields = []
+  const { exports } = load('composables/usePaymentTaskApi.ts', {
+    http: {
+      post: async (path, form) => {
+        fields.push([path, Object.fromEntries(form.entries())])
+        return { id: 6, status: 'PENDING' }
+      },
+      get: async () => ({ items: [], page: 0, size: 20, total: 0 }),
+    },
+  })
+  const page = load('pages/payment-tasks/index.vue', {
+    expose: 'openRetry, mailOutcomes, mailOutcome, mailVerified, retryForm, submitRetry',
+    api: exports.usePaymentTaskApi(),
+  })
+  t.after(page.stop)
+  page.openRetry({
+    id: 6, event_type: 'REFUND_REQUESTED_NOTICE', status: 'NEEDS_REPLAY',
+    replay_block_reason: '历史投递结果未知',
+    mail_review: { version: 'b'.repeat(64), can_requeue: true, refund_id: 're_example' },
+  })
+  assert.equal(page.mailOutcomes.value.some(option => option.value === 'REQUEUE_CONFIRMED_NOT_SENT'), true)
+  page.mailOutcome.value = 'REQUEUE_CONFIRMED_NOT_SENT'
+  page.mailVerified.value = true
+  page.retryForm.reason = '发件记录确认未接收，退款已核实'
+  await page.submitRetry()
+  assert.deepEqual(fields, [[
+    '/payment-tasks/6/review-mail',
+    {
+      outcome: 'REQUEUE_CONFIRMED_NOT_SENT', review_version: 'b'.repeat(64),
+      verified: 'true', reason: '发件记录确认未接收，退款已核实',
+    },
+  ]])
 })
 
 test('unconfirmed carrier custody directs staff to verify physical stock, adjust and resolve without retry', async t => {
@@ -943,7 +1173,7 @@ test('unconfirmed carrier custody directs staff to verify physical stock, adjust
   })
   t.after(page.stop)
   const task = {
-    id: 3, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY',
+    id: 3, event_type: 'PAYMENT_INVENTORY_REVIEW', status: 'NEEDS_REPLAY', can_resolve_inventory_review: true,
     last_error_code: 'PAYMENT_INVENTORY_CARRIER_CUSTODY_UNCONFIRMED',
   }
   assert.match(page.inventoryReviewGuidance(task), /确认货品实际在库后再.*库存调账.*结案/)
@@ -1272,4 +1502,84 @@ test('templates expose reconciliation and refund-task guidance without manual co
   assert.doesNotMatch(taskPage, /\bpayload\b/)
   assert.match(taskPage, /必填，去除首尾空白后为 1–200 个字符/)
   assert.match(layout, /key: 'payment-tasks'/)
+})
+
+test('each shipment mail review link opens an exact task and keeps it visible after closure', async t => {
+  const shipments = load('pages/shipments/index.vue', { expose: 'recovery, mailReviewLinks' })
+  t.after(shipments.stop)
+  shipments.recovery.value = { task_status: 'SENT', mail_review_task_ids: [53, 42] }
+  const links = shipments.mailReviewLinks.value.map(link => [link.to.path, link.to.query.task_id])
+  assert.deepEqual(Array.from(links, link => Array.from(link)), [['/payment-tasks', '53'], ['/payment-tasks', '42']])
+  const route = vue.reactive({ query: { ...shipments.mailReviewLinks.value[0].to.query } })
+  const queries = []
+  const page = load('pages/payment-tasks/index.vue', {
+    expose: 'loadTasks, changeStatus, tasks, status, pagination',
+    route,
+    api: {
+      summary: async () => ({}),
+      list: async query => {
+        queries.push({ ...query })
+        const items = [{ id: Number(query.task_id), status: 'ACKNOWLEDGED', mail_review_closed: true }]
+        return { items, total: items.length, page: query.page, size: query.size }
+      },
+    },
+  })
+  t.after(page.stop)
+  await page.loadTasks()
+  assert.deepEqual(queries[0], { page: 0, size: 20, task_id: '53' })
+  assert.equal(page.tasks.value[0].status, 'ACKNOWLEDGED')
+  await page.changeStatus('DEAD')
+  route.query = { ...shipments.mailReviewLinks.value[1].to.query }
+  await vue.nextTick()
+  assert.equal(page.status.value, null)
+  assert.deepEqual(queries.at(-1), { page: 0, size: 20, task_id: '42' })
+})
+
+test('mail audit uses task-specific pagination and retries the failed history page', async t => {
+  const calls = []
+  let failPage = true
+  const api = load('composables/usePaymentTaskApi.ts', {
+    http: {
+      get: async (path, query) => {
+        calls.push([path, { ...query }])
+        if (path === '/payment-tasks/43/mail-review-history') {
+          return { page: 0, size: 20, total: 1, items: [{ id: 3, outcome: null, reason: '[工单 S-42] 邮件模板已修复' }] }
+        }
+        if (query.page === 1 && failPage) throw Error('暂时无法读取')
+        return {
+          page: query.page,
+          size: 1,
+          total: 2,
+          items: [query.page === 0
+            ? { id: 1, outcome: 'MANUALLY_NOTIFIED', reason: '工单 S-42' }
+            : { id: 2, outcome: null, reason: '旧重试依据' }],
+        }
+      },
+    },
+  }).exports.usePaymentTaskApi()
+  const page = load('pages/payment-tasks/index.vue', {
+    api, expose: 'columns, openMailReviewHistory, loadMailReviewHistory, history, historyOpen, historyError, historyPageCount',
+  })
+  t.after(page.stop)
+  const auditCell = page.columns.find(column => column.key === 'review').render({ id: 42, mail_review_closed: true })
+  await auditCell.children[1].props.onClick()
+  assert.equal(page.historyOpen.value, true)
+  assert.equal(page.historyPageCount.value, 2)
+  assert.equal(page.history.value.items[0].outcome, 'MANUALLY_NOTIFIED')
+  assert.equal(page.history.value.items[0].reason, '工单 S-42')
+  await page.loadMailReviewHistory(1)
+  assert.match(page.historyError.value, /暂时无法读取/)
+  failPage = false
+  await page.loadMailReviewHistory()
+  assert.equal(page.history.value.items[0].outcome, null)
+  assert.equal(page.history.value.items[0].reason, '旧重试依据')
+  assert.deepEqual(calls, [0, 1, 1].map(page => ['/payment-tasks/42/mail-review-history', { page }]))
+
+  const retryCell = page.columns.find(column => column.key === 'review').render({
+    id: 43, event_type: 'PAID', status: 'PENDING', last_replayed_by: 99,
+  })
+  await retryCell.children[1].props.onClick()
+  assert.deepEqual(calls.at(-1), ['/payment-tasks/43/mail-review-history', { page: 0 }])
+  assert.equal(page.history.value.items[0].outcome, null)
+  assert.equal(page.history.value.items[0].reason, '[工单 S-42] 邮件模板已修复')
 })

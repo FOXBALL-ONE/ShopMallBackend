@@ -1,5 +1,21 @@
 export type PaymentTaskStatus = 'PENDING' | 'SENT' | 'ACKNOWLEDGED' | 'NEEDS_REPLAY' | 'DEAD'
 
+export type MailReviewOutcome =
+  | 'DELIVERY_CONFIRMED'
+  | 'MANUALLY_NOTIFIED'
+  | 'CLOSED_WITHOUT_SENDING'
+  | 'REQUEUE_CONFIRMED_NOT_SENT'
+
+export interface PaymentTaskMailReview {
+  version: string
+  attempt_id: string | null
+  refund_id: string | null
+  refund_amount: number | string | null
+  refund_currency: string | null
+  refund_status: string | null
+  can_requeue: boolean
+}
+
 export interface PaymentInventoryReview {
   order_id: number
   order_no: string | null
@@ -32,18 +48,23 @@ export interface PaymentTask {
   last_replayed_at: string | null
   last_replayed_by: number | null
   inventory_review?: PaymentInventoryReview | null
+  can_resolve_inventory_review: boolean
   dispute?: PaymentDispute | null
   resolved_at?: string | null
   resolved_by?: number | null
+  replay_block_reason: string | null
+  mail_review?: PaymentTaskMailReview | null
+  mail_review_closed?: boolean
 }
 
 export interface PaymentTaskQuery {
   /** Unlike the order list, payment task pagination starts at zero. */
   page: number
   size: number
-  /** Omitted means NEEDS_REPLAY and DEAD, as selected by the backend. */
+  /** Omitted means NEEDS_REPLAY and DEAD. Unresolved legacy inventory acknowledgements are classified as NEEDS_REPLAY. */
   status?: PaymentTaskStatus
   order_id?: string
+  task_id?: string
 }
 
 export interface PaymentTaskListResponse {
@@ -74,4 +95,28 @@ export interface PaymentTaskResolveResponse {
   status: PaymentTaskStatus
   resolved_at: string | null
   resolved_by: number | null
+}
+
+export interface PaymentTaskMailReviewResponse {
+  id: number
+  status: PaymentTaskStatus
+  reviewed_at: string
+  reviewed_by: number
+}
+
+export interface PaymentTaskMailReviewAudit {
+  id: number
+  outcome: MailReviewOutcome | null
+  reason: string
+  operator_id: number
+  acted_at: string
+  previous_status: PaymentTaskStatus
+  previous_attempts: number
+}
+
+export interface PaymentTaskMailReviewHistory {
+  items: PaymentTaskMailReviewAudit[]
+  total: number
+  page: number
+  size: number
 }

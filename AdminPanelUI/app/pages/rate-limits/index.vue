@@ -14,11 +14,15 @@ const loading = ref(false)
 const saving = ref(false)
 const switching = ref(false)
 const settings = ref<RateLimitSettings | null>(null)
+const loadError = ref<string | null>(null)
+const recoveryAvailable = ref(false)
+const recovering = ref(false)
+const recoveryConfirmed = ref(false)
 
 const form = reactive({
   enabled: true,
-  authenticatedRequestsPerMinute: 10,
-  anonymousRequestsPerMinute: 5,
+  authenticatedRequestsPerMinute: null as number | null,
+  anonymousRequestsPerMinute: null as number | null,
   excludedPaths: [] as string[],
 })
 
@@ -31,9 +35,13 @@ const formRules: FormRules = {
   ],
 }
 
-const sourceLabel = computed(() => settings.value?.source === 'REDIS' ? 'Redis 运行时设置' : '部署默认设置')
+const sourceLabel = computed(() => {
+  if (!settings.value) return '—'
+  return settings.value.source === 'REDIS' ? 'Redis 运行时设置' : '部署默认设置'
+})
 const updateLabel = computed(() => {
-  if (!settings.value?.updated_at) return '尚未保存运行时设置'
+  if (!settings.value) return '—'
+  if (!settings.value.updated_at) return '尚未保存运行时设置'
   return `${formatDate(settings.value.updated_at)}${settings.value.updated_by ? `，管理员 #${settings.value.updated_by}` : ''}`
 })
 const isDirty = computed(() => {
@@ -43,6 +51,8 @@ const isDirty = computed(() => {
     form.anonymousRequestsPerMinute !== current.anonymous_requests_per_minute ||
     JSON.stringify(form.excludedPaths) !== JSON.stringify(current.excluded_paths)
 })
+const busy = computed(() => loading.value || saving.value || switching.value)
+const canEdit = computed(() => recovering.value || (settings.value !== null && loadError.value === null))
 
 function errorMessage(error: unknown): string {
   if (error && typeof error === 'object') {
@@ -60,6 +70,10 @@ function formatDate(value: string): string {
 
 function applySettings(value: RateLimitSettings) {
   settings.value = value
+  loadError.value = null
+  recoveryAvailable.value = false
+  recovering.value = false
+  recoveryConfirmed.value = false
   form.enabled = value.enabled
   form.authenticatedRequestsPerMinute = value.authenticated_requests_per_minute
   form.anonymousRequestsPerMinute = value.anonymous_requests_per_minute
@@ -73,10 +87,23 @@ async function loadSettings(showSuccess = false) {
     applySettings(await api.getSettings())
     if (showSuccess) message.success('已加载最新限速设置')
   } catch (error) {
-    message.error(`加载限速设置失败：${errorMessage(error)}`)
+    loadError.value = errorMessage(error)
+    recoveryAvailable.value = (error as { statusCode?: number })?.statusCode === 503
+    if (!recoveryAvailable.value) recovering.value = false
   } finally {
     loading.value = false
   }
+}
+
+function startRecovery() {
+  if (!recoveryAvailable.value || busy.value) return
+  recovering.value = true
+  recoveryConfirmed.value = false
+  form.enabled = true
+  form.authenticatedRequestsPerMinute = null
+  form.anonymousRequestsPerMinute = null
+  form.excludedPaths = []
+  formRef.value?.restoreValidation()
 }
 
 function addPath() {
@@ -92,15 +119,20 @@ function removePath(index: number) {
 }
 
 async function changeEnabled(enabled: boolean) {
+  if (busy.value || !canEdit.value) return
+  if (recovering.value) {
+    form.enabled = enabled
+    return
+  }
   const current = settings.value
-  if (!current || switching.value) return
+  if (!current) return
   const previousEnabled = current.enabled
   form.enabled = enabled
   if (enabled === previousEnabled) return
 
   switching.value = true
   try {
-    const saved = await api.updateEnabled(enabled, current.version)
+    const saved = await api.updateEnabled(enabled, current.version, current.settings_id)
     settings.value = saved
     form.enabled = saved.enabled
     message.success(enabled ? '全局限速已启用' : '全局限速已关闭')
@@ -157,33 +189,44 @@ function validatePaths(): string[] | null {
 
 async function saveSettings() {
   const current = settings.value
-  if (!current) return
-  try {
-    await formRef.value?.validate()
-  } catch {
-    return
-  }
-  const excludedPaths = validatePaths()
-  if (!excludedPaths) return
+  const recovery = recovering.value
+  if (busy.value || !canEdit.value || (recovery ? !recoveryConfirmed.value : !current)) return
 
   saving.value = true
   try {
-    const saved = await api.updateSettings({
-      enabled: current.enabled,
-      authenticated_requests_per_minute: form.authenticatedRequestsPerMinute,
-      anonymous_requests_per_minute: form.anonymousRequestsPerMinute,
+    try {
+      await formRef.value?.validate()
+    } catch {
+      return
+    }
+    const excludedPaths = validatePaths()
+    const authenticatedQuota = form.authenticatedRequestsPerMinute
+    const anonymousQuota = form.anonymousRequestsPerMinute
+    if (!excludedPaths || authenticatedQuota === null || anonymousQuota === null) return
+    const policy = {
+      enabled: form.enabled,
+      authenticated_requests_per_minute: authenticatedQuota,
+      anonymous_requests_per_minute: anonymousQuota,
       excluded_paths: excludedPaths,
+    }
+    let saved: RateLimitSettings
+    if (recovery) saved = await api.recoverSettings(policy)
+    else if (current) saved = await api.updateSettings({
+      ...policy,
       expected_version: current.version,
+      expected_settings_id: current.settings_id,
     })
+    else return
     applySettings(saved)
-    message.success('限速设置已保存并即时生效')
+    message.success(recovery ? '限速策略已恢复' : '限速设置已保存并即时生效')
   } catch (error) {
     const status = (error as { statusCode?: number })?.statusCode
     if (status === 409) {
+      recoveryConfirmed.value = false
       await loadSettings()
-      message.warning('设置已被其他管理员修改，已重新加载最新值')
+      message.warning(errorMessage(error))
     } else {
-      message.error(`保存限速设置失败：${errorMessage(error)}`)
+      message.error(`${recovery ? '恢复限速策略' : '保存限速设置'}失败：${errorMessage(error)}`)
     }
   } finally {
     saving.value = false
@@ -205,13 +248,13 @@ onMounted(() => {
       <NSpace>
         <NTooltip>
           <template #trigger>
-            <NButton circle quaternary :loading="loading" aria-label="刷新限速设置" @click="loadSettings(true)">
+            <NButton circle quaternary :loading="loading" :disabled="saving || switching" aria-label="刷新限速设置" @click="loadSettings(true)">
               <template #icon><RefreshCw :size="17" /></template>
             </NButton>
           </template>
           刷新
         </NTooltip>
-        <NButton type="primary" :loading="saving" :disabled="loading || switching || !settings || !isDirty" @click="saveSettings">
+        <NButton v-if="!recovering" type="primary" :loading="saving" :disabled="busy || !canEdit || !isDirty" @click="saveSettings">
           <template #icon><Save :size="17" /></template>
           保存
         </NButton>
@@ -219,7 +262,16 @@ onMounted(() => {
     </div>
 
     <NSpin :show="loading && !settings">
-      <NAlert v-if="settings?.source === 'DEFAULT'" type="warning" :bordered="false" class="source-alert">
+      <NAlert v-if="loadError && !recovering" type="error" :bordered="false" class="source-alert">
+        加载限速设置失败：{{ loadError }}
+        <div v-if="recoveryAvailable" class="recovery-actions">
+          <NButton type="warning" secondary :disabled="busy" @click="startRecovery">恢复限速策略</NButton>
+        </div>
+      </NAlert>
+      <NAlert v-else-if="recovering" type="warning" :bordered="false" class="source-alert">
+        请输入完整策略。只有 Redis 中的持久策略损坏时才可替换，保存后对所有后端节点生效。
+      </NAlert>
+      <NAlert v-else-if="settings?.source === 'DEFAULT'" type="warning" :bordered="false" class="source-alert">
         当前使用部署默认值。首次保存后会写入 Redis 并在所有后端节点立即生效。
       </NAlert>
 
@@ -232,7 +284,7 @@ onMounted(() => {
           <NSwitch
             :value="form.enabled"
             :loading="switching"
-            :disabled="loading || saving || !settings"
+            :disabled="busy || !canEdit"
             @update:value="changeEnabled"
           >
             <template #checked>已启用</template>
@@ -247,30 +299,20 @@ onMounted(() => {
             <h3>请求额度</h3>
             <NText depth="3">固定 {{ settings?.window_seconds ?? 60 }} 秒滑动窗口</NText>
           </div>
-          <NTag :type="settings?.source === 'REDIS' ? 'success' : 'warning'" size="small">{{ sourceLabel }}</NTag>
+          <NTag v-if="settings && !loadError" :type="settings.source === 'REDIS' ? 'success' : 'warning'" size="small">{{ sourceLabel }}</NTag>
         </div>
         <NForm ref="formRef" :model="form" :rules="formRules" label-placement="top" class="quota-form">
           <NFormItem label="已登录用户每分钟请求次数" path="authenticatedRequestsPerMinute">
-            <NInputNumber
-              v-model:value="form.authenticatedRequestsPerMinute"
-              :min="1"
-              :max="1000"
-              :precision="0"
-              :show-button="false"
-              :disabled="loading || saving || switching"
-              style="width: 100%"
-            />
+            <div class="quota-field">
+              <NInputNumber v-model:value="form.authenticatedRequestsPerMinute" :min="1" :max="1000" :precision="0" :show-button="false" :disabled="busy || !canEdit" />
+              <NText depth="3">1 到 1000 的整数</NText>
+            </div>
           </NFormItem>
           <NFormItem label="未登录用户每分钟请求次数" path="anonymousRequestsPerMinute">
-            <NInputNumber
-              v-model:value="form.anonymousRequestsPerMinute"
-              :min="1"
-              :max="1000"
-              :precision="0"
-              :show-button="false"
-              :disabled="loading || saving || switching"
-              style="width: 100%"
-            />
+            <div class="quota-field">
+              <NInputNumber v-model:value="form.anonymousRequestsPerMinute" :min="1" :max="1000" :precision="0" :show-button="false" :disabled="busy || !canEdit" />
+              <NText depth="3">1 到 1000 的整数</NText>
+            </div>
           </NFormItem>
         </NForm>
       </section>
@@ -281,7 +323,7 @@ onMounted(() => {
             <h3>免限速路径</h3>
             <NText depth="3">仅允许 /api/ 下的精确路径或末尾 /** 子树路径</NText>
           </div>
-          <NButton size="small" :disabled="loading || saving || switching || form.excludedPaths.length >= 20" @click="addPath">
+          <NButton size="small" :disabled="busy || !canEdit || form.excludedPaths.length >= 20" @click="addPath">
             <template #icon><Plus :size="16" /></template>
             添加路径
           </NButton>
@@ -291,14 +333,14 @@ onMounted(() => {
           <div v-for="(_, index) in form.excludedPaths" :key="index" class="path-row">
             <NInput
               v-model:value="form.excludedPaths[index]"
-              :disabled="loading || saving || switching"
+              :disabled="busy || !canEdit"
               placeholder="/api/catalog/**"
               maxlength="160"
               spellcheck="false"
             />
             <NTooltip>
               <template #trigger>
-                <NButton circle tertiary type="error" :disabled="loading || saving || switching" :aria-label="`删除第 ${index + 1} 条路径`" @click="removePath(index)">
+                <NButton circle tertiary type="error" :disabled="busy || !canEdit" :aria-label="`删除第 ${index + 1} 条路径`" @click="removePath(index)">
                   <template #icon><Trash2 :size="16" /></template>
                 </NButton>
               </template>
@@ -308,7 +350,14 @@ onMounted(() => {
         </div>
       </section>
 
-      <section class="metadata-section">
+      <section v-if="recovering" class="metadata-section">
+        <NCheckbox v-model:checked="recoveryConfirmed" :disabled="busy">确认用以上完整策略替换损坏的策略</NCheckbox>
+        <NSpace class="recovery-actions">
+          <NButton :disabled="busy" @click="recovering = false">取消</NButton>
+          <NButton type="warning" :loading="saving" :disabled="busy || !recoveryConfirmed" @click="saveSettings">确认恢复</NButton>
+        </NSpace>
+      </section>
+      <section v-else-if="settings && !loadError" class="metadata-section">
         <NDescriptions :column="3" label-placement="top" size="small" bordered>
           <NDescriptionsItem label="配置来源">{{ sourceLabel }}</NDescriptionsItem>
           <NDescriptionsItem label="版本">{{ settings?.version ?? '-' }}</NDescriptionsItem>
@@ -365,6 +414,17 @@ onMounted(() => {
 
 .quota-form :deep(.n-form-item) {
   margin-bottom: 0;
+}
+
+.quota-field {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  font-size: 12px;
+}
+
+.recovery-actions {
+  margin-top: 12px;
 }
 
 .path-list {

@@ -1,8 +1,10 @@
 import type {
   HistoryContentResponse,
   HistoryDatesResponse,
+  HistoryFilesCursor,
   HistoryFilesResponse,
   LiveLogBatch,
+  LoggingRuntime,
   LoggingSettings,
   LoggingSettingsUpdate,
   LoggingTemplatePreview,
@@ -14,6 +16,10 @@ export const useLoggingApi = () => {
   const { get, post, put } = useHttp(adminApiBase)
 
   return {
+    getStatus(signal?: AbortSignal) {
+      return get<LoggingRuntime>('/logs/status', undefined, { signal, retry: 0, timeout: 5_000 })
+    },
+
     getSettings() {
       return get<LoggingSettings>('/logs/settings')
     },
@@ -29,6 +35,7 @@ export const useLoggingApi = () => {
         root_level: payload.root_level,
         output_template: payload.output_template,
         expected_version: payload.expected_version,
+        expected_settings_id: payload.expected_settings_id,
       }
       if (payload.logger_overrides.length > 0) {
         query.logger_override = payload.logger_overrides.map(item => `${item.logger_name}=${item.level}`)
@@ -44,8 +51,13 @@ export const useLoggingApi = () => {
       return get<HistoryDatesResponse>('/logs/history/dates', params)
     },
 
-    getFiles(date: string, cursor = 0, limit = 100) {
-      return get<HistoryFilesResponse>('/logs/history/files', { date, cursor, limit })
+    getFiles(date: string, cursor: HistoryFilesCursor | null = null, limit = 100) {
+      const params: Record<string, unknown> = { date, limit }
+      if (cursor) {
+        params.cursor = cursor.offset
+        params.after_file = cursor.afterFile
+      }
+      return get<HistoryFilesResponse>('/logs/history/files', params)
     },
 
     getContent(params: Record<string, unknown>) {

@@ -336,6 +336,21 @@ function errorMessage(error: unknown): string {
   return String(error || '未知错误')
 }
 
+function isUnchangedExistingVariantSpec(variant: ProductMutation['variants'][number]): boolean {
+  if (variant.id == null || !originalProduct) return false
+  const original = originalProduct.variants.find(item => item.id === variant.id)
+  if (!original) return false
+  const attributes = (values: typeof variant.attributes) => JSON.stringify(
+    values
+      .map(attribute => [attribute.code.trim().toLowerCase(), attribute.value.trim()] as [string, string])
+      .sort((left, right) => left[0].localeCompare(right[0]) || left[1].localeCompare(right[1])),
+  )
+  const normalizeSize = (value: string | null | undefined) => value?.trim().toUpperCase() || null
+  return normalizeSize(original.size) === normalizeSize(variant.size)
+    && original.color.trim() === variant.color.trim()
+    && attributes(original.attributes) === attributes(variant.attributes)
+}
+
 function validateDynamicFields(): string | null {
   if (!definitionsReady.value) return '请等待属性定义加载成功；加载失败时请点击重试'
   if (!model.name.trim() || model.name.trim().length > 200) return '商品名称必填，最多 200 个字符'
@@ -355,8 +370,12 @@ function validateDynamicFields(): string | null {
     if (!validPrice(variant.price)) return `SKU ${sku} 的 USD 价格必须大于 0，整数部分最多 8 位，小数部分最多 2 位`
     if (variant.id == null && !integerInRange(variant.warehouseVolume, '0', INT_MAX)) return `SKU ${sku} 的初始库存须为 0 至 ${INT_MAX} 的整数`
     if (!integerInRange(variant.displayOrder, '0', INT_MAX)) return `SKU ${sku} 的排序须为 0 至 ${INT_MAX} 的整数`
+    const preserveExistingSpec = isUnchangedExistingVariantSpec(variant)
     for (const definition of variantDefinitions.value) {
-      const error = validateAttribute(definition, variant.attributes.find(attribute => attribute.code === definition.code)?.value ?? '')
+      const value = variant.attributes.find(attribute => attribute.code === definition.code)?.value ?? ''
+      const error = preserveExistingSpec && definition.required && !value.trim()
+        ? null
+        : validateAttribute(definition, value)
       if (error) return `SKU ${sku}：${error}`
     }
   }

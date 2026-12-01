@@ -257,10 +257,16 @@ const formRules = computed<FormRules>(() => ({
   username: [
     { required: true, message: '请输入用户名', trigger: ['blur', 'input'] },
     { min: 3, max: 50, message: '用户名长度为 3 到 50 个字符', trigger: ['blur', 'input'] },
+    {
+      validator: (_rule, value: string | undefined) =>
+        !value?.includes('@') || (editorMode.value === 'edit' && value.trim() === editingUser.value?.username.trim()),
+      message: '用户名不能包含 @，否则会被识别为邮箱登录',
+      trigger: ['blur', 'input'],
+    },
   ],
   password: editorMode.value === 'create'
     ? [
-        { required: true, message: '请输入初始密码', trigger: ['blur', 'input'] },
+        { required: true, message: '请输入 8 到 72 个字符的初始密码', trigger: ['blur', 'input'] },
         { min: 8, max: 72, message: '密码长度为 8 到 72 个字符', trigger: ['blur', 'input'] },
       ]
     : [],
@@ -1141,7 +1147,10 @@ onScopeDispose(() => {
           <NForm ref="formRef" :model="form" :rules="formRules" label-placement="top">
             <NGrid cols="1 s:2" :x-gap="16" responsive="screen">
               <NFormItemGi label="用户名" path="username">
-                <NInput v-model:value="form.username" maxlength="50" :disabled="saving" />
+                <div class="field-with-hint">
+                  <NInput v-model:value="form.username" maxlength="50" :disabled="saving" />
+                  <small class="field-hint">新建或修改用户名时，须填写 3 到 50 个字符，且不能包含 @。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="邮箱" path="email">
                 <div class="field-with-hint">
@@ -1150,13 +1159,17 @@ onScopeDispose(() => {
                 </div>
               </NFormItemGi>
               <NFormItemGi v-if="editorMode === 'create'" label="初始密码" path="password" :span="2">
-                <NInput
-                  v-model:value="form.password"
-                  type="password"
-                  show-password-on="click"
-                  maxlength="72"
-                  :disabled="saving"
-                />
+                <div class="field-with-hint">
+                  <NInput
+                    v-model:value="form.password"
+                    type="password"
+                    show-password-on="click"
+                    maxlength="72"
+                    :input-props="{ 'aria-describedby': 'initial-password-hint' }"
+                    :disabled="saving"
+                  />
+                  <small id="initial-password-hint" class="field-hint">密码长度为 8 到 72 个字符。</small>
+                </div>
               </NFormItemGi>
               <NFormItemGi label="名">
                 <NInput v-model:value="form.firstName" maxlength="50" :disabled="saving" />

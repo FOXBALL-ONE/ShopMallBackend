@@ -35,9 +35,17 @@ const editorOpen = ref(false)
 const auditOpen = ref(false)
 const offlineOpen = ref(false)
 const editing = ref<AdminAnnouncementDetail | null>(null)
-const auditTarget = ref<AdminAnnouncementListItem | null>(null)
+const auditQueryId = ref('')
+const auditQueryError = ref('')
+const auditTargetId = ref<number | null>(null)
 const auditItems = ref<AnnouncementAuditLog[]>([])
 const auditLoading = ref(false)
+const auditError = ref('')
+const auditPage = ref(1)
+const auditPageCount = ref(1)
+const auditTotal = ref(0)
+const recentlyDeletedIds = ref<number[]>([])
+let auditRequest = 0
 const offlineTarget = ref<AdminAnnouncementListItem | null>(null)
 const offlineReason = ref('')
 const announcements = ref<AdminAnnouncementListItem[]>([])
@@ -89,6 +97,8 @@ const activeCount = computed(() => announcements.value.filter(item => item.statu
 const autoShowCount = computed(() => announcements.value.filter(item => item.auto_show_enabled).length)
 const cooldownRequired = computed(() => form.autoShowEnabled && form.autoShowMode === 'COOLDOWN')
 const selectedAnnouncementIds = computed(() => checkedRowKeys.value.map(Number).filter(Number.isInteger))
+const deletedAuditOptions = computed(() => recentlyDeletedIds.value.map(id => ({ label: `公告 #${id}`, key: id })))
+const auditIdFormat = `只能输入数字，范围为 1 至 ${Number.MAX_SAFE_INTEGER}。`
 
 function errorMessage(error: unknown) {
   if (error && typeof error === 'object') {
@@ -191,13 +201,14 @@ async function changePageSize(size: number) { pagination.pageSize = size; pagina
 function confirmDelete(row: AdminAnnouncementListItem) {
   confirmDeleteRequest({
     title: '删除公告',
-    content: `确认删除“${row.title}”？删除后公告将从管理列表和客户可见内容中移除，且不能恢复。`,
+    content: `确认删除公告 #${row.id}“${row.title}”？删除后公告将从管理列表和客户可见内容中移除，且不能恢复。`,
     positiveText: '删除',
     tone: 'error',
     onConfirm: async () => {
       deleting.value = true
       try {
         await api.deleteOne(row.id)
+        recentlyDeletedIds.value = [row.id]
         message.success(`公告“${row.title}”已删除`)
         await loadAnnouncements()
       } catch (error) {
@@ -224,6 +235,7 @@ function confirmBatchDelete() {
       deleting.value = true
       try {
         const result = await api.deleteBatch(ids)
+        recentlyDeletedIds.value = result.ids
         message.success(`已删除 ${result.deleted} 条公告`)
         await loadAnnouncements()
       } catch (error) {
@@ -288,16 +300,50 @@ async function handleActionError(error: unknown, action: string) {
   if ((error as { statusCode?: number })?.statusCode === 409) { message.warning('版本已变化，已刷新最新公告列表'); await loadAnnouncements() }
   else message.error(`${action}失败：${errorMessage(error)}`)
 }
-async function openAudit(row: AdminAnnouncementListItem) {
-  auditTarget.value = row; auditItems.value = []; auditOpen.value = true; auditLoading.value = true
-  try { auditItems.value = (await api.auditLogs(row.id)).items || [] }
-  catch (error) { message.error(`加载审计记录失败：${errorMessage(error)}`) }
-  finally { auditLoading.value = false }
+function queryAudit() {
+  const input = auditQueryId.value.trim()
+  const id = Number(input)
+  if (!/^\d+$/.test(input) || !Number.isSafeInteger(id) || id < 1) {
+    auditQueryError.value = `请输入公告 ID。${auditIdFormat}`
+    return
+  }
+  auditQueryError.value = ''
+  return openAudit(id)
+}
+
+async function openAudit(id: number, page = 1) {
+  auditTargetId.value = id
+  auditOpen.value = true
+  await loadAuditPage(page)
+}
+
+async function loadAuditPage(page = 1) {
+  const id = auditTargetId.value
+  if (id === null) return
+  const request = ++auditRequest
+  auditPage.value = page
+  auditItems.value = []
+  auditError.value = ''
+  auditOpen.value = true
+  auditLoading.value = true
+  try {
+    const result = await api.auditLogs(id, page - 1, 25)
+    if (request === auditRequest) {
+      auditItems.value = result.items
+      auditPage.value = result.page + 1
+      auditPageCount.value = Math.max(result.total_pages, 1)
+      auditTotal.value = result.total_elements
+    }
+  } catch (error) {
+    if (request === auditRequest) auditError.value = `加载审计记录失败：${errorMessage(error)}`
+  } finally {
+    if (request === auditRequest) auditLoading.value = false
+  }
 }
 
 const columns: DataTableColumns<AdminAnnouncementListItem> = [
   { type: 'selection' },
-  { title: '公告', key: 'title', minWidth: 220, render: row => h('div', { class: 'title-cell' }, [h('strong', row.title), h('span', row.summary)]) },
+  { title: '公告', key: 'title', minWidth: 220, render: row => h('div', { class: 'title-cell' }, [h('strong', row.title), h('span', row.summary), h('span', `#${row.id}`)]) },
   { title: '状态', key: 'status', width: 100, render: row => h(NTag, { size: 'small', type: statusTagType(row.status), bordered: false }, { default: () => statusLabel(row.status) }) },
   { title: '类型 / 优先级', key: 'priority', width: 150, render: row => h('div', { class: 'priority-cell' }, [h('span', typeLabel(row.type)), h(NTag, { size: 'small', type: priorityTagType(row.priority), bordered: false }, { default: () => String(row.priority) })]) },
   { title: '主动展示', key: 'auto_show_enabled', width: 155, render: row => row.auto_show_enabled ? h('div', { class: 'auto-show-cell' }, [h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => '已开启' }), h('span', row.auto_show_mode === 'COOLDOWN' ? `${autoShowModeLabel(row.auto_show_mode)}（${row.auto_show_cooldown_hours}h）` : autoShowModeLabel(row.auto_show_mode))]) : h(NTag, { size: 'small', bordered: false }, { default: () => '未开启' }) },
@@ -309,7 +355,7 @@ const columns: DataTableColumns<AdminAnnouncementListItem> = [
     row.status === 'SCHEDULED' || row.status === 'PUBLISHED' ? h(NButton, { size: 'small', tertiary: true, type: 'warning', onClick: () => openOffline(row) }, { default: () => '下线' }) : null,
     row.status !== 'ARCHIVED' ? h(NButton, { size: 'small', tertiary: true, onClick: () => void archive(row) }, { default: () => '归档' }) : null,
     h(NButton, { size: 'small', tertiary: true, onClick: () => void copyAnnouncement(row) }, { default: () => '复制' }),
-    h(NButton, { size: 'small', tertiary: true, onClick: () => void openAudit(row) }, { default: () => '审计' }),
+    h(NButton, { size: 'small', tertiary: true, onClick: () => void openAudit(row.id) }, { default: () => '审计' }),
     h(NButton, { size: 'small', tertiary: true, type: 'error', disabled: deleting.value, onClick: () => confirmDelete(row) }, { default: () => [h(Trash2, { size: 14 }), '删除'] }),
   ]) },
 ]
@@ -337,6 +383,36 @@ onMounted(() => { void loadAnnouncements() })
           <NFormItemGi label="主动展示"><NSelect v-model:value="filters.autoShowEnabled" clearable :options="[{ label: '已开启', value: 'true' }, { label: '未开启', value: 'false' }]" /></NFormItemGi>
           <NFormItemGi label="筛选"><NSpace><NButton type="primary" @click="search">查询</NButton><NButton @click="resetFilters">重置</NButton></NSpace></NFormItemGi>
         </NGrid>
+      </NCard>
+      <NCard size="small" :bordered="false">
+        <form @submit.prevent="queryAudit">
+          <label for="announcement-audit-id">公告 ID</label>
+          <div class="audit-query-actions">
+            <NInput
+              v-model:value="auditQueryId"
+              clearable
+              :status="auditQueryError ? 'error' : undefined"
+              :input-props="{
+                id: 'announcement-audit-id',
+                inputmode: 'numeric',
+                'aria-describedby': auditQueryError ? 'announcement-audit-id-hint announcement-audit-id-error' : 'announcement-audit-id-hint',
+                'aria-invalid': Boolean(auditQueryError),
+              }"
+              @update:value="auditQueryError = ''"
+            />
+            <NButton attr-type="submit">查询审计</NButton>
+            <NButton v-if="recentlyDeletedIds.length === 1" @click="openAudit(recentlyDeletedIds[0]!)">
+              查看已删除公告 #{{ recentlyDeletedIds[0] }} 的审计
+            </NButton>
+            <NDropdown v-else-if="recentlyDeletedIds.length" trigger="click" :options="deletedAuditOptions" @select="key => openAudit(Number(key))">
+              <NButton>查看本批删除审计</NButton>
+            </NDropdown>
+          </div>
+          <NText id="announcement-audit-id-hint" depth="3" class="field-hint">{{ auditIdFormat }} 可查询已删除公告。</NText>
+          <NText v-if="auditQueryError" id="announcement-audit-id-error" type="error" role="alert" class="field-hint">
+            {{ auditQueryError }}
+          </NText>
+        </form>
       </NCard>
       <NCard size="small" :bordered="false" content-style="padding: 0">
         <template #header>
@@ -456,7 +532,18 @@ onMounted(() => { void loadAnnouncements() })
       </NDrawerContent>
     </NDrawer>
     <NModal v-model:show="offlineOpen" preset="dialog" title="下线公告" positive-text="确认下线" negative-text="取消" :positive-button-props="{ loading: saving }" @positive-click="offline"><NText>下线后公告会立即从当前公告和主动展示候选中移除。</NText><NInput v-model:value="offlineReason" type="textarea" maxlength="255" show-count placeholder="请填写下线原因" style="margin-top: 14px" /></NModal>
-    <AnnouncementAuditModal v-model:show="auditOpen" :announcement="auditTarget" :items="auditItems" :loading="auditLoading" />
+    <AnnouncementAuditModal
+      v-model:show="auditOpen"
+      :announcement-id="auditTargetId"
+      :items="auditItems"
+      :loading="auditLoading"
+      :error="auditError"
+      :page="auditPage"
+      :page-count="auditPageCount"
+      :total="auditTotal"
+      @page="loadAuditPage"
+      @latest="loadAuditPage(1)"
+    />
   </div>
 </template>
 
@@ -475,5 +562,7 @@ onMounted(() => { void loadAnnouncements() })
 .time-alert { margin-bottom: 14px; }
 .datetime-field { width: 100%; }
 .field-hint { display: block; margin-top: 6px; font-size: 12px; line-height: 1.5; }
+.audit-query-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.audit-query-actions .n-input { width: min(220px, 100%); }
 @media (max-width: 700px) { .page-heading, .table-footer { align-items: stretch; flex-direction: column; } }
 </style>

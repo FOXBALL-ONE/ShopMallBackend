@@ -65,7 +65,7 @@ const diskProgressColor = computed(() => {
 
 const databasePoolUsage = computed(() => {
   const database = snapshot.value?.database
-  if (database?.active_connections === null || database?.active_connections === undefined || !database.max_connections) return 0
+  if (database?.active_connections == null || !database.max_connections) return null
   return Math.min(100, (database.active_connections / database.max_connections) * 100)
 })
 
@@ -101,7 +101,7 @@ const serverErrorRate = computed(() => {
 
 const redisClientUsagePercent = computed(() => {
   const redis = snapshot.value?.redis
-  if (redis?.connected_clients === null || redis?.connected_clients === undefined || !redis.max_clients) return 0
+  if (redis?.connected_clients == null || !redis.max_clients) return null
   return Math.min(100, (redis.connected_clients / redis.max_clients) * 100)
 })
 
@@ -121,6 +121,11 @@ const redisHitRate = computed(() => {
 
 const healthyComponents = computed(() => snapshot.value?.health_components.filter(component => component.status === 'UP').length ?? 0)
 const totalComponents = computed(() => snapshot.value?.health_components.length ?? 0)
+const redisClusterDetailKeys = ['cluster_size', 'known_nodes', 'slots_up', 'slots_fail']
+const redisClusterDetails = computed(() => snapshot.value?.health_components.find(component => (
+  (component.id === 'redis' || component.id.startsWith('redis.'))
+  && component.details.mode === 'cluster'
+))?.details)
 const otherHealthComponents = computed(() => snapshot.value?.health_components.filter(component => (
   component.id !== 'db'
   && !component.id.startsWith('db.')
@@ -500,7 +505,10 @@ onBeforeUnmount(() => {
               <div><span>堆内存</span><strong>{{ formatBytes(snapshot?.jvm.heap_used_bytes) }} / {{ formatBytes(heapLimit) }}</strong></div>
               <div><span>非堆内存</span><strong>{{ formatBytes(snapshot?.jvm.non_heap_used_bytes) }}</strong></div>
               <div><span>线程</span><strong>{{ formatNumber(snapshot?.jvm.live_threads) }} / 峰值 {{ formatNumber(snapshot?.jvm.peak_threads) }}</strong></div>
-              <div><span>GC</span><strong>{{ formatNumber(snapshot?.jvm.gc_collection_count) }} 次 · {{ formatNumber(snapshot?.jvm.gc_collection_time_ms) }} ms</strong></div>
+              <div>
+                <span>GC 次数 / 累计耗时</span>
+                <strong>{{ formatNumber(snapshot?.jvm.gc_collection_count) }} / {{ snapshot?.jvm.gc_collection_time_ms == null ? '--' : `${formatNumber(snapshot.jvm.gc_collection_time_ms)} ms` }}</strong>
+              </div>
             </div>
           </NCard>
 
@@ -511,8 +519,9 @@ onBeforeUnmount(() => {
             </div>
             <div class="large-metric">{{ diskUsagePercent === null ? '--' : `${diskUsagePercent.toFixed(1)}%` }}</div>
             <NProgress
+              v-if="diskUsagePercent !== null"
               type="line"
-              :percentage="diskUsagePercent ?? 0"
+              :percentage="diskUsagePercent"
               :color="diskProgressColor"
               :height="7"
               :show-indicator="false"
@@ -532,7 +541,8 @@ onBeforeUnmount(() => {
             <div class="detail-list">
               <div><span>累计请求</span><strong>{{ formatNumber(snapshot?.http.request_count) }}</strong></div>
               <div><span>活跃请求</span><strong>{{ formatNumber(snapshot?.http.active_requests) }}</strong></div>
-              <div><span>平均 / 最大耗时</span><strong>{{ formatMilliseconds(snapshot?.http.average_duration_ms) }} / {{ formatMilliseconds(snapshot?.http.max_duration_ms) }}</strong></div>
+              <div><span>累计平均耗时</span><strong>{{ formatMilliseconds(snapshot?.http.average_duration_ms) }}</strong></div>
+              <div><span>近期峰值耗时</span><strong>{{ formatMilliseconds(snapshot?.http.max_duration_ms) }}</strong></div>
               <div><span>服务端错误</span><strong :class="{ 'danger-text': serverErrorRate > 1 }">{{ formatNumber(snapshot?.http.server_error_count) }} · {{ serverErrorRate.toFixed(2) }}%</strong></div>
             </div>
           </NCard>
@@ -561,6 +571,7 @@ onBeforeUnmount(() => {
             <div class="large-metric">{{ formatNumber(snapshot?.database.active_connections) }}</div>
             <div class="metric-label">活跃连接</div>
             <NProgress
+              v-if="databasePoolUsage !== null"
               type="line"
               :percentage="databasePoolUsage"
               color="#2563eb"
@@ -579,7 +590,9 @@ onBeforeUnmount(() => {
               </div>
               <div>
                 <span>连接利用率</span>
-                <strong :class="{ 'danger-text': databasePoolUsage >= 85 }">{{ databasePoolUsage.toFixed(1) }}%</strong>
+                <strong :class="{ 'danger-text': databasePoolUsage !== null && databasePoolUsage >= 85 }">
+                  {{ databasePoolUsage === null ? '--' : `${databasePoolUsage.toFixed(1)}%` }}
+                </strong>
               </div>
               <div><span>剩余可用连接</span><strong>{{ formatNumber(databaseAvailableConnections) }}</strong></div>
               <div><span>最小连接</span><strong>{{ formatNumber(snapshot?.database.min_connections) }}</strong></div>
@@ -602,11 +615,22 @@ onBeforeUnmount(() => {
                 {{ statusLabel(snapshot?.redis.status) }}
               </NTag>
             </div>
+            <template v-if="snapshot?.redis.mode === 'cluster' || redisClusterDetails">
+              <div class="metric-label">集群状态与指标来自一次单节点探测</div>
+              <div class="detail-list dependency-detail-list">
+                <div v-for="key in redisClusterDetailKeys" :key="key">
+                  <span>{{ componentDetailLabel(key) }}</span>
+                  <strong>{{ redisClusterDetails?.[key] == null ? '--' : formatComponentDetail(key, redisClusterDetails[key]) }}</strong>
+                </div>
+              </div>
+            </template>
+            <template v-else>
             <div class="large-metric">{{ formatNumber(snapshot?.redis.key_count) }}</div>
             <div class="metric-label">
               DB {{ snapshot?.redis.database ?? '--' }} Key 数，其中 {{ formatNumber(snapshot?.redis.expiring_key_count) }} 个设有过期时间
             </div>
             <NProgress
+              v-if="redisClientUsagePercent !== null"
               type="line"
               :percentage="redisClientUsagePercent"
               color="#059669"
@@ -619,6 +643,7 @@ onBeforeUnmount(() => {
               <span>上限 {{ formatNumber(snapshot?.redis.max_clients) }}</span>
             </div>
             <div class="detail-list dependency-detail-list">
+              <div><span>客户端利用率</span><strong>{{ redisClientUsagePercent === null ? '--' : `${redisClientUsagePercent.toFixed(1)}%` }}</strong></div>
               <div>
                 <span>内存</span>
                 <strong>
@@ -635,6 +660,7 @@ onBeforeUnmount(() => {
               <div><span>实例</span><strong>{{ formatRedisMode(snapshot?.redis.mode) }} · Redis {{ snapshot?.redis.version ?? '--' }}</strong></div>
               <div><span>连续运行</span><strong>{{ formatDuration(snapshot?.redis.uptime_seconds) }}</strong></div>
             </div>
+            </template>
           </NCard>
 
           <div class="health-components">

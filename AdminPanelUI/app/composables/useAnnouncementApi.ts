@@ -95,7 +95,7 @@ export const useAnnouncementApi = () => {
     copy(id: number, expectedVersion: number) {
       return post<AnnouncementMutationResponse>(`/announcements/${id}/copy`, { expected_version: expectedVersion })
     },
-    auditLogs(id: number, page = 0, size = 50) {
+    auditLogs(id: number, page = 0, size = 25) {
       return get<AnnouncementAuditLogResponse>(`/announcements/${id}/audit-logs`, { page, size })
     },
   }

@@ -11,14 +11,16 @@ import {
   Trash2,
 } from '@lucide/vue'
 import { useMessage, type VirtualListInst } from 'naive-ui'
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import type { CSSProperties } from 'vue'
 import type {
   HistoricalLogFile,
   HistoryContentResponse,
+  HistoryFilesCursor,
   HistoryLogLine,
   LiveLogEvent,
   LoggerOverride,
+  LoggingRuntime,
   LoggingSettings,
   LogLevel,
 } from '~/types/logging'
@@ -27,6 +29,13 @@ definePageMeta({ layout: 'default' })
 
 type TabKey = 'live' | 'history' | 'settings'
 type HistoryReadMode = 'tail' | 'start'
+type HistoryContentQuery = {
+  file: HistoricalLogFile
+  source: string
+  mode: HistoryReadMode
+  keyword: string
+}
+type HistoryContentRequest = { query: HistoryContentQuery; afterOffset?: number }
 type LogVirtualListInst = VirtualListInst & {
   getScrollContainer: () => HTMLElement | null | undefined
 }
@@ -41,6 +50,7 @@ const LOG_ROW_SIZE = 26
 const LOG_ROW_HORIZONTAL_CHROME = 112
 const LOG_FONT = '12px ui-monospace, SFMono-Regular, Consolas, monospace'
 const LIVE_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000]
+const RUNTIME_STATUS_INTERVAL_MS = 5_000
 const LOGGER_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/
 const HISTORY_LOG_LEVEL_PATTERN = /(?:^|\s|\[)(TRACE|DEBUG|INFO|WARN|ERROR)(?=$|\s|\])/
 const AUDIT_LOGGER = 'top.foxball.shopmall.logging.audit'
@@ -51,6 +61,12 @@ const activeTab = ref<TabKey>('live')
 const settings = ref<LoggingSettings | null>(null)
 const settingsLoading = ref(false)
 const settingsSaving = ref(false)
+const settingsReadError = ref<string | null>(null)
+const runtime = ref<LoggingRuntime | null>(null)
+const runtimeReadError = ref<string | null>(null)
+const runtimeLoading = ref(false)
+let runtimeRequest: AbortController | null = null
+let runtimeTimer: number | undefined
 const previewLoading = ref(false)
 const templatePreview = ref<string | null>(null)
 const templatePreviewBytes = ref<number | null>(null)
@@ -67,7 +83,16 @@ const settingsForm = reactive<{
 
 const levelOptions = LOG_LEVELS.map(level => ({ label: level, value: level }))
 const liveLevelOptions = LIVE_LEVELS.map(level => ({ label: level, value: level }))
-const runtimeStatusType = computed(() => settings.value?.runtime_status === 'UP' ? 'success' : 'error')
+const runtimeStatusType = computed(() => {
+  if (runtime.value?.runtime_status === 'UP') return 'success'
+  return runtime.value?.runtime_status === 'DEGRADED' || runtimeReadError.value ? 'error' : 'default'
+})
+const runtimeStatusLabel = computed(() => {
+  if (runtimeReadError.value) return '本机状态读取失败'
+  if (runtime.value?.runtime_status === 'UP') return '配置同步正常'
+  if (runtime.value?.runtime_status === 'DEGRADED') return '配置同步异常'
+  return '配置同步状态待确认'
+})
 const settingsSourceLabel = computed(() => settings.value?.source === 'REDIS' ? 'Redis 运行时设置' : '部署默认设置')
 const settingsDirty = computed(() => {
   const current = settings.value
@@ -102,25 +127,44 @@ let logMeasureContext: CanvasRenderingContext2D | null = null
 const historyDates = ref<{ date: string; file_count: number; size_bytes: number }[]>([])
 const historyDate = ref<string | null>(null)
 const historyFiles = ref<HistoricalLogFile[]>([])
-const historyNextCursor = ref<number | null>(null)
+const historyNextCursor = ref<HistoryFilesCursor | null>(null)
+const historyDatesSource = ref<string | null>(null)
+const historySource = ref<string | null>(null)
+const historyFilesNotice = ref('')
+const historyContentNotice = ref('')
 const selectedHistoryFile = ref<HistoricalLogFile | null>(null)
-const historyContent = ref<HistoryContentResponse | null>(null)
+const historyContent = shallowRef<{ query: HistoryContentQuery; page: HistoryContentResponse } | null>(null)
+const historyContentRequest = shallowRef<HistoryContentRequest | null>(null)
 const historyLines = ref<HistoryLogLine[]>([])
-const historyQuery = ref('')
+const historyKeywordDraft = ref('')
+const historySubmittedKeyword = ref('')
 const historyReadMode = ref<HistoryReadMode>('tail')
 const historyDatesLoading = ref(false)
 const historyFilesLoading = ref(false)
-const historyContentLoading = ref(false)
+const historyContentLoading = computed(() => historyContentRequest.value !== null)
+const historyContinuation = computed(() => {
+  const content = historyContent.value
+  if (!content || historyContentNotice.value || content.query.mode !== 'start' || content.page.eof ||
+    content.query.keyword !== historySubmittedKeyword.value) return null
+  return { query: content.query, afterOffset: content.page.next_offset }
+})
+const historyResultKeyword = computed(() => {
+  const keyword = historyContent.value?.query.keyword
+  if (keyword === undefined ||
+    (keyword === historyKeywordDraft.value.trim() && keyword === historySubmittedKeyword.value)) return null
+  return keyword ? `当前结果筛选「${keyword}」` : '当前结果未筛选关键词'
+})
 const historyOutputRef = ref<LogVirtualListInst | null>(null)
 const historyContentWidth = ref(0)
 let historyRetainedCharacters = 0
 let historySelectionGeneration = 0
 let historyDatesRequestId = 0
 let historyFilesRequestId = 0
-let historyContentRequestId = 0
 
 const historyDateOptions = computed(() => historyDates.value.map(item => ({
-  label: `${item.date} · ${item.file_count} 个文件 · ${formatBytes(item.size_bytes)}`,
+  label: historyDatesSource.value && historyDatesSource.value === historySource.value
+    ? `${item.date} · ${item.file_count} 个文件 · ${formatBytes(item.size_bytes)}`
+    : item.date,
   value: item.date,
 })))
 const liveItemsStyle = computed<CSSProperties>(() => ({
@@ -195,12 +239,44 @@ function applySettings(value: LoggingSettings) {
 async function loadSettings(showSuccess = false) {
   settingsLoading.value = true
   try {
-    applySettings(await api.getSettings())
+    const value = await api.getSettings()
+    if (!value.settings_id) {
+      settingsReadError.value = '当前节点未返回日志设置代次'
+      return
+    }
+    applySettings(value)
+    settingsReadError.value = null
     if (showSuccess) message.success('已加载最新日志设置')
   } catch (error) {
-    message.error(`加载日志设置失败：${errorMessage(error)}`)
+    settingsReadError.value = errorMessage(error)
+    if (showSuccess) message.error(`加载日志设置失败：${settingsReadError.value}`)
   } finally {
     settingsLoading.value = false
+  }
+}
+
+async function refreshRuntime(force = false) {
+  if (runtimeRequest && !force) return
+  runtimeRequest?.abort()
+  const request = new AbortController()
+  runtimeRequest = request
+  runtimeLoading.value = true
+  try {
+    const status = await api.getStatus(request.signal)
+    if (runtimeRequest !== request) return
+    runtime.value = status
+    runtimeReadError.value = null
+  } catch (error) {
+    if (runtimeRequest !== request) return
+    runtime.value = null
+    runtimeReadError.value = (error as { statusCode?: number })?.statusCode === 404
+      ? '当前节点尚未提供独立的日志状态接口'
+      : errorMessage(error)
+  } finally {
+    if (runtimeRequest === request) {
+      runtimeRequest = null
+      runtimeLoading.value = false
+    }
   }
 }
 
@@ -265,7 +341,7 @@ async function previewTemplate() {
 
 async function saveSettings() {
   const current = settings.value
-  if (!current) return
+  if (!current?.settings_id || settingsReadError.value || settingsSaving.value || settingsLoading.value) return
   const loggerOverrides = normalizedLoggerOverrides()
   if (!loggerOverrides) return
   if (!settingsForm.outputTemplate || new TextEncoder().encode(settingsForm.outputTemplate).length > 1_024) {
@@ -280,9 +356,15 @@ async function saveSettings() {
       logger_overrides: loggerOverrides,
       output_template: settingsForm.outputTemplate,
       expected_version: current.version,
+      expected_settings_id: current.settings_id,
     })
-    applySettings(saved)
-    message.success('日志设置已保存并即时生效')
+    if (saved.saved_settings_active === false) {
+      await loadSettings()
+      message.warning('日志设置已保存，返回时本机尚未应用该版本，请核对最新设置和本机状态')
+    } else {
+      applySettings(saved)
+      message.success('日志设置已保存并生效')
+    }
   } catch (error) {
     if ((error as { statusCode?: number })?.statusCode === 409) {
       await loadSettings()
@@ -292,6 +374,7 @@ async function saveSettings() {
     }
   } finally {
     settingsSaving.value = false
+    void refreshRuntime(true)
   }
 }
 
@@ -309,10 +392,22 @@ function clearLiveEvents() {
   liveContentWidth.value = 0
 }
 
-function clearHistoryLines() {
+function clearHistoryContent() {
+  historyContentRequest.value = null
+  historyContent.value = null
+  historyContentNotice.value = ''
   historyLines.value = []
   historyRetainedCharacters = 0
   historyContentWidth.value = 0
+}
+
+function clearHistoryFiles() {
+  historyFiles.value = []
+  historyNextCursor.value = null
+  historySource.value = null
+  historyFilesNotice.value = ''
+  selectedHistoryFile.value = null
+  clearHistoryContent()
 }
 
 async function appendLiveBatch(batch: Awaited<ReturnType<typeof api.getLive>>) {
@@ -370,7 +465,6 @@ async function runLiveLoop(generation: number) {
       const params: Record<string, unknown> = {
         minimum_level: liveMinimumLevel.value,
         limit: 200,
-        wait_seconds: 20,
       }
       if (liveBootId.value) params.boot_id = liveBootId.value
       if (liveAfterSequence.value !== null) params.after_sequence = liveAfterSequence.value
@@ -417,8 +511,9 @@ function startLiveLoop() {
 function handleVisibilityChange() {
   if (document.visibilityState === 'hidden') {
     cancelLiveRequest()
-  } else if (liveRunning.value && activeTab.value === 'live') {
-    startLiveLoop()
+  } else {
+    void refreshRuntime()
+    if (liveRunning.value && activeTab.value === 'live') startLiveLoop()
   }
 }
 
@@ -458,8 +553,12 @@ async function loadHistoryDates(showSuccess = false) {
     const response = await api.getDates()
     if (requestId !== historyDatesRequestId || selectionGeneration !== historySelectionGeneration) return
     historyDates.value = response.dates
+    historyDatesSource.value = response.history_source || null
     const selectedStillExists = historyDate.value && response.dates.some(item => item.date === historyDate.value)
-    historyDate.value = selectedStillExists ? historyDate.value : response.dates[0]?.date ?? null
+    if (!selectedStillExists) {
+      historyDate.value = response.dates[0]?.date ?? null
+      if (historyDate.value) clearHistoryFiles()
+    }
     await loadHistoryFiles(false)
     if (showSuccess) message.success('已刷新历史日志索引')
   } catch (error) {
@@ -473,39 +572,59 @@ async function loadHistoryDates(showSuccess = false) {
 async function loadHistoryFiles(append: boolean) {
   const date = historyDate.value
   if (!date) {
-    historyFiles.value = []
-    historyNextCursor.value = null
-    selectedHistoryFile.value = null
-    historyContent.value = null
-    clearHistoryLines()
+    clearHistoryFiles()
     return
   }
-  const cursor = append ? historyNextCursor.value : 0
+  const cursor = append ? historyNextCursor.value : null
   if (append && cursor === null) return
 
   const requestId = ++historyFilesRequestId
   const selectionGeneration = historySelectionGeneration
   historyFilesLoading.value = true
   try {
-    const response = await api.getFiles(date, cursor ?? 0, 100)
+    const response = await api.getFiles(date, cursor, 100)
     if (
       requestId !== historyFilesRequestId ||
       selectionGeneration !== historySelectionGeneration ||
       historyDate.value !== date
     ) return
-    if (append) {
+    const source = response.history_source || null
+    const offset = response.next_cursor
+    const afterFile = response.next_after_file
+    const nextCursor = typeof offset === 'number' && Number.isSafeInteger(offset) && offset > 0 &&
+      afterFile && afterFile === response.files.at(-1)?.filename
+      ? { offset, afterFile }
+      : null
+    const completeBoundary = offset === null ? !afterFile : nextCursor !== null
+
+    if (cursor) {
+      const seen = new Set(historyFiles.value.map(file => file.filename))
+      if (
+        !source || source !== historySource.value ||
+        response.applied_after_file !== cursor.afterFile || !completeBoundary ||
+        response.files.some(file => seen.has(file.filename))
+      ) {
+        historyNextCursor.value = null
+        historyFilesNotice.value = '无法验证续页的来源或文件边界，请重新加载文件列表。'
+        return
+      }
       historyFiles.value.push(...response.files)
     } else {
-      const previousFilename = selectedHistoryFile.value?.date === date
+      const previousFilename = source && source === historySource.value && selectedHistoryFile.value?.date === date
         ? selectedHistoryFile.value.filename
         : null
       historyFiles.value = response.files
-      selectedHistoryFile.value = response.files.find(file => file.filename === previousFilename) ?? response.files[0] ?? null
-      historyContent.value = null
-      clearHistoryLines()
+      historySource.value = source
+      selectedHistoryFile.value = source
+        ? response.files.find(file => file.filename === previousFilename) ?? response.files[0] ?? null
+        : null
+      if (!previousFilename || selectedHistoryFile.value?.filename !== previousFilename) clearHistoryContent()
+      historyFilesNotice.value = !source
+        ? '当前响应未提供来源标识，仅显示文件首页。请重新加载文件列表后再尝试读取内容。'
+        : completeBoundary ? '' : '文件列表缺少有效续页边界，请重新加载文件列表。'
     }
-    historyNextCursor.value = response.next_cursor
-    if (!append && selectedHistoryFile.value) await loadHistoryContent(false)
+    historyNextCursor.value = source ? nextCursor : null
+    if (!append && selectedHistoryFile.value) await loadHistoryContent()
   } catch (error) {
     if (
       requestId !== historyFilesRequestId ||
@@ -521,53 +640,63 @@ async function loadHistoryFiles(append: boolean) {
 async function selectHistoryDate(value: string | null) {
   historySelectionGeneration++
   historyDate.value = value
-  selectedHistoryFile.value = null
-  historyContent.value = null
-  clearHistoryLines()
-  await loadHistoryFiles(false)
+  clearHistoryFiles()
+  if (value) await loadHistoryFiles(false)
 }
 
 async function selectHistoryFile(file: HistoricalLogFile) {
+  if (file === selectedHistoryFile.value) {
+    await loadHistoryContent()
+    return
+  }
   historySelectionGeneration++
   selectedHistoryFile.value = file
-  historyContent.value = null
-  clearHistoryLines()
-  await loadHistoryContent(false, true)
+  clearHistoryContent()
+  await loadHistoryContent()
 }
 
-async function loadHistoryContent(append: boolean, force = false) {
+async function loadHistoryContent(append = false) {
   const file = selectedHistoryFile.value
-  if (!file || (historyContentLoading.value && !force)) return
-  if (append && (historyReadMode.value !== 'start' || historyContent.value?.eof)) return
+  const source = historySource.value
+  if (!file || !source || (append && historyContentLoading.value)) return
 
-  const requestId = ++historyContentRequestId
-  const selectionGeneration = historySelectionGeneration
-  const fileKey = `${file.date}/${file.file_time}/${file.rotation_index}`
-  historyContentLoading.value = true
+  const request: HistoryContentRequest | null = append
+    ? historyContinuation.value
+    : { query: { file, source, mode: historyReadMode.value, keyword: historySubmittedKeyword.value } }
+  if (!request) return
+  const { query, afterOffset } = request
+  historyContentRequest.value = request
   try {
     const params: Record<string, unknown> = {
-      date: file.date,
-      file_time: file.file_time,
-      rotation_index: file.rotation_index,
-      tail: historyReadMode.value === 'tail' && !append,
+      date: query.file.date,
+      file_time: query.file.file_time,
+      rotation_index: query.file.rotation_index,
+      tail: query.mode === 'tail',
       limit: 200,
     }
-    if (append && historyContent.value) params.after_offset = historyContent.value.next_offset
-    if (historyQuery.value.trim()) params.query = historyQuery.value.trim()
+    if (afterOffset !== undefined) params.after_offset = afterOffset
+    if (query.keyword) params.query = query.keyword
     const response = await api.getContent(params)
-    const currentFile = selectedHistoryFile.value
-    if (
-      requestId !== historyContentRequestId ||
-      selectionGeneration !== historySelectionGeneration ||
-      !currentFile ||
-      `${currentFile.date}/${currentFile.file_time}/${currentFile.rotation_index}` !== fileKey
-    ) return
-    historyContent.value = response
+    if (historyContentRequest.value !== request) return
+    if (response.history_source !== query.source || response.filename !== query.file.filename) {
+      historyContentNotice.value = '无法验证日志内容与文件列表的来源或文件一致，请重新加载文件列表。'
+      return
+    }
+    if (afterOffset !== undefined && (
+      response.next_offset < afterOffset || response.lines.some(line => line.offset < afterOffset)
+    )) {
+      historyContentNotice.value = '无法验证日志内容的续读位置，请重新加载文件列表。'
+      return
+    }
+    historyContentNotice.value = response.truncated_tail
+      ? '已关闭的日志文件末尾存在未完成记录，已停止续读。'
+      : ''
+    historyContent.value = { query, page: response }
     if (append) {
       historyLines.value.push(...response.lines)
       historyRetainedCharacters += response.lines.reduce((total, line) => total + line.text.length + 64, 0)
     } else {
-      historyLines.value = response.lines
+      historyLines.value = response.lines.slice()
       historyRetainedCharacters = response.lines.reduce((total, line) => total + line.text.length + 64, 0)
     }
     let removeCount = Math.max(0, historyLines.value.length - MAX_VISIBLE_HISTORY_LINES)
@@ -588,31 +717,40 @@ async function loadHistoryContent(append: boolean, force = false) {
     }
     historyContentWidth.value = measureLogContentWidth(historyLines.value.map(line => line.text))
     await nextTick()
-    syncLogViewportWidth(historyOutputRef.value)
+    if (historyContentRequest.value === request) syncLogViewportWidth(historyOutputRef.value)
   } catch (error) {
-    if (requestId !== historyContentRequestId || selectionGeneration !== historySelectionGeneration) return
-    message.error(`读取日志内容失败：${errorMessage(error)}`)
+    if (historyContentRequest.value !== request) return
+    if ((error as { statusCode?: number } | null)?.statusCode === 404) {
+      historyContentNotice.value = '当前节点找不到该日志文件，可能已切换节点或文件已清理。请重新加载文件列表。'
+    } else {
+      message.error(`读取日志内容失败：${errorMessage(error)}`)
+    }
   } finally {
-    if (requestId === historyContentRequestId) historyContentLoading.value = false
+    if (historyContentRequest.value === request) historyContentRequest.value = null
   }
 }
 
+async function submitHistoryQuery() {
+  if (!selectedHistoryFile.value) return
+  historySubmittedKeyword.value = historyKeywordDraft.value.trim()
+  await loadHistoryContent()
+}
+
 async function changeHistoryMode(value: HistoryReadMode) {
-  historySelectionGeneration++
+  if (value === historyReadMode.value) return
   historyReadMode.value = value
-  historyContent.value = null
-  clearHistoryLines()
-  await loadHistoryContent(false, true)
+  clearHistoryContent()
+  await loadHistoryContent()
 }
 
 async function refreshCurrentTab() {
+  const statusRequest = refreshRuntime(true)
   if (activeTab.value === 'live') {
     restartLive()
   } else if (activeTab.value === 'history') {
     await loadHistoryDates(true)
-  } else {
-    await loadSettings(true)
   }
+  await statusRequest
 }
 
 watch(activeTab, value => {
@@ -623,6 +761,9 @@ watch(activeTab, value => {
   }
   if (value === 'history' && historyDates.value.length === 0 && !historyDatesLoading.value) {
     void loadHistoryDates()
+  }
+  if (value === 'settings' && !settings.value && !settingsLoading.value) {
+    void loadSettings()
   }
 })
 
@@ -637,12 +778,21 @@ watch(() => settingsForm.outputTemplate, () => {
 
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  void loadSettings()
+  void refreshRuntime()
+  runtimeTimer = window.setInterval(() => {
+    if (document.visibilityState !== 'hidden') void refreshRuntime()
+  }, RUNTIME_STATUS_INTERVAL_MS)
   startLiveLoop()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
+  window.clearInterval(runtimeTimer)
+  runtimeRequest?.abort()
+  runtimeRequest = null
+  historyDatesRequestId++
+  historyFilesRequestId++
+  historyContentRequest.value = null
   liveRunning.value = false
   cancelLiveRequest()
 })
@@ -655,15 +805,15 @@ onBeforeUnmount(() => {
         <h2>日志中心</h2>
         <div class="heading-meta">
           <NTag size="small" :type="runtimeStatusType">
-            {{ settings?.runtime_status === 'UP' ? '运行正常' : '运行异常' }}
+            {{ runtimeStatusLabel }}
           </NTag>
-          <NText depth="3">实例 {{ settings?.instance_id ?? liveInstanceId ?? '-' }}</NText>
-          <NText depth="3">{{ settings?.active_file ?? '尚无活动文件' }}</NText>
+          <NText depth="3">实例 {{ runtime?.instance_id ?? liveInstanceId ?? '-' }}</NText>
+          <NText v-if="runtime" depth="3">{{ runtime.active_file ?? '尚无活动文件' }}</NText>
         </div>
       </div>
       <NTooltip>
         <template #trigger>
-          <NButton circle quaternary :loading="settingsLoading || historyDatesLoading" aria-label="刷新当前日志视图" @click="refreshCurrentTab">
+          <NButton circle quaternary :loading="runtimeLoading || historyDatesLoading" aria-label="刷新当前日志视图" @click="refreshCurrentTab">
             <template #icon><RefreshCw :size="17" /></template>
           </NButton>
         </template>
@@ -671,8 +821,14 @@ onBeforeUnmount(() => {
       </NTooltip>
     </header>
 
-    <NAlert v-if="settings?.last_file_error" type="error" :bordered="false">
-      {{ settings.last_file_error }}
+    <NAlert v-if="runtimeReadError" title="本机状态读取失败" type="warning" :bordered="false">
+      {{ runtimeReadError }}
+    </NAlert>
+    <NAlert v-if="runtime?.runtime_error" title="配置同步异常" type="error" :bordered="false">
+      {{ runtime.runtime_error }}
+    </NAlert>
+    <NAlert v-if="runtime?.last_file_error" title="日志文件写入异常" type="error" :bordered="false">
+      {{ runtime.last_file_error }}
     </NAlert>
 
     <NTabs v-model:value="activeTab" type="segment" animated class="log-tabs">
@@ -781,25 +937,31 @@ onBeforeUnmount(() => {
             @update:value="selectHistoryDate"
           />
           <NInput
-            v-model:value="historyQuery"
+            v-model:value="historyKeywordDraft"
+            :disabled="!historySource"
             clearable
             maxlength="128"
             placeholder="内容筛选"
-            @keyup.enter="loadHistoryContent(false)"
+            @keyup.enter="submitHistoryQuery"
           />
-          <NRadioGroup :value="historyReadMode" size="small" @update:value="changeHistoryMode">
+          <NRadioGroup :value="historyReadMode" :disabled="!historySource" size="small" @update:value="changeHistoryMode">
             <NRadioButton value="tail">最近</NRadioButton>
             <NRadioButton value="start">从头</NRadioButton>
           </NRadioGroup>
           <NTooltip>
             <template #trigger>
-              <NButton circle tertiary :loading="historyContentLoading" aria-label="查询历史日志内容" @click="loadHistoryContent(false)">
+              <NButton circle tertiary :disabled="!selectedHistoryFile" aria-label="查询历史日志内容" @click="submitHistoryQuery">
                 <template #icon><Search :size="16" /></template>
               </NButton>
             </template>
             查询
           </NTooltip>
         </div>
+
+        <NAlert v-if="historyFilesNotice || historyContentNotice" type="warning" :bordered="false">
+          {{ historyContentNotice || historyFilesNotice }}
+          <NButton text :loading="historyFilesLoading" @click="loadHistoryFiles(false)">重新加载文件列表</NButton>
+        </NAlert>
 
         <div class="history-browser">
           <aside class="file-panel" aria-label="历史日志文件">
@@ -820,6 +982,7 @@ onBeforeUnmount(() => {
                     <button
                       type="button"
                       class="file-row"
+                      :disabled="!historySource"
                       :class="{ 'file-row--selected': selectedHistoryFile?.filename === file.filename }"
                       @click="selectHistoryFile(file)"
                     >
@@ -850,8 +1013,9 @@ onBeforeUnmount(() => {
               <div>
                 <strong>{{ selectedHistoryFile?.filename ?? '日志内容' }}</strong>
                 <NText v-if="historyContent" depth="3">
-                  {{ formatBytes(historyContent.file_size_bytes) }} · {{ historyContent.active ? '写入中' : '已关闭' }}
+                  {{ formatBytes(historyContent.page.file_size_bytes) }} · {{ historyContent.page.active ? '写入中' : '已关闭' }}
                 </NText>
+                <NText v-if="historyResultKeyword" depth="3" class="history-result-keyword">{{ historyResultKeyword }}</NText>
               </div>
               <NTooltip v-if="selectedHistoryFile">
                 <template #trigger>
@@ -885,7 +1049,7 @@ onBeforeUnmount(() => {
               </NVirtualList>
             </NSpin>
             <NButton
-              v-if="historyReadMode === 'start' && historyContent && !historyContent.eof"
+              v-if="historyContinuation"
               class="load-lines"
               :loading="historyContentLoading"
               @click="loadHistoryContent(true)"
@@ -899,7 +1063,10 @@ onBeforeUnmount(() => {
 
       <NTabPane name="settings" tab="运行设置">
         <NSpin :show="settingsLoading && !settings">
-          <NAlert v-if="settings?.source === 'DEFAULT'" type="warning" :bordered="false" class="source-alert">
+          <NAlert v-if="settingsReadError" title="读取日志设置失败" type="error" :bordered="false" class="source-alert">
+            {{ settingsReadError }}。请重新加载设置后再保存。
+          </NAlert>
+          <NAlert v-else-if="settings?.source === 'DEFAULT'" type="warning" :bordered="false" class="source-alert">
             当前使用部署默认设置，首次保存后写入 Redis。
           </NAlert>
 
@@ -907,17 +1074,22 @@ onBeforeUnmount(() => {
             <div class="section-heading">
               <div>
                 <h3>日志等级</h3>
-                <NText depth="3">配置版本 {{ settings?.version ?? '-' }} · 生效版本 {{ settings?.effective_version ?? '-' }}</NText>
+                <NText depth="3">配置版本 {{ settingsReadError ? '-' : settings?.version ?? '-' }} · 生效版本 {{ runtime?.effective_version ?? '-' }}</NText>
               </div>
-              <NButton
-                type="primary"
-                :loading="settingsSaving"
-                :disabled="settingsLoading || !settings || !settingsDirty"
-                @click="saveSettings"
-              >
-                <template #icon><Save :size="17" /></template>
-                保存设置
-              </NButton>
+              <NSpace>
+                <NButton :loading="settingsLoading" :disabled="settingsSaving" @click="loadSettings(true)">
+                  重新加载设置
+                </NButton>
+                <NButton
+                  type="primary"
+                  :loading="settingsSaving"
+                  :disabled="settingsLoading || !!settingsReadError || !settings || !settingsDirty"
+                  @click="saveSettings"
+                >
+                  <template #icon><Save :size="17" /></template>
+                  保存设置
+                </NButton>
+              </NSpace>
             </div>
 
             <NForm label-placement="top" class="root-level-form">
@@ -997,16 +1169,16 @@ onBeforeUnmount(() => {
             <div class="section-heading">
               <div>
                 <h3>本机输出</h3>
-                <NText depth="3">{{ settingsSourceLabel }} · {{ formatDateTime(settings?.updated_at) }}</NText>
+                <NText v-if="settings && !settingsReadError" depth="3">{{ settingsSourceLabel }} · {{ formatDateTime(settings.updated_at) }}</NText>
               </div>
             </div>
             <NDescriptions :column="3" label-placement="top" size="small" bordered>
-              <NDescriptionsItem label="存储路径">{{ settings?.storage_path ?? '-' }}</NDescriptionsItem>
-              <NDescriptionsItem label="活动文件">{{ settings?.active_file ?? '-' }}</NDescriptionsItem>
-              <NDescriptionsItem label="文件大小">{{ formatBytes(settings?.active_file_size_bytes ?? 0) }}</NDescriptionsItem>
-              <NDescriptionsItem label="单文件上限">{{ formatBytes(settings?.max_file_size_bytes ?? 0) }}</NDescriptionsItem>
-              <NDescriptionsItem label="保留天数">{{ settings?.retention_days ?? '-' }}</NDescriptionsItem>
-              <NDescriptionsItem label="时区">{{ settings?.time_zone ?? '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="存储路径">{{ runtime?.storage_path ?? '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="活动文件">{{ runtime?.active_file ?? '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="文件大小">{{ runtime ? formatBytes(runtime.active_file_size_bytes) : '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="单文件上限">{{ runtime ? formatBytes(runtime.max_file_size_bytes) : '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="保留天数">{{ runtime?.retention_days ?? '-' }}</NDescriptionsItem>
+              <NDescriptionsItem label="时区">{{ runtime?.time_zone ?? '-' }}</NDescriptionsItem>
             </NDescriptions>
           </section>
         </NSpin>
@@ -1229,6 +1401,10 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+.history-result-keyword {
+  overflow-wrap: anywhere;
+}
+
 .file-list {
   padding: 6px;
 }
@@ -1252,7 +1428,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.file-row:hover,
+.file-row:disabled {
+  cursor: default;
+}
+
+.file-row:hover:not(:disabled),
 .file-row--selected {
   background: #e9eef5;
 }

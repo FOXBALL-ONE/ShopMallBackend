@@ -3,7 +3,7 @@ import { ArrowLeft, RefreshCw } from '@lucide/vue'
 import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import type { DataTableColumns, FormInst, FormRules, TagProps } from 'naive-ui'
 import { NButton, NTag, useMessage } from 'naive-ui'
-import type { PaymentTask, PaymentTaskQuery, PaymentTaskStatus, PaymentTaskSummary } from '~/types/payment-task'
+import type { MailReviewOutcome, PaymentTask, PaymentTaskMailReviewHistory, PaymentTaskQuery, PaymentTaskStatus, PaymentTaskSummary } from '~/types/payment-task'
 
 definePageMeta({ layout: 'default' })
 
@@ -21,18 +21,48 @@ const retryOpen = ref(false)
 const retryLoading = ref(false)
 const retryTask = ref<PaymentTask | null>(null)
 const retryForm = reactive({ reason: '' })
+const mailOutcome = ref<MailReviewOutcome | null>(null)
+const mailVerified = ref(false)
 const retryFormRef = ref<FormInst | null>(null)
 const retryError = ref('')
+const historyTaskId = ref<number | null>(null)
+const historyOpen = ref(false)
+const historyLoading = ref(false)
+const historyError = ref('')
+const history = ref<PaymentTaskMailReviewHistory | null>(null)
+let historyVersion = 0
+let historyRequestedPage = 0
 let loadVersion = 0
 
 const sourceOrderNo = computed(() => typeof route.query.order_no === 'string' ? route.query.order_no : '')
-const sourceOrderId = computed(() => {
-  const value = route.query.order_id
+function parseRouteId(value: unknown): string {
   if (typeof value !== 'string' || !/^[1-9]\d{0,18}$/.test(value)) return ''
   return value.length < 19 || value <= '9223372036854775807' ? value : ''
-})
+}
+const sourceOrderId = computed(() => parseRouteId(route.query.order_id))
+const sourceTaskId = computed(() => parseRouteId(route.query.task_id))
 const resolvingInventory = computed(() => retryTask.value?.event_type === 'PAYMENT_INVENTORY_REVIEW')
-const actionLabel = computed(() => resolvingInventory.value ? '确认处理' : '重试')
+const reviewingMail = computed(() => retryTask.value?.mail_review ?? null)
+const reasonLimit = computed(() => reviewingMail.value ? 160 : 200)
+const reasonConstraint = computed(() => reviewingMail.value
+  ? '必填，去除首尾空白后为 1–160 个字符，不能仅填写空格。'
+  : '必填，去除首尾空白后为 1–200 个字符，不能仅填写空格。')
+const actionLabel = computed(() => {
+  if (reviewingMail.value && mailOutcome.value === 'REQUEUE_CONFIRMED_NOT_SENT') return '确认重排'
+  if (resolvingInventory.value || reviewingMail.value) return '确认结案'
+  return '确认重试'
+})
+const mailOutcomes = computed<Array<{ label: string; value: MailReviewOutcome }>>(() => {
+  const options: Array<{ label: string; value: MailReviewOutcome }> = [
+    { label: '已核实邮件已发送', value: 'DELIVERY_CONFIRMED' },
+    { label: '已通过人工渠道通知客户', value: 'MANUALLY_NOTIFIED' },
+    { label: '登记核查结论并结案', value: 'CLOSED_WITHOUT_SENDING' },
+  ]
+  if (reviewingMail.value?.can_requeue) {
+    options.push({ label: '已核实未发送，使用原退款快照重排', value: 'REQUEUE_CONFIRMED_NOT_SENT' })
+  }
+  return options
+})
 const CARRIER_CUSTODY_ERROR = 'PAYMENT_INVENTORY_CARRIER_CUSTODY_UNCONFIRMED'
 const inventoryOperationLabels: Record<string, string> = {
   RESTOCK: '回补库存',
@@ -40,6 +70,14 @@ const inventoryOperationLabels: Record<string, string> = {
   DECREMENT_SALES: '扣减销量',
 }
 const pageCount = computed(() => Math.max(1, Math.ceil(pagination.total / pagination.pageSize)))
+const historyPageCount = computed(() => history.value ? Math.ceil(history.value.total / history.value.size) : 0)
+const mailHistoryLabels: Record<MailReviewOutcome, string> = {
+  DELIVERY_CONFIRMED: '已核实邮件已发送',
+  MANUALLY_NOTIFIED: '已通过人工渠道通知客户',
+  CLOSED_WITHOUT_SENDING: '未发送，登记核查结论并结案',
+  REQUEUE_CONFIRMED_NOT_SENT: '已核实未发送，使用原退款快照重排',
+}
+const mailTaskTypes = new Set(['PAID', 'REFUND_REQUESTED_NOTICE', 'REFUND_CONFIRMED', 'SHIPMENT_DISPATCHED'])
 const statusOptions: Array<{ label: string; value: PaymentTaskStatus }> = [
   { label: '待人工处理（NEEDS_REPLAY）', value: 'NEEDS_REPLAY' },
   { label: '已停止重试（DEAD）', value: 'DEAD' },
@@ -52,9 +90,9 @@ const retryRules: FormRules = {
     required: true,
     validator: (_rule, value: string) => {
       const length = (value || '').trim().length
-      return length >= 1 && length <= 200
+      return length >= 1 && length <= reasonLimit.value
     },
-    message: '原因必填，去除首尾空白后须为 1–200 个字符，不能仅填写空格',
+    message: () => reasonConstraint.value,
     trigger: ['blur', 'input'],
   }],
 }
@@ -68,13 +106,25 @@ function errorMessage(error: unknown): string {
 }
 
 function canRetryTask(task: PaymentTask): boolean {
-  return task.last_error_code !== CARRIER_CUSTODY_ERROR
+  return !task.replay_block_reason && task.last_error_code !== CARRIER_CUSTODY_ERROR
     && task.event_type !== 'PAYMENT_INVENTORY_REVIEW' && task.event_type !== 'PAYMENT_DISPUTE'
     && (task.status === 'NEEDS_REPLAY' || task.status === 'DEAD')
 }
 
+function paymentTaskLabel(eventType: string): string {
+  switch (eventType) {
+    case 'PAID': return '付款确认邮件'
+    case 'REFUND_REQUESTED_NOTICE': return '退款申请邮件'
+    case 'REFUND_CONFIRMED': return '退款确认邮件'
+    case 'SHIPMENT_DISPATCHED': return '发货邮件'
+    case 'PAYMENT_INVENTORY_REVIEW': return '库存核查'
+    case 'PAYMENT_DISPUTE': return 'Stripe 支付争议'
+    default: return eventType
+  }
+}
+
 function canResolveTask(task: PaymentTask): boolean {
-  return task.event_type === 'PAYMENT_INVENTORY_REVIEW' && task.status === 'NEEDS_REPLAY'
+  return task.can_resolve_inventory_review === true
 }
 
 function inventoryReviewGuidance(task: PaymentTask): string {
@@ -99,6 +149,7 @@ async function loadTasks(): Promise<void> {
   const query: PaymentTaskQuery = { page: pagination.page - 1, size: pagination.pageSize }
   if (status.value) query.status = status.value
   if (sourceOrderId.value) query.order_id = sourceOrderId.value
+  if (sourceTaskId.value) query.task_id = sourceTaskId.value
 
   try {
     const [listResult, summaryResult] = await Promise.allSettled([api.list(query), api.summary()])
@@ -148,10 +199,36 @@ async function changePageSize(size: number) {
   await loadTasks()
 }
 
+async function loadMailReviewHistory(page = historyRequestedPage) {
+  const taskId = historyTaskId.value
+  if (taskId == null) return
+  historyRequestedPage = page
+  const version = ++historyVersion
+  historyLoading.value = true
+  historyError.value = ''
+  try {
+    const result = await api.mailReviewHistory(taskId, page)
+    if (version === historyVersion) history.value = result
+  } catch (error) {
+    if (version === historyVersion) historyError.value = errorMessage(error)
+  } finally {
+    if (version === historyVersion) historyLoading.value = false
+  }
+}
+
+async function openMailReviewHistory(taskId: number) {
+  historyTaskId.value = taskId
+  history.value = null
+  historyOpen.value = true
+  await loadMailReviewHistory(0)
+}
+
 function openRetry(task: PaymentTask) {
-  if ((!canRetryTask(task) && !canResolveTask(task)) || retryLoading.value) return
+  if ((!canRetryTask(task) && !canResolveTask(task) && !task.mail_review) || retryLoading.value) return
   retryTask.value = task
   retryForm.reason = ''
+  mailOutcome.value = null
+  mailVerified.value = false
   retryError.value = ''
   retryFormRef.value?.restoreValidation()
   retryOpen.value = true
@@ -160,13 +237,13 @@ function openRetry(task: PaymentTask) {
 async function submitRetry() {
   if (retryLoading.value) return
   const task = retryTask.value
-  if (!task || (!canRetryTask(task) && !canResolveTask(task))) {
+  if (!task || (!canRetryTask(task) && !canResolveTask(task) && !task.mail_review)) {
     retryError.value = '任务状态已变更，请刷新列表后核查'
     return
   }
   const reason = retryForm.reason.trim()
-  if (reason.length < 1 || reason.length > 200) {
-    retryError.value = '原因必填，去除首尾空白后须为 1–200 个字符，不能仅填写空格'
+  if (reason.length < 1 || reason.length > reasonLimit.value) {
+    retryError.value = reasonConstraint.value
     await retryFormRef.value?.validate().catch(() => {})
     return
   }
@@ -179,10 +256,23 @@ async function submitRetry() {
     } catch {
       return
     }
-    if (resolvingInventory.value) {
+    if (task.mail_review) {
+      const outcome = mailOutcome.value
+      if (!outcome || !mailOutcomes.value.some(option => option.value === outcome) || !mailVerified.value) {
+        retryError.value = '请选择核查结果并确认已核对外部记录。'
+        return
+      }
+      const result = await api.reviewMail(task.id, outcome, task.mail_review.version, mailVerified.value, reason)
+      message.success(result.status === 'PENDING' ? `邮件任务 #${result.id} 已重新排队` : `邮件任务 #${result.id} 已结案`)
+    } else if (resolvingInventory.value) {
       const result = await api.resolve(task.id, reason)
-      Object.assign(task, { status: result.status, resolved_at: result.resolved_at, resolved_by: result.resolved_by })
-      message.success(`库存核查任务 #${result.id} 已确认处理`)
+      Object.assign(task, {
+        status: result.status,
+        can_resolve_inventory_review: false,
+        resolved_at: result.resolved_at,
+        resolved_by: result.resolved_by,
+      })
+      message.success(`库存核查任务 #${result.id} 已结案`)
     } else {
       const result = await api.retry(task.id, reason)
       Object.assign(task, {
@@ -216,8 +306,7 @@ const columns: DataTableColumns<PaymentTask> = [
     key: 'event_type',
     width: 245,
     ellipsis: { tooltip: true },
-    render: row => row.event_type === 'PAYMENT_INVENTORY_REVIEW' ? '库存核查'
-      : row.event_type === 'PAYMENT_DISPUTE' ? 'Stripe 支付争议' : row.event_type,
+    render: row => paymentTaskLabel(row.event_type),
   },
   {
     title: '核查与处理记录',
@@ -225,10 +314,10 @@ const columns: DataTableColumns<PaymentTask> = [
     width: 420,
     render: row => {
       const inventory = row.inventory_review
-      if (inventory) {
+      if (row.event_type === 'PAYMENT_INVENTORY_REVIEW') {
         return h('div', [
-          h('div', `${inventoryOperationLabels[inventory.operation] ?? inventory.operation} × ${inventory.quantity} · SKU ID ${inventory.variant_id}`),
-          h('div', `订单 ID ${inventory.order_id} · 订单行 ID ${inventory.order_item_id ?? '—'}`),
+          inventory ? h('div', `${inventoryOperationLabels[inventory.operation] ?? inventory.operation} × ${inventory.quantity} · SKU ID ${inventory.variant_id}`) : null,
+          inventory ? h('div', `订单 ID ${inventory.order_id} · 订单行 ID ${inventory.order_item_id ?? '—'}`) : null,
           canResolveTask(row) && row.last_error_code === CARRIER_CUSTODY_ERROR ? h('div', inventoryReviewGuidance(row)) : null,
           row.resolved_at || row.resolved_by != null
             ? h('div', `处理时间 ${row.resolved_at ?? '—'} · 管理员 ID ${row.resolved_by ?? '—'}`)
@@ -243,6 +332,21 @@ const columns: DataTableColumns<PaymentTask> = [
           dispute.respond_by && h('div', `提交证据截止 ${dispute.respond_by}`),
         ])
       }
+      if (row.mail_review_closed) {
+        return h('div', [
+          h('div', `处理时间 ${row.resolved_at ?? '—'} · 管理员 ID ${row.resolved_by ?? '—'}`),
+          h(NButton, { text: true, type: 'primary', onClick: () => openMailReviewHistory(row.id) },
+            { default: () => '查看邮件核查记录' }),
+        ])
+      }
+      if (mailTaskTypes.has(row.event_type) && row.last_replayed_by != null) {
+        return h('div', [
+          row.replay_block_reason && h('div', row.replay_block_reason),
+          h(NButton, { text: true, type: 'primary', onClick: () => openMailReviewHistory(row.id) },
+            { default: () => '查看邮件处理记录' }),
+        ])
+      }
+      if (row.replay_block_reason) return row.replay_block_reason
       return '—'
     },
   },
@@ -252,9 +356,12 @@ const columns: DataTableColumns<PaymentTask> = [
     width: 235,
     render: row => h(
       NTag,
-      { size: 'small', type: statusTagType(row.status), bordered: false },
+      { size: 'small', type: row.replay_block_reason || canResolveTask(row) ? 'warning' : statusTagType(row.status), bordered: false },
       { default: () => {
         if (canResolveTask(row)) return '待库存核查'
+        if (row.event_type === 'PAYMENT_INVENTORY_REVIEW' && row.resolved_at && row.resolved_by != null) return '库存核查已结案'
+        if (row.mail_review_closed) return '邮件核查已结案'
+        if (row.replay_block_reason) return '邮件通知需人工核对'
         if (row.event_type === 'PAYMENT_DISPUTE') {
           if (row.status === 'NEEDS_REPLAY') return '争议处理中 · 履约暂停'
           if (row.status === 'ACKNOWLEDGED') return '争议已结案'
@@ -278,7 +385,7 @@ const columns: DataTableColumns<PaymentTask> = [
       if (row.event_type === 'PAYMENT_DISPUTE') {
         return row.status === 'NEEDS_REPLAY' ? '前往 Stripe Dashboard 提交证据' : '在 Stripe Dashboard 查看'
       }
-      if (!canRetryTask(row) && !canResolveTask(row)) return '—'
+      if (!canRetryTask(row) && !canResolveTask(row) && !row.mail_review) return '—'
       return h(
         NButton,
         {
@@ -288,14 +395,15 @@ const columns: DataTableColumns<PaymentTask> = [
           disabled: loading.value || retryLoading.value,
           onClick: () => openRetry(row),
         },
-        { default: () => canResolveTask(row) ? '处理库存核查' : '重试任务' },
+        { default: () => row.mail_review ? '处理邮件核查' : canResolveTask(row) ? '处理库存核查' : '重试任务' },
       )
     },
   },
 ]
 
 onMounted(() => { void loadTasks() })
-watch(sourceOrderId, () => {
+watch([sourceOrderId, sourceTaskId], ([, taskId], [, previousTaskId]) => {
+  if (taskId !== previousTaskId) status.value = null
   pagination.page = 1
   tasks.value = []
   void loadTasks()
@@ -307,7 +415,7 @@ watch(sourceOrderId, () => {
     <div class="page-heading">
       <div>
         <h2>支付任务</h2>
-        <NText depth="3">核查收退款任务、库存差异和 Stripe 支付争议。</NText>
+        <NText depth="3">核查收退款、库存差异、Stripe 支付争议和邮件投递。</NText>
       </div>
       <NSpace>
         <NButton @click="navigateTo({ path: '/orders', query: sourceOrderNo ? { order_no: sourceOrderNo } : {} })">
@@ -324,6 +432,9 @@ watch(sourceOrderId, () => {
     <NAlert v-if="sourceOrderId" type="info" :bordered="false" title="按订单筛选">
       {{ sourceOrderNo ? `${sourceOrderNo}（订单 ID ${sourceOrderId}）` : `订单 ID ${sourceOrderId}` }}
       <NButton text type="primary" class="clear-order-filter" @click="navigateTo('/payment-tasks')">查看全站任务</NButton>
+    </NAlert>
+    <NAlert v-if="sourceTaskId" type="info" :bordered="false" :title="`支付任务 #${sourceTaskId}`">
+      <NButton text type="primary" @click="navigateTo('/payment-tasks')">查看全站任务</NButton>
     </NAlert>
     <NAlert v-if="summaryError" type="error" :bordered="false">{{ summaryError }}</NAlert>
     <NText depth="3">全站任务统计</NText>
@@ -353,10 +464,12 @@ watch(sourceOrderId, () => {
             :options="statusOptions"
             clearable
             :disabled="loading || retryLoading"
-            placeholder="待人工处理和已停止重试"
+            :placeholder="sourceTaskId ? '全部状态' : '待人工处理和已停止重试'"
             @update:value="changeStatus"
           />
-          <NText depth="3" class="field-hint">留空显示 NEEDS_REPLAY 和 DEAD。</NText>
+          <NText depth="3" class="field-hint">{{ sourceTaskId
+            ? '留空显示该任务的当前状态。'
+            : '留空显示待人工处理和已停止重试的任务，包括未结案的历史库存核查。' }}</NText>
         </div>
       </NFormItem>
       <NAlert v-if="listError" type="error" :bordered="false" class="list-error">{{ listError }}</NAlert>
@@ -366,10 +479,11 @@ watch(sourceOrderId, () => {
         :loading="loading"
         :pagination="false"
         :scroll-x="2570"
-        :row-key="row => row.id"
+        :row-key="(row: PaymentTask) => row.id"
         size="small"
       >
-        <template #empty>{{ listError ? '任务加载失败，请点击刷新重试' : '当前状态下没有支付任务' }}</template>
+        <template #empty>{{ listError ? '任务加载失败，请点击刷新重试' : sourceTaskId
+          ? `当前筛选条件下找不到任务 #${sourceTaskId}` : '当前状态下没有支付任务' }}</template>
       </NDataTable>
       <div class="pagination-bar">
         <NText depth="3">共 {{ pagination.total }} 条</NText>
@@ -387,20 +501,56 @@ watch(sourceOrderId, () => {
     </NCard>
 
     <NModal
+      v-model:show="historyOpen"
+      preset="card"
+      :title="`邮件核查与处理记录 #${historyTaskId}`"
+      :style="{ width: 'min(620px, calc(100vw - 32px))' }"
+    >
+      <NSpin :show="historyLoading">
+        <NSpace vertical :size="12">
+          <NAlert v-if="historyError" type="error" :bordered="false">
+            加载邮件记录失败：{{ historyError }}
+            <NButton text type="primary" @click="loadMailReviewHistory()">重试</NButton>
+          </NAlert>
+          <NEmpty v-else-if="!historyLoading && !history?.items.length" description="没有邮件核查或重试审计记录" />
+          <NCard v-for="entry in history?.items ?? []" :key="entry.id" size="small">
+            <NDescriptions label-placement="top" size="small" :column="2">
+              <NDescriptionsItem label="核查结论">{{ entry.outcome ? mailHistoryLabels[entry.outcome] : '未记录核查结论' }}</NDescriptionsItem>
+              <NDescriptionsItem label="处理时间">{{ entry.acted_at }}</NDescriptionsItem>
+              <NDescriptionsItem label="管理员 ID">{{ entry.operator_id }}</NDescriptionsItem>
+              <NDescriptionsItem label="处理前状态">{{ entry.previous_status }} · 已尝试 {{ entry.previous_attempts }} 次</NDescriptionsItem>
+              <NDescriptionsItem label="处理依据" :span="2"><div class="history-reason">{{ entry.reason }}</div></NDescriptionsItem>
+            </NDescriptions>
+          </NCard>
+          <NPagination
+            v-if="history && historyPageCount > 1"
+            :page="history.page + 1"
+            :page-count="historyPageCount"
+            :disabled="historyLoading"
+            @update:page="(page: number) => loadMailReviewHistory(page - 1)"
+          />
+        </NSpace>
+      </NSpin>
+    </NModal>
+
+    <NModal
       v-model:show="retryOpen"
       preset="card"
-      :title="resolvingInventory ? '处理库存核查' : '重试支付任务'"
+      :title="reviewingMail ? '处理邮件核查' : resolvingInventory ? '处理库存核查' : '重试支付任务'"
       :style="{ width: 'min(520px, calc(100vw - 32px))' }"
       :mask-closable="!retryLoading"
       :closable="!retryLoading"
       :close-on-esc="!retryLoading"
     >
       <NSpace v-if="retryTask" vertical :size="16">
-        <NAlert v-if="resolvingInventory" type="warning" :bordered="false">
+        <NAlert v-if="reviewingMail" type="warning" :bordered="false">
+          {{ retryTask.replay_block_reason }}
+        </NAlert>
+        <NAlert v-else-if="resolvingInventory" type="warning" :bordered="false">
           {{ inventoryReviewGuidance(retryTask) }}
         </NAlert>
         <NAlert v-else type="warning" :bordered="false">
-          重新安排任务 #{{ retryTask.id }}（{{ retryTask.event_type }}）。
+          重新安排任务 #{{ retryTask.id }}（{{ paymentTaskLabel(retryTask.event_type) }}）。
           请求成功表示任务已进入处理队列，支付或退款结果请在处理后核查。
         </NAlert>
         <NDescriptions :column="2" label-placement="top" size="small">
@@ -412,30 +562,53 @@ watch(sourceOrderId, () => {
             <NDescriptionsItem label="订单行 ID">{{ retryTask.inventory_review.order_item_id ?? '—' }}</NDescriptionsItem>
           </template>
           <NDescriptionsItem v-else label="最近错误码">{{ retryTask.last_error_code || '—' }}</NDescriptionsItem>
+          <NDescriptionsItem v-if="reviewingMail?.attempt_id" label="发件记录标识">{{ reviewingMail.attempt_id }}</NDescriptionsItem>
+          <template v-if="reviewingMail?.refund_id">
+            <NDescriptionsItem label="退款编号">{{ reviewingMail.refund_id }}</NDescriptionsItem>
+            <NDescriptionsItem label="退款金额">{{ reviewingMail.refund_amount }} {{ reviewingMail.refund_currency }}</NDescriptionsItem>
+            <NDescriptionsItem label="快照状态">{{ reviewingMail.refund_status }}</NDescriptionsItem>
+          </template>
         </NDescriptions>
         <NForm ref="retryFormRef" :model="retryForm" :rules="retryRules">
-          <NFormItem :label="resolvingInventory ? '库存处理说明' : '重试原因'" path="reason">
+          <NFormItem v-if="reviewingMail" label="核查结论" required>
+            <div class="field-stack">
+              <NSelect v-model:value="mailOutcome" :options="mailOutcomes" :disabled="retryLoading"
+                placeholder="选择核查结论" @update:value="mailVerified = false" />
+              <NText depth="3" class="field-hint">请对照邮件服务的发件记录。退款通知还需核对渠道退款记录。</NText>
+            </div>
+          </NFormItem>
+          <NFormItem :label="reviewingMail ? '外部记录及处理依据' : resolvingInventory ? '库存处理说明' : '重试原因'" path="reason">
             <div class="field-stack">
               <NInput
                 v-model:value="retryForm.reason"
                 type="textarea"
-                maxlength="200"
+                :maxlength="reasonLimit"
                 show-count
                 :disabled="retryLoading"
                 :autosize="{ minRows: 3, maxRows: 6 }"
-                :placeholder="resolvingInventory ? '填写核查结果及已完成的调整' : '填写已核查的问题及本次重试原因'"
+                :placeholder="reviewingMail ? '填写邮件或渠道记录编号及核查结论' : resolvingInventory ? '填写核查结果及已完成的调整' : '填写已核查的问题及本次重试原因'"
               />
-              <NText depth="3" class="field-hint">必填，去除首尾空白后为 1–200 个字符，不能仅填写空格。</NText>
+              <NText depth="3" class="field-hint">{{ reasonConstraint }}</NText>
+              <NText v-if="!reviewingMail && retryTask && mailTaskTypes.has(retryTask.event_type)" depth="3" class="field-hint">
+                邮件重试原因开头请勿使用系统核查标记，例如 [DELIVERY_CONFIRMED]。
+              </NText>
             </div>
           </NFormItem>
+          <NCheckbox v-if="reviewingMail && mailOutcome" v-model:checked="mailVerified" :disabled="retryLoading">
+            {{ mailOutcome === 'REQUEUE_CONFIRMED_NOT_SENT'
+              ? '已核对退款编号、金额和状态，并确认此前发件未获接收、已结束，且未通过人工渠道通知。'
+              : '已核对外部记录，确认按所选结论结案。' }}
+          </NCheckbox>
         </NForm>
         <NAlert v-if="retryError" type="error" :bordered="false">{{ retryError }}</NAlert>
       </NSpace>
       <template #footer>
         <NSpace justify="end">
           <NButton :disabled="retryLoading" @click="retryOpen = false">取消</NButton>
-          <NButton type="warning" :loading="retryLoading" :disabled="!retryTask || (!canRetryTask(retryTask) && !canResolveTask(retryTask))" @click="submitRetry">
-            {{ resolvingInventory ? actionLabel : '确认重试' }}
+          <NButton type="warning" :loading="retryLoading"
+            :disabled="!retryTask || (reviewingMail ? !mailOutcome || !mailVerified : !canRetryTask(retryTask) && !canResolveTask(retryTask))"
+            @click="submitRetry">
+            {{ actionLabel }}
           </NButton>
         </NSpace>
       </template>
@@ -444,6 +617,11 @@ watch(sourceOrderId, () => {
 </template>
 
 <style scoped>
+.history-reason {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .page-heading,
 .pagination-bar {
   display: flex;

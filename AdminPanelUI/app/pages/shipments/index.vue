@@ -72,6 +72,11 @@ const dispatchRestriction = ref('')
 const recovery = ref<ShipmentRecovery | null>(null)
 const recoveryLoading = ref(false)
 const recoveryError = ref('')
+const actionRecoveryBlocked = computed(() => actionType.value === 'recovery' && !recovery.value?.retryable)
+const mailReviewLinks = computed(() => (recovery.value?.mail_review_task_ids ?? []).map(taskId => ({
+  taskId,
+  to: { path: '/payment-tasks', query: { task_id: String(taskId) } },
+})))
 let listVersion = 0
 let detailVersion = 0
 let createVersion = 0
@@ -292,11 +297,12 @@ function canMarkDelivered(shipment: AdminShipment): boolean {
 }
 
 function hasRecoveryTask(shipment: AdminShipment): boolean {
-  return ['LABEL_PENDING', 'CANCEL_PENDING'].includes(shipment.shipment.status)
+  return ['LABEL_PENDING', 'CANCEL_PENDING', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED']
+    .includes(shipment.shipment.status)
 }
 
 function isRecoveryPending(status: string | null): boolean {
-  return ['PENDING', 'QUEUED', 'RUNNING', 'RETRY_WAITING', 'IN_PROGRESS'].includes(status?.toUpperCase() ?? '')
+  return ['PENDING', 'SENT', 'QUEUED', 'RUNNING', 'RETRY_WAITING', 'IN_PROGRESS'].includes(status?.toUpperCase() ?? '')
 }
 
 function recoveryStatusMessage(status: ShipmentRecovery): string {
@@ -306,9 +312,21 @@ function recoveryStatusMessage(status: ShipmentRecovery): string {
   return `物流任务当前不可重试${status.last_error_code ? `（${status.last_error_code}）` : ''}。`
 }
 
+function hasRemoteLabelEvidence({ carrier, tracking_no }: AdminShipment['shipment']): boolean {
+  return carrier !== 'manual' && Boolean(tracking_no?.trim())
+}
+
+function shipmentDeletionBlockReason({ shipment }: AdminShipment): string | null {
+  if (shipment.shipped_at || shipment.delivered_at) return '已发货或签收的运单必须保留履约记录'
+  if (shipment.status === 'DELETED' && hasRemoteLabelEvidence(shipment)) {
+    return '已生成远程面单的运单必须保留承运商货权核查记录'
+  }
+  if (shipment.status !== 'CANCELLED' && shipment.status !== 'DELETED') return '只有未发货且已取消的运单才能删除'
+  return null
+}
+
 function canDeleteShipment(shipment: AdminShipment): boolean {
-  const { status, shipped_at, delivered_at } = shipment.shipment
-  return (status === 'CANCELLED' || status === 'DELETED') && !shipped_at && !delivered_at
+  return shipmentDeletionBlockReason(shipment) === null
 }
 
 function actionValidationMessage(type: ShipmentAction, shipment: AdminShipment): string | null {
@@ -328,7 +346,7 @@ function actionValidationMessage(type: ShipmentAction, shipment: AdminShipment):
     return '只有待发货（LABEL_CREATED）、运输中（IN_TRANSIT）或派送中（OUT_FOR_DELIVERY）状态的手工运单可以签收'
   }
   if (type === 'recovery' && !hasRecoveryTask(shipment)) {
-    return '只有待生成面单或取消处理中的运单可以重试物流任务'
+    return '待生成面单、取消处理中或已发货的运单可以查询并恢复失败任务。'
   }
   return null
 }
@@ -699,7 +717,7 @@ async function openAction(type: ShipmentAction, shipment: AdminShipment) {
   } else if (type === 'recovery') {
     await loadRecovery(shipment)
     if (version !== actionVersion || actionShipment.value?.shipment.shipment_no !== shipment.shipment.shipment_no) return
-    if (!recovery.value?.retryable) {
+    if (!recovery.value?.retryable && !recovery.value?.mail_review_task_ids?.length) {
       message.warning(recovery.value ? recoveryStatusMessage(recovery.value) : `无法核实重试条件：${recoveryError.value || '任务状态未知'}`)
       closeAction()
     }
@@ -716,6 +734,11 @@ function closeAction() {
   actionForm.note = ''
   actionForm.reason = ''
   actionForm.occurredAt = null
+}
+
+function openRecoveryMailTask(to: (typeof mailReviewLinks.value)[number]['to']) {
+  closeAction()
+  return navigateTo(to)
 }
 
 function validateActionForm(): boolean {
@@ -751,7 +774,8 @@ function validateActionForm(): boolean {
 
 async function submitAction() {
   const shipment = actionShipment.value
-  if (!shipment || actionLoading.value || dispatchOptionsLoading.value || recoveryLoading.value || dispatchRestriction.value || !validateActionForm()) return
+  if (!shipment || actionLoading.value || dispatchOptionsLoading.value || recoveryLoading.value ||
+    actionRecoveryBlocked.value || dispatchRestriction.value || !validateActionForm()) return
 
   const version = actionVersion
   actionLoading.value = true
@@ -801,7 +825,9 @@ async function submitAction() {
     } else {
       const reason = actionForm.reason.trim()
       const retryResult = await api.retryRecovery(latest.shipment.shipment_no, { reason })
+      if (version !== actionVersion) return
       recovery.value = retryResult
+      if (!retryResult.retryable && retryResult.mail_review_task_ids?.length) return
       closeAction()
       await loadShipments()
       if (detailOpen.value) {
@@ -818,7 +844,10 @@ async function submitAction() {
     message.success(`运单 ${result.shipment.shipment_no} 已${title}`)
     await loadShipments()
   } catch (error) {
-    if (version === actionVersion) message.error(`${actionTitle.value}失败：${errorMessage(error)}`)
+    if (version === actionVersion) {
+      message.error(`${actionTitle.value}失败：${errorMessage(error)}`)
+      if (actionType.value === 'recovery') await loadRecovery(shipment)
+    }
   } finally {
     if (version === actionVersion) actionLoading.value = false
   }
@@ -986,18 +1015,20 @@ const columns: DataTableColumns<AdminShipment> = [
         },
         { default: () => '取消' },
       ),
-      h(
-        NButton,
-        {
-          size: 'small',
-          tertiary: true,
-          type: 'error',
-          disabled: !canDeleteShipment(row),
-          loading: deletingShipmentNo.value === row.shipment.shipment_no,
-          onClick: () => confirmDeleteShipment(row),
-        },
-        { default: () => row.shipment.status === 'DELETED' ? '永久删除' : '删除' },
-      ),
+      h('span', { title: shipmentDeletionBlockReason(row) ?? undefined }, [
+        h(
+          NButton,
+          {
+            size: 'small',
+            tertiary: true,
+            type: 'error',
+            disabled: !canDeleteShipment(row),
+            loading: deletingShipmentNo.value === row.shipment.shipment_no,
+            onClick: () => confirmDeleteShipment(row),
+          },
+          { default: () => row.shipment.status === 'DELETED' ? '永久删除' : '删除' },
+        ),
+      ]),
     ]),
   },
 ]
@@ -1091,7 +1122,7 @@ onMounted(() => {
           :loading="loading"
           :pagination="false"
           :scroll-x="1540"
-          :row-key="row => row.shipment.shipment_no"
+          :row-key="(row: AdminShipment) => row.shipment.shipment_no"
           size="small"
         />
         <div class="pagination-bar">
@@ -1126,7 +1157,13 @@ onMounted(() => {
               {{ selectedShipment.last_track_error }}
             </NAlert>
             <NAlert v-if="selected.status === 'DELETED'" type="warning" :bordered="false" title="运单已逻辑删除">
-              该运单不能再发货、取消、签收或接收物流状态更新，只能执行永久删除。永久删除会移除商品行、物流轨迹和物流操作幂等记录，且无法恢复。
+              <template v-if="canDeleteShipment(selectedShipment)">
+                可执行永久删除。永久删除会移除商品行、物流轨迹和物流操作幂等记录，且无法恢复。
+              </template>
+              <template v-else>
+                {{ shipmentDeletionBlockReason(selectedShipment) }}。
+                <span v-if="hasRemoteLabelEvidence(selected)">承运商回传的物流轨迹仍可留档。</span>
+              </template>
             </NAlert>
             <NAlert v-if="selectedShipment.cancel_reason" type="warning" :bordered="false" title="取消原因">
               {{ selectedShipment.cancel_reason }}
@@ -1144,8 +1181,8 @@ onMounted(() => {
 
             <NAlert v-if="recoveryLoading" type="info" :bordered="false">正在读取物流任务状态…</NAlert>
             <NAlert v-else-if="recoveryError" type="warning" :bordered="false">无法读取恢复状态：{{ recoveryError }}</NAlert>
-            <NDescriptions v-else-if="recovery" label-placement="top" bordered :column="2" size="small">
-              <NDescriptionsItem label="任务类型">{{ recovery.task_type || '-' }}</NDescriptionsItem>
+            <NDescriptions v-else-if="recovery?.task_type" label-placement="top" bordered :column="2" size="small">
+              <NDescriptionsItem label="任务类型">{{ recovery.task_type === 'SHIPMENT_DISPATCHED' ? '发货通知' : recovery.task_type }}</NDescriptionsItem>
               <NDescriptionsItem label="任务状态">{{ recovery.task_status || '-' }}</NDescriptionsItem>
               <NDescriptionsItem label="最近错误">{{ recovery.last_error_code || '-' }}</NDescriptionsItem>
               <NDescriptionsItem label="可重试">{{ recovery.retryable ? '可以' : '当前不可重试' }}</NDescriptionsItem>
@@ -1155,6 +1192,14 @@ onMounted(() => {
             </NAlert>
             <NAlert v-else-if="recovery?.task_status?.toUpperCase() === 'CANCELLED'" type="warning" :bordered="false">
               物流任务已取消，未继续执行。
+            </NAlert>
+            <NAlert v-if="mailReviewLinks.length || recovery?.last_error_code === 'OUTBOX_MAIL_DELIVERY_UNCERTAIN'"
+              type="warning" :bordered="false" title="发货邮件需核对发件记录">
+              <NSpace v-if="mailReviewLinks.length">
+                <NButton v-for="link in mailReviewLinks" :key="link.taskId" text type="primary" @click="navigateTo(link.to)">
+                  核查任务 #{{ link.taskId }}
+                </NButton>
+              </NSpace>
             </NAlert>
 
             <NSpace v-if="selected.tracking_url || selectedShipment.carrier_label_url">
@@ -1421,6 +1466,13 @@ onMounted(() => {
         <NAlert v-if="actionType === 'recovery' && recovery && !recovery.retryable" type="warning" :bordered="false">
           {{ recoveryStatusMessage(recovery) }}
         </NAlert>
+        <NAlert v-if="actionType === 'recovery' && mailReviewLinks.length" type="warning" :bordered="false" title="发货邮件需核对发件记录">
+          <NSpace>
+            <NButton v-for="link in mailReviewLinks" :key="link.taskId" text type="primary" :disabled="actionLoading" @click="openRecoveryMailTask(link.to)">
+              核查任务 #{{ link.taskId }}
+            </NButton>
+          </NSpace>
+        </NAlert>
         <NForm label-placement="top">
           <NFormItem v-if="actionType === 'dispatch'" label="运单备注">
             <div class="field-with-hint">
@@ -1436,7 +1488,7 @@ onMounted(() => {
               <small class="field-hint">可选，去除首尾空格后最多为 200 个字符。</small>
             </div>
           </NFormItem>
-          <NFormItem v-else :label="actionReasonLabel" required>
+          <NFormItem v-else-if="!actionRecoveryBlocked" :label="actionReasonLabel" required>
             <div class="field-with-hint">
               <NInput
                 v-model:value="actionForm.reason"
@@ -1449,6 +1501,9 @@ onMounted(() => {
               />
               <small class="field-hint">
                 {{ actionReasonLabel }}必填，去除首尾空格后必须为 1–200 个字符，原始输入最多 200 个字符。
+                <template v-if="actionType === 'recovery' && recovery?.task_type === 'SHIPMENT_DISPATCHED'">
+                  发货邮件重试原因开头请勿使用系统核查标记，例如 [DELIVERY_CONFIRMED]。
+                </template>
               </small>
             </div>
           </NFormItem>
@@ -1471,7 +1526,7 @@ onMounted(() => {
       <template #footer>
         <NSpace justify="end">
           <NButton :disabled="actionLoading" @click="() => closeAction()">取消</NButton>
-          <NButton :type="actionType === 'cancel' ? 'error' : 'primary'" :loading="actionLoading" :disabled="recoveryLoading || dispatchOptionsLoading || Boolean(dispatchRestriction)" @click="submitAction">
+          <NButton :type="actionType === 'cancel' ? 'error' : 'primary'" :loading="actionLoading" :disabled="recoveryLoading || actionRecoveryBlocked || dispatchOptionsLoading || Boolean(dispatchRestriction)" @click="submitAction">
             确认{{ actionTitle }}
           </NButton>
         </NSpace>

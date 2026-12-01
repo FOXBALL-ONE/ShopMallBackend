@@ -7,7 +7,6 @@ import {
   ANNOUNCEMENT_TYPE_OPTIONS,
 } from '~/composables/useAnnouncementApi'
 import type {
-  AdminAnnouncementListItem,
   AnnouncementAuditLog,
   AnnouncementAutoShowMode,
   AnnouncementStatus,
@@ -16,13 +15,19 @@ import type {
 
 const props = defineProps<{
   show: boolean
-  announcement: AdminAnnouncementListItem | null
+  announcementId: number | null
   items: AnnouncementAuditLog[]
   loading: boolean
+  error: string
+  page: number
+  pageCount: number
+  total: number
 }>()
 
 const emit = defineEmits<{
   'update:show': [value: boolean]
+  page: [value: number]
+  latest: []
 }>()
 
 type AuditSnapshot = Record<string, unknown>
@@ -90,6 +95,7 @@ function auditActionTagType(action: AnnouncementAuditLog['action']): TagProps['t
   if (action === 'PUBLISHED') return 'success'
   if (action === 'SYSTEM_PUBLISHED') return 'info'
   if (action === 'SYSTEM_EXPIRED') return 'error'
+  if (action === 'DELETED') return 'error'
   if (action === 'OFFLINE' || action === 'UPDATED') return 'warning'
   if (action === 'ARCHIVED') return 'default'
   return 'info'
@@ -121,6 +127,13 @@ function auditValueLabel(key: string, value: unknown, present = true) {
 const auditDetails = computed(() => props.items.map(item => {
   const before = parseAuditSnapshot(item.before_snapshot)
   const after = parseAuditSnapshot(item.after_snapshot)
+  const beforeDigest = before?.content_sha256
+  const afterDigest = after?.content_sha256
+  const beforeLength = before?.content_length
+  const afterLength = after?.content_length
+  const bodyChanged =
+    (typeof beforeDigest === 'string' && typeof afterDigest === 'string' && beforeDigest !== afterDigest) ||
+    (typeof beforeLength === 'number' && typeof afterLength === 'number' && beforeLength !== afterLength)
   const afterFields = AUDIT_SNAPSHOT_FIELDS
     .filter(field => Boolean(after && Object.prototype.hasOwnProperty.call(after, field.key)))
     .map(field => ({ ...field, value: after?.[field.key] }))
@@ -138,7 +151,7 @@ const auditDetails = computed(() => props.items.map(item => {
       beforeValue: before?.[field.key],
       afterValue: after?.[field.key],
     }))
-  return { item, before, after, afterFields, changes }
+  return { item, before, after, afterFields, changes, bodyChanged }
 }))
 </script>
 
@@ -146,11 +159,12 @@ const auditDetails = computed(() => props.items.map(item => {
   <NModal
     v-model:show="visible"
     preset="card"
-    :title="announcement ? `公告 #${announcement.id} 的审计记录` : '审计记录'"
+    :title="announcementId === null ? '审计记录' : `公告 #${announcementId} 的审计记录`"
     class="audit-modal"
   >
     <NSpin :show="loading">
-      <NEmpty v-if="!loading && auditDetails.length === 0" description="暂无审计记录" />
+      <NAlert v-if="error" type="error">{{ error }}</NAlert>
+      <NEmpty v-else-if="!loading && auditDetails.length === 0" description="暂无审计记录" />
       <div v-else class="audit-list">
         <NCard v-for="detail in auditDetails" :key="detail.item.id" size="small" class="audit-card">
           <div class="audit-heading">
@@ -169,12 +183,13 @@ const auditDetails = computed(() => props.items.map(item => {
 
           <template v-if="detail.after">
             <div class="audit-section-title">{{ detail.before ? '字段变更' : '操作后的公告配置' }}</div>
+            <NText v-if="detail.bodyChanged" strong>正文已修改</NText>
             <NEmpty
-              v-if="detail.changes.length === 0"
+              v-if="!detail.bodyChanged && detail.changes.length === 0"
               description="该操作未改变快照中记录的公告字段"
               size="small"
             />
-            <div v-else class="audit-change-list">
+            <div v-else-if="detail.changes.length > 0" class="audit-change-list">
               <div
                 v-for="change in detail.changes"
                 :key="change.key"
@@ -222,6 +237,18 @@ const auditDetails = computed(() => props.items.map(item => {
           </NCollapse>
         </NCard>
       </div>
+      <div v-if="!error && announcementId !== null" class="audit-pagination">
+        <NText depth="3">共 {{ total }} 条审计记录</NText>
+        <NSpace align="center">
+          <NButton v-if="page > 1" size="small" tertiary @click="emit('latest')">最新页</NButton>
+          <NPagination
+            :page="page"
+            :page-count="Math.max(pageCount, 1)"
+            :page-size="25"
+            @update:page="value => emit('page', value)"
+          />
+        </NSpace>
+      </div>
     </NSpin>
   </NModal>
 </template>
@@ -247,6 +274,7 @@ const auditDetails = computed(() => props.items.map(item => {
 .audit-detail-collapse { margin-top: 10px; }
 .audit-raw-block { display: grid; gap: 6px; }
 .audit-raw-block + .audit-raw-block { margin-top: 12px; }
+.audit-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; }
 
 @media (max-width: 700px) {
   .audit-heading { align-items: stretch; flex-direction: column; }
@@ -254,5 +282,6 @@ const auditDetails = computed(() => props.items.map(item => {
   .audit-change-row .audit-arrow { display: none; }
   .audit-change-row .audit-value-before { grid-column: 2; border-bottom: 1px dashed rgba(0, 0, 0, .08); }
   .audit-change-row .audit-value-after { grid-column: 2; }
+  .audit-pagination { align-items: stretch; flex-direction: column; }
 }
 </style>

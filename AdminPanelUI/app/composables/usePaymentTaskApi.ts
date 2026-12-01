@@ -1,5 +1,8 @@
 import type {
+  MailReviewOutcome,
   PaymentTaskListResponse,
+  PaymentTaskMailReviewHistory,
+  PaymentTaskMailReviewResponse,
   PaymentTaskQuery,
   PaymentTaskResolveResponse,
   PaymentTaskRetryResponse,
@@ -26,8 +29,29 @@ export const usePaymentTaskApi = () => {
   }
 
   function resolve(taskId: number, reason: string): Promise<PaymentTaskResolveResponse> {
-    return post<PaymentTaskResolveResponse>(`/payment-tasks/${taskId}/resolve`, { reason }, { payloadMode: 'query' })
+    const form = new FormData()
+    form.append('reason', reason)
+    return post<PaymentTaskResolveResponse, FormData>(`/payment-tasks/${taskId}/resolve`, form, { payloadMode: 'json' })
   }
 
-  return { list, summary, retry, resolve }
+  function reviewMail(
+    taskId: number,
+    outcome: MailReviewOutcome,
+    reviewVersion: string,
+    verified: boolean,
+    reason: string,
+  ): Promise<PaymentTaskMailReviewResponse> {
+    const form = new FormData()
+    form.append('outcome', outcome)
+    form.append('review_version', reviewVersion)
+    form.append('verified', String(verified))
+    form.append('reason', reason)
+    return post<PaymentTaskMailReviewResponse, FormData>(`/payment-tasks/${taskId}/review-mail`, form, { payloadMode: 'json' })
+  }
+
+  function mailReviewHistory(taskId: number, page: number): Promise<PaymentTaskMailReviewHistory> {
+    return get<PaymentTaskMailReviewHistory>(`/payment-tasks/${taskId}/mail-review-history`, { page })
+  }
+
+  return { list, summary, retry, resolve, reviewMail, mailReviewHistory }
 }

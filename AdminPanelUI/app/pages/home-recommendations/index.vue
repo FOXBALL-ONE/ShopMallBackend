@@ -141,6 +141,11 @@ const homepageCategoryOptions = computed<SelectOption[]>(() => catalogCategories
 const productTypeOptions = computed<SelectOption[]>(() => productTypes.value.filter(item => item.active).map(item => ({ label: `${item.name}（${item.code}）`, value: item.code })))
 const tagOptions = computed<SelectOption[]>(() => tags.value.filter(item => item.active).map(item => ({ label: item.name, value: item.id })))
 
+function unavailableTagOption(value: string | number): SelectOption {
+  const tag = tags.value.find(item => item.id === value)
+  return { label: tag ? `${tag.name}（已停用）` : `标签 #${value}（不可用）`, value, disabled: true }
+}
+
 function errorMessage(error: unknown) {
   if (error && typeof error === 'object') {
     const value = error as { statusCode?: number; statusMessage?: string; message?: string }
@@ -392,7 +397,7 @@ function validateForm() {
     if (section.title.trim().length > 120) return `${label}标题不能超过 120 个字符`
     if (section.desktopColumns < 2 || section.desktopColumns > 6) return `${label}桌面列数必须在 2 到 6 之间`
     if (section.mobileColumns < 1 || section.mobileColumns > 2) return `${label}移动列数必须在 1 到 2 之间`
-    if (section.itemLimit < 1 || section.itemLimit > 24) return `${label}展示数量必须在 1 到 24 之间`
+    if (!Number.isInteger(section.itemLimit) || section.itemLimit < 1 || section.itemLimit > 24) return `${label}展示数量必须为 1 到 24 的整数`
     if (section.groups.length < 1 || section.groups.length > 8) return `${label}商品组数量必须在 1 到 8 之间`
     if (section.displayStyle === 'TABS' && section.groups.length < 2) return `${label}使用页签时至少需要两个商品组`
     if (section.displayStyle !== 'TABS' && section.groups.length !== 1) return `${label}使用网格或轮播时必须且只能配置一个商品组`
@@ -407,14 +412,14 @@ function validateForm() {
       if (groupCodes.has(groupCode)) return `${label}商品组编码“${groupCode}”重复`
       groupCodes.add(groupCode)
       if (section.displayStyle === 'TABS' && !group.title.trim()) return `${groupLabel}在页签模式下必须填写标题`
-      if (group.itemLimit < 1 || group.itemLimit > 24) return `${groupLabel}展示数量必须在 1 到 24 之间`
+      if (!Number.isInteger(group.itemLimit) || group.itemLimit < 1 || group.itemLimit > 24) return `${groupLabel}展示数量必须为 1 到 24 的整数`
       if (code === HERO_CAROUSEL_CODE) {
         if (group.selectionMode !== 'MANUAL') return '首页顶部轮播必须使用人工选品'
         if (group.strategy !== 'EDITOR_PICKS') return '首页顶部轮播必须使用编辑精选策略'
         if (group.fallbackStrategy !== 'NONE') return '首页顶部轮播不能配置自动补位'
         if (group.itemLimit > HERO_CAROUSEL_MAX_ITEMS || group.items.length > HERO_CAROUSEL_MAX_ITEMS) return `首页顶部轮播最多只能配置 ${HERO_CAROUSEL_MAX_ITEMS} 个商品`
       }
-      if (group.minimumStock < 1) return `${groupLabel}最低库存必须大于等于 1`
+      if (!Number.isInteger(group.minimumStock) || group.minimumStock < 1 || group.minimumStock > 2_147_483_647) return `${groupLabel}最低库存必须为 1 到 2147483647 的整数`
       if (group.strategy === 'NEW_ARRIVALS' && (!group.lookbackDays || group.lookbackDays < 1 || group.lookbackDays > 365)) return `${groupLabel}新品回溯天数必须在 1 到 365 之间`
       if (group.selectionMode === 'MANUAL' && group.items.length === 0) return `${groupLabel}使用人工选品时至少选择一个商品`
       const productIds = new Set<number>()
@@ -646,7 +651,7 @@ onMounted(() => { void loadPlans(); void loadMetadata(); void searchProducts('')
                 <NButton quaternary circle size="small" type="error" @click="removeSection(sectionIndex)"><template #icon><Trash2 :size="15" /></template></NButton>
               </NSpace></template>
               <NCard size="small" embedded class="section-card" :class="{ 'hero-section-card': isHeroSection(section) }">
-                <NAlert v-if="isHeroSection(section)" type="warning" :bordered="false" class="hero-section-alert">按人工商品列表顺序轮播，使用每个商品的第一张图片；客户点击轮播图、标题或按钮后会进入对应商品详情页。最多配置 {{ HERO_CAROUSEL_MAX_ITEMS }} 个商品。</NAlert>
+                <NAlert v-if="isHeroSection(section)" type="warning" :bordered="false" class="hero-section-alert">按人工商品列表顺序轮播。每个展示商品须有可用图片和满足库存要求的可售规格。最多配置 {{ HERO_CAROUSEL_MAX_ITEMS }} 个商品。</NAlert>
                 <NGrid cols="1 m:2" responsive="screen" :x-gap="16">
                   <NFormItemGi label="楼层编码">
                     <div class="field-with-hint">
@@ -660,7 +665,12 @@ onMounted(() => { void loadPlans(); void loadMetadata(); void searchProducts('')
                   <NFormItemGi span="2" label="副标题"><NInput v-model:value="section.subtitle" maxlength="255" /></NFormItemGi>
                   <NFormItemGi label="桌面端列数"><NInputNumber v-model:value="section.desktopColumns" :min="2" :max="6" /></NFormItemGi>
                   <NFormItemGi label="移动端列数"><NInputNumber v-model:value="section.mobileColumns" :min="1" :max="2" /></NFormItemGi>
-                  <NFormItemGi label="楼层展示上限"><NInputNumber v-model:value="section.itemLimit" :min="1" :max="isHeroSection(section) ? HERO_CAROUSEL_MAX_ITEMS : 24" /></NFormItemGi>
+                  <NFormItemGi label="楼层展示上限">
+                    <div class="field-with-hint">
+                      <NInputNumber v-model:value="section.itemLimit" :min="1" :max="isHeroSection(section) ? HERO_CAROUSEL_MAX_ITEMS : 24" />
+                      <small class="field-hint">填写 1 到 {{ isHeroSection(section) ? HERO_CAROUSEL_MAX_ITEMS : 24 }} 的整数。</small>
+                    </div>
+                  </NFormItemGi>
                   <NFormItemGi label="空楼层自动隐藏"><NSwitch v-model:value="section.hideWhenEmpty" /></NFormItemGi>
                   <NFormItemGi label="链接文案"><NInput v-model:value="section.linkLabel" maxlength="40" placeholder="查看全部" /></NFormItemGi>
                   <NFormItemGi label="跳转链接"><NInput v-model:value="section.linkUrl" maxlength="500" placeholder="/collections/shop 或 https://..." /></NFormItemGi>
@@ -686,11 +696,21 @@ onMounted(() => { void loadPlans(); void loadMetadata(); void searchProducts('')
                     <NFormItemGi label="页签标题"><NInput v-model:value="group.title" maxlength="80" :placeholder="section.displayStyle === 'TABS' ? '必填' : '可选'" /></NFormItemGi>
                     <NFormItemGi label="选品方式"><NSelect v-model:value="group.selectionMode" :options="HOME_RECOMMENDATION_SELECTION_MODE_OPTIONS" :disabled="isHeroSection(section)" /></NFormItemGi>
                     <NFormItemGi label="自动策略"><NSelect v-model:value="group.strategy" :options="HOME_RECOMMENDATION_STRATEGY_OPTIONS" :disabled="isHeroSection(section)" /></NFormItemGi>
-                    <NFormItemGi label="商品数量"><NInputNumber v-model:value="group.itemLimit" :min="1" :max="isHeroSection(section) ? HERO_CAROUSEL_MAX_ITEMS : 24" /></NFormItemGi>
-                    <NFormItemGi label="最低可售库存"><NInputNumber v-model:value="group.minimumStock" :min="1" /></NFormItemGi>
+                    <NFormItemGi label="商品数量">
+                      <div class="field-with-hint">
+                        <NInputNumber v-model:value="group.itemLimit" :min="1" :max="isHeroSection(section) ? HERO_CAROUSEL_MAX_ITEMS : 24" />
+                        <small class="field-hint">填写 1 到 {{ isHeroSection(section) ? HERO_CAROUSEL_MAX_ITEMS : 24 }} 的整数。</small>
+                      </div>
+                    </NFormItemGi>
+                    <NFormItemGi label="最低可售库存">
+                      <div class="field-with-hint">
+                        <NInputNumber v-model:value="group.minimumStock" :min="1" :max="2_147_483_647" />
+                        <small class="field-hint">填写 1 到 2147483647 的整数。</small>
+                      </div>
+                    </NFormItemGi>
                     <NFormItemGi label="分类过滤"><NSelect v-model:value="group.categoryId" clearable filterable :options="categoryOptions" placeholder="不限分类" :disabled="isHeroSection(section)" /></NFormItemGi>
                     <NFormItemGi label="商品类型过滤"><NSelect v-model:value="group.productType" clearable filterable :options="productTypeOptions" placeholder="不限类型" :disabled="isHeroSection(section)" /></NFormItemGi>
-                    <NFormItemGi label="标签过滤"><NSelect v-model:value="group.tagId" clearable filterable :options="tagOptions" placeholder="不限标签" :disabled="isHeroSection(section)" /></NFormItemGi>
+                    <NFormItemGi label="标签过滤"><NSelect v-model:value="group.tagId" clearable filterable :options="tagOptions" :fallback-option="unavailableTagOption" placeholder="不限标签" :disabled="isHeroSection(section)" /></NFormItemGi>
                     <NFormItemGi v-if="group.strategy === 'NEW_ARRIVALS'" label="新品回溯天数"><NInputNumber v-model:value="group.lookbackDays" :min="1" :max="365" /></NFormItemGi>
                     <NFormItemGi label="不足时补位"><NSelect v-model:value="group.fallbackStrategy" :options="HOME_RECOMMENDATION_FALLBACK_OPTIONS" :disabled="isHeroSection(section)" /></NFormItemGi>
                   </NGrid>

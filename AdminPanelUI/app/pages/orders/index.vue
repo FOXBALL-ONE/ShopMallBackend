@@ -1010,6 +1010,7 @@ const columns: DataTableColumns<OrderListItem> = [
 onMounted(async () => {
   const orderNo = typeof route.query.order_no === 'string' ? route.query.order_no : ''
   if (orderNo) filters.orderNo = orderNo
+  filters.fulfillmentPending = route.query.fulfillment_pending === 'true'
   await loadOrders()
   const order = orders.value.find(item => item.order_no === orderNo)
   if (order) await openDetail(order)

@@ -25,8 +25,8 @@ export interface SystemStatusSnapshot {
     live_threads: number
     peak_threads: number
     daemon_threads: number
-    gc_collection_count: number
-    gc_collection_time_ms: number
+    gc_collection_count: number | null
+    gc_collection_time_ms: number | null
   }
   http: {
     request_count: number

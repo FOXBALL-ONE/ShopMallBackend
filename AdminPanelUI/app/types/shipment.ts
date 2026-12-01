@@ -101,6 +101,7 @@ export interface ShipmentRecovery {
     task_status: string | null;
     last_error_code: string | null;
     task_type: string | null;
+    mail_review_task_ids?: number[];
 }
 
 export interface ShipmentRecoveryPayload {

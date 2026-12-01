@@ -64,9 +64,39 @@ function fixture({ account = defaultAccount, write }) {
   }
   const userApi = load('composables/useUserApi.ts').useUserApi()
   const ui = scope.run(() => load('pages/users/index.vue',
-    'openEdit, startSupportAction, submitSupportAction, supportActions, supportAction, supportReason, supportReasonError, supportNotice, supportRefreshing, supportNeedsRefresh, editingUser, form, filters, searchUsers, users, supportProfile').exposed)
+    'openCreate, openEdit, startSupportAction, submitSupportAction, supportActions, supportAction, supportReason, supportReasonError, supportNotice, supportRefreshing, supportNeedsRefresh, editingUser, form, formRules, filters, searchUsers, users, supportProfile').exposed)
   return { ui, calls, notices, store, close: () => scope.stop() }
 }
+
+test('the create drawer displays the initial password length below the input before validation', t => {
+  const { ui, close } = fixture({})
+  t.after(close)
+  ui.openCreate()
+  const length = ui.formRules.value.password.find(rule => rule.min !== undefined)
+  const source = readFileSync(new URL('pages/users/index.vue', root), 'utf8')
+  const field = source.match(/<NFormItemGi\b[^>]*path="password"[^>]*>([\s\S]*?)<\/NFormItemGi>/)?.[1]
+  assert.ok(field)
+  assert.match(field, /aria-describedby': 'initial-password-hint'/)
+  assert.ok(field.indexOf('v-model:value="form.password"') < field.indexOf('<small'))
+  const hint = field.match(/<small id="initial-password-hint" class="field-hint">([^<]+)<\/small>/)?.[1]
+  assert.equal(hint, `密码长度为 ${length.min} 到 ${length.max} 个字符。`)
+  assert.deepEqual([length.min, length.max], [8, 72])
+})
+
+test('username validation permits an unchanged legacy name and rejects new names with an at sign', async t => {
+  const account = { ...defaultAccount, username: 'customer@legacy' }
+  const { ui, close } = fixture({ account })
+  t.after(close)
+  const validateUsername = value => ui.formRules.value.username.at(-1).validator({}, value)
+
+  ui.openCreate()
+  assert.equal(validateUsername(account.username), false)
+  assert.equal(validateUsername('customer'), true)
+  await ui.openEdit(account)
+  assert.equal(validateUsername(account.username), true)
+  assert.equal(validateUsername('renamed@legacy'), false)
+  assert.equal(validateUsername('renamed'), true)
+})
 
 test('role grant validates optional reason, reconciles a conflict, refreshes the row and displays persisted audit', async t => {
   let writes = 0

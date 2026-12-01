@@ -6,7 +6,10 @@ export interface DashboardSummary {
         delivered: number;
         completed: number;
         cancelled: number;
+        refunding: number;
+        refunded: number;
     };
+    fulfillment_pending_orders: number;
     shipments: {
         label_pending: number;
         label_created: number;

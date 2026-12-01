@@ -285,6 +285,23 @@ test('form save uses its original ID/version and retains disabled product and SK
   assert.deepEqual(plain(saved.input.variants[0].attributes), [{ code: 'old_sku', value: ' 1.2300 ' }])
 })
 
+test('unchanged existing SKU specs may keep missing later-required attributes, while new specs stay strict', async t => {
+  const form = drawer({
+    props: { product: product() },
+    api: {
+      getProductTypeDefinitions: async () => [definition({
+        code: 'finish', name: '表面处理', scope: 'VARIANT', required: true,
+      })],
+    },
+  })
+  t.after(form.stop)
+  await tick()
+
+  assert.equal(form.validateDynamicFields(), null)
+  form.model.variants[0].color = 'blue'
+  assert.match(form.validateDynamicFields(), /表面处理/)
+})
+
 test('an inventory version conflict keeps the draft and updates the baseline without overwriting remote edits', async t => {
   const attempts = []
   const form = drawer({

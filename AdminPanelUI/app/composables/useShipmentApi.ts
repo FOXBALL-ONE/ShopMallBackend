@@ -38,6 +38,10 @@ export const useShipmentApi = () => {
         if (typeof result?.retryable !== "boolean"
             || [result.task_status, result.last_error_code, result.task_type].some(value => (
                 value != null && typeof value !== "string"
+            ))
+            || (result.mail_review_task_ids !== undefined && (
+                !Array.isArray(result.mail_review_task_ids)
+                || result.mail_review_task_ids.some(id => !Number.isSafeInteger(id) || id <= 0)
             ))) {
             throw new Error("服务器返回的物流任务状态不完整");
         }

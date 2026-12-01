@@ -1,22 +1,16 @@
 export type LogLevel = 'TRACE' | 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'OFF'
 export type LoggingSettingsSource = 'DEFAULT' | 'REDIS'
-export type RuntimeLoggingStatus = 'UP' | 'DEGRADED'
+export type RuntimeLoggingStatus = 'UNKNOWN' | 'UP' | 'DEGRADED'
 
 export interface LoggerOverride {
   logger_name: string
   level: LogLevel
 }
 
-export interface LoggingSettings {
-  root_level: LogLevel
-  logger_overrides: LoggerOverride[]
-  output_template: string
-  version: number
-  source: LoggingSettingsSource
-  updated_at: string | null
-  updated_by: number | null
+export interface LoggingRuntime {
   effective_version: number
   runtime_status: RuntimeLoggingStatus
+  runtime_error?: string | null
   instance_id: string
   storage_path: string
   time_zone: string
@@ -27,11 +21,24 @@ export interface LoggingSettings {
   last_file_error: string | null
 }
 
+export interface LoggingSettings extends LoggingRuntime {
+  root_level: LogLevel
+  logger_overrides: LoggerOverride[]
+  output_template: string
+  version: number
+  source: LoggingSettingsSource
+  updated_at: string | null
+  updated_by: number | null
+  saved_settings_active?: boolean
+  settings_id: string
+}
+
 export interface LoggingSettingsUpdate {
   root_level: LogLevel
   logger_overrides: LoggerOverride[]
   output_template: string
   expected_version: number
+  expected_settings_id: string
 }
 
 export interface LoggingTemplatePreview {
@@ -68,6 +75,7 @@ export interface LogDateSummary {
 }
 
 export interface HistoryDatesResponse {
+  history_source?: string
   dates: LogDateSummary[]
 }
 
@@ -82,8 +90,16 @@ export interface HistoricalLogFile {
 }
 
 export interface HistoryFilesResponse {
+  history_source?: string
   files: HistoricalLogFile[]
+  applied_after_file?: string | null
   next_cursor: number | null
+  next_after_file?: string | null
+}
+
+export interface HistoryFilesCursor {
+  offset: number
+  afterFile: string
 }
 
 export interface HistoryLogLine {
@@ -93,10 +109,12 @@ export interface HistoryLogLine {
 }
 
 export interface HistoryContentResponse {
+  history_source?: string
   filename: string
   file_size_bytes: number
   active: boolean
   lines: HistoryLogLine[]
   next_offset: number
   eof: boolean
+  truncated_tail?: boolean
 }
