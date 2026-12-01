@@ -1,4 +1,17 @@
 export default defineI18nLocale(() => ({
+  storeAvailability: {
+    about: { title: 'About Pelissa', description: 'The brand story is currently unavailable.' },
+    careers: { title: 'Careers', description: 'Job listings are currently unavailable here.' },
+    stores: { title: 'Store locations', description: 'The store directory is currently unavailable.' },
+    sizes: { title: 'Size guide', description: 'A size chart is currently unavailable. For help choosing a size, contact support.' },
+    journal: { title: 'Journal', description: 'Journal articles are currently unavailable.' },
+    article: { title: 'Journal article', description: 'This article is currently unavailable.' },
+    gifts: { title: 'Gift cards', description: 'Gift cards are currently unavailable for purchase.' },
+    loyalty: { title: 'Loyalty program', description: 'Points balances and reward redemption are currently unavailable.' },
+    newsletter: { title: 'Newsletter', description: 'You can manage marketing email consent in your account profile.' },
+    status: { title: 'Service status', description: 'Live service status is unavailable. See the latest store announcements.' },
+    returns: { title: 'Returns and exchanges', description: 'Open the order to contact support for a return or exchange.' },
+  },
   header: {
     notices: 'Notices',
     help: 'Help',
@@ -6,6 +19,8 @@ export default defineI18nLocale(() => ({
     home: 'Pelissa home',
     searchProducts: 'Search products',
     account: 'My account',
+    wishlist: 'Wishlist',
+    wishlistStorageError: 'Your browser could not save this wishlist change.',
     cart: 'Shopping cart',
     mainNavigation: 'Main navigation',
     searchPlaceholder: 'Search lace, swim, lounge...',

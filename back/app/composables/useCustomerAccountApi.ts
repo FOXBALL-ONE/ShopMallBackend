@@ -20,8 +20,6 @@ import type {
   CustomerProfileUpdateInput,
   CustomerProfileUpdateResponse,
   CustomerQuoteInput,
-  CustomerReturnExchangeInput,
-  CustomerReturnExchangeResponse,
   CustomerShipment,
   CustomerShipmentsResponse
 } from '~/types/customer-account'
@@ -126,9 +124,12 @@ export function useCustomerAccountApi() {
       return http.put<CustomerCart, { quantity: number }>(`/cart/items/${itemId}`, { quantity })
     },
 
-    removeCartItem(itemId: number, expectedQuantity?: number) {
-      return http.delete<CustomerCart>(`/cart/items/${itemId}`,
-        expectedQuantity === undefined ? undefined : { expected_quantity: expectedQuantity })
+    removeCartItem(itemId: number, ...[expectedQuantity, expectedUpdatedAt]: [] | [quantity: number, updatedAt: string]) {
+      const query = expectedQuantity === undefined ? undefined : {
+        expected_quantity: expectedQuantity,
+        expected_updated_at: expectedUpdatedAt,
+      }
+      return http.delete<CustomerCart>(`/cart/items/${itemId}`, query)
     },
 
     clearCart() {
@@ -230,18 +231,6 @@ export function useCustomerAccountApi() {
     trackShipment(carrier: string, trackingNo: string) {
       return http.get<CustomerShipment>(
         `/logistics/track/${encodeURIComponent(carrier)}/${encodeURIComponent(trackingNo)}`
-      )
-    },
-
-    postReturnExchangeRequest(
-      orderNo: string,
-      input: CustomerReturnExchangeInput,
-      idempotencyKey: string
-    ) {
-      return http.post<CustomerReturnExchangeResponse, CustomerReturnExchangeInput>(
-        `/orders/${encodeURIComponent(orderNo)}/return-exchange-requests`,
-        input,
-        { headers: { 'Idempotency-Key': idempotencyKey }, businessErrorStatuses: [403, 422] }
       )
     }
   }

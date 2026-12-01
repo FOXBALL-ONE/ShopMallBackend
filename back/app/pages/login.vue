@@ -13,6 +13,8 @@ const router = useRouter()
 const toast = useToast()
 const authApi = useCustomerAuthApi()
 const session = useCustomerSession()
+const { t } = useStorefrontI18n()
+useHead(() => ({ title: t('auth.seo.loginTitle') }))
 
 const loginForm = reactive({ identifier: '', password: '' })
 const showPassword = ref(false)
@@ -28,7 +30,7 @@ const redirectTarget = computed(() => {
     : '/account'
 })
 
-function requestMessage(error: unknown, fallback = 'Please check your details and try again.') {
+function requestMessage(error: unknown, fallback: string) {
   const value = error as RequestError | null | undefined
   return value?.data?.message ?? value?.response?._data?.message ?? value?.statusMessage ?? value?.message ?? fallback
 }
@@ -37,7 +39,7 @@ async function submitLogin() {
   formError.value = ''
   const identifier = loginForm.identifier.trim()
   if (!identifier || !loginForm.password) {
-    formError.value = 'Enter your email or username and password.'
+    formError.value = t('auth.login.required')
     return
   }
 
@@ -47,14 +49,14 @@ async function submitLogin() {
     loginForm.password = ''
     const displayName = response.user_info.first_name.trim() || response.user_info.username
     toast.add({
-      title: `Welcome back, ${displayName}`,
-      description: 'Your session is ready.',
+      title: t('auth.login.welcome', { name: displayName }),
+      description: t('auth.login.ready'),
       color: 'success'
     })
     await router.replace(redirectTarget.value)
   } catch (error: unknown) {
-    formError.value = requestMessage(error, 'Sign in is unavailable. Please try again.')
-    toast.add({ title: 'Sign in failed', description: formError.value, color: 'error' })
+    formError.value = requestMessage(error, t('auth.login.failed'))
+    toast.add({ title: t('auth.login.failed'), description: formError.value, color: 'error' })
   } finally {
     isSubmitting.value = false
   }
@@ -62,29 +64,27 @@ async function submitLogin() {
 </script>
 
 <template>
-  <main class="auth-page" aria-busy="isSubmitting">
+  <main class="auth-page" :aria-busy="isSubmitting">
     <StoreHeader />
     <section class="auth-shell store-container">
-      <aside class="editorial-panel" aria-label="Account entrance">
-        <p class="editorial-index">01 / Identity</p>
-        <h1>Return to your<br><em>personal edit</em></h1>
-        <p class="editorial-copy">
-          Access fittings, delivery updates and saved preferences across a considered wardrobe.
-        </p>
+      <aside class="editorial-panel" :aria-label="t('auth.navigation.signInLabel')">
+        <p class="editorial-index">{{ t('auth.login.eyebrow') }}</p>
+        <h1>{{ t('auth.story.loginTitleStart') }}<br><em>{{ t('auth.story.loginTitleEmphasis') }}</em></h1>
+        <p class="editorial-copy">{{ t('auth.story.loginCopy') }}</p>
         <div class="editorial-marks" aria-hidden="true">
-          <span>Quiet tailoring</span>
-          <span>Private account</span>
+          <span>{{ t('auth.story.editTitle') }}</span>
+          <span>{{ t('auth.navigation.secureAccount') }}</span>
         </div>
       </aside>
 
       <section class="form-panel" aria-labelledby="login-heading">
-        <p class="form-index">Sign in</p>
-        <h2 id="login-heading">Your account, without noise</h2>
-        <p class="form-copy">Use your registered email address or username.</p>
+        <p class="form-index">{{ t('auth.mode.signIn') }}</p>
+        <h2 id="login-heading">{{ t('auth.login.titleStart') }} {{ t('auth.login.titleEmphasis') }}</h2>
+        <p class="form-copy">{{ t('auth.login.intro') }}</p>
 
         <div v-if="isAuthenticated" class="status-note" role="status">
           <UIcon name="i-lucide-circle-check-big" />
-          <span>You are already signed in. Continuing may switch the current session.</span>
+          <span>{{ t('auth.login.alreadySignedIn') }}</span>
         </div>
 
         <div v-if="formError" class="status-note status-error" role="alert">
@@ -94,7 +94,7 @@ async function submitLogin() {
 
         <form class="auth-form" novalidate @submit.prevent="submitLogin">
           <label for="login-identifier">
-            <span>Email or username</span>
+            <span>{{ t('auth.login.identifier') }}</span>
             <div class="input-shell">
               <UIcon name="i-lucide-user-round" />
               <input
@@ -111,7 +111,7 @@ async function submitLogin() {
           </label>
 
           <label for="login-password">
-            <span class="label-row">Password <NuxtLink to="/forgot-password">Forgot password</NuxtLink></span>
+            <span class="label-row">{{ t('auth.login.password') }} <NuxtLink to="/forgot-password">{{ t('auth.login.forgotPassword') }}</NuxtLink></span>
             <div class="input-shell">
               <UIcon name="i-lucide-lock-keyhole" />
               <input
@@ -126,19 +126,19 @@ async function submitLogin() {
               >
               <button type="button" class="ghost-action" :aria-pressed="showPassword" @click="showPassword = !showPassword">
                 <UIcon :name="showPassword ? 'i-lucide-eye-off' : 'i-lucide-eye'" />
-                <span>{{ showPassword ? 'Hide' : 'Show' }}</span>
+                <span>{{ t(showPassword ? 'auth.password.hide' : 'auth.password.show') }}</span>
               </button>
             </div>
           </label>
 
           <button class="primary-action" type="submit" :disabled="isSubmitting">
             <span v-if="isSubmitting" class="loading-ring" aria-hidden="true" />
-            {{ isSubmitting ? 'Signing in…' : 'Sign in' }}
+            {{ t(isSubmitting ? 'auth.login.submitting' : 'auth.login.submit') }}
             <UIcon v-if="!isSubmitting" name="i-lucide-arrow-up-right" />
           </button>
         </form>
 
-        <p class="form-switch">New to the house? <NuxtLink to="/register">Create an account</NuxtLink></p>
+        <p class="form-switch">{{ t('auth.login.newMember') }} <NuxtLink to="/register">{{ t('auth.login.createAccount') }}</NuxtLink></p>
       </section>
     </section>
     <StoreFooter />

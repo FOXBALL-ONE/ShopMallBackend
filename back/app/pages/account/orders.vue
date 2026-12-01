@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CustomerOrder, CustomerProfile } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
-import { customerCanPayOrder, customerOrderDisplayStatus, customerStatusTone, orderItemCount, parseProductSnapshot } from '~/utils/customer-display'
+import { customerCanPayOrder, customerOrderPaymentLabelKey, customerStatusTone, orderItemCount, parseProductSnapshot } from '~/utils/customer-display'
 import { customerOrderFilters, customerOrderFulfillmentStatus } from '~/utils/customer-order'
 
 definePageMeta({ middleware: ['customer-auth'] })
@@ -12,7 +12,7 @@ type OrderFilter = keyof typeof customerOrderFilters
 const api = useCustomerAccountApi()
 const session = useCustomerSession()
 const toast = useToast()
-const { formatDate, formatMoney, orderStatusLabel } = useStorefrontI18n()
+const { formatDate, formatMoney, orderStatusLabel, t } = useStorefrontI18n()
 
 useHead(() => ({
   title: 'Orders · Atelier',
@@ -20,6 +20,15 @@ useHead(() => ({
 }))
 
 const filterOptions = Object.keys(customerOrderFilters) as OrderFilter[]
+const filterLabels: Record<OrderFilter, string> = {
+  all: 'All',
+  open: 'Open',
+  shipped: 'Shipped',
+  delivered: 'Delivered',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+  refunds: 'Refunds'
+}
 const profile = ref<CustomerProfile | null>(null)
 const orders = ref<CustomerOrder[]>([])
 const activeFilter = ref<OrderFilter>('all')
@@ -144,7 +153,7 @@ onBeforeUnmount(() => { disposed = true; loadVersion += 1 })
       <nav class="order-filters" aria-label="Order filters">
         <button v-for="filter in filterOptions" :key="filter" type="button" :class="{ active: activeFilter === filter }"
                 :aria-pressed="activeFilter === filter" @click="changeFilter(filter)">
-          {{ filter === 'all' ? 'All' : filter === 'pending' ? 'Pending payment' : filter === 'inProgress' ? 'In progress' : filter === 'delivered' ? 'Delivered' : filter === 'closed' ? 'Closed' : filter }}
+          {{ filterLabels[filter] }}
         </button>
       </nav>
 
@@ -159,7 +168,7 @@ onBeforeUnmount(() => { disposed = true; loadVersion += 1 })
           <header>
             <div><small>Order {{ order.order_no }}</small><h2>{{ formatDate(order.created_at) }}</h2></div>
             <span class="status-pill" :class="`tone-${customerStatusTone(customerOrderFulfillmentStatus(order))}`">
-              {{ orderStatusLabel(customerOrderFulfillmentStatus(order)) }}
+              {{ customerOrderFulfillmentStatus(order) === 'UNSHIPPED' ? t('orderFulfillment.unshipped') : orderStatusLabel(customerOrderFulfillmentStatus(order)) }}
             </span>
           </header>
           <div class="order-body">
@@ -168,7 +177,7 @@ onBeforeUnmount(() => { disposed = true; loadVersion += 1 })
             <div class="order-copy">
               <strong>{{ orderPreview(order).name }}</strong>
               <p>{{ orderItemCount(order.items) }} pieces · {{ order.shipping_address.city }}, {{ order.shipping_address.country }}</p>
-              <span>{{ orderStatusLabel(customerOrderDisplayStatus(order)) }}</span>
+              <span>{{ t(customerOrderPaymentLabelKey(order)) }}</span>
             </div>
             <div class="order-meta">
               <strong>{{ formatMoney(order.total_amount, order.currency) }}</strong>

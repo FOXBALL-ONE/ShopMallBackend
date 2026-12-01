@@ -52,7 +52,7 @@ async function submitReset() {
     form.confirmPassword = ''
     toast.add({
       title: 'Password updated',
-      description: response.sessions_revoked ? 'All previous sessions were revoked.' : 'You can now sign in with the new password.',
+      description: response.data.sessions_revoked ? 'All previous sessions were revoked.' : 'You can now sign in with the new password.',
       color: 'success'
     })
     await router.replace('/login')
@@ -68,7 +68,7 @@ onMounted(readToken)
 </script>
 
 <template>
-  <main class="reset-page" aria-busy="isSubmitting">
+  <main class="reset-page" :aria-busy="isSubmitting">
     <StoreHeader />
     <section class="store-container reset-shell">
       <article class="reset-panel">

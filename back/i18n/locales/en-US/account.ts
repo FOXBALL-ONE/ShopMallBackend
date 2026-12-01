@@ -469,6 +469,8 @@ export default defineI18nLocale(() => ({
     status: { ALL: 'All requests', OPEN: 'Open', IN_PROGRESS: 'In progress', RESOLVED: 'Resolved', CLOSED: 'Closed' },
     results: '{count} request on this page | {count} requests on this page',
     errors: {
+      expiredCreate: 'Check your support request list for the previous submission. Submit again only if you need to create a new request.',
+      expiredReply: 'Check the conversation for your previous reply. Submit again only if you need to send a new reply.',
       account: 'We could not confirm your account access.',
       preselect: 'We could not preselect this order. Choose another order below.',
       load: 'We could not load your support requests.',
@@ -506,6 +508,8 @@ export default defineI18nLocale(() => ({
       requestClosedCopy: 'Thanks for letting us know this has been resolved.',
       requestNotClosed: 'Request not closed',
     },
+    confirmExpiredCreate: 'Have you checked your support requests and confirmed you need to create a new request?',
+    confirmExpiredReply: 'Have you checked the conversation and confirmed you need to send a new reply?',
     closeConfirm: 'Close this support request? You will no longer be able to reply from your account.',
     refresh: 'Refresh',
     refreshing: 'Refreshing…',

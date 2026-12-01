@@ -37,6 +37,7 @@ export default defineI18nLocale(() => ({
       createAccount: '创建账户',
     },
     login: {
+      alreadySignedIn: '你已登录。继续登录可能会切换当前账户。',
       eyebrow: '欢迎回来',
       titleStart: '你的专属空间，',
       titleEmphasis: '一直在等你。',
@@ -117,6 +118,19 @@ export default defineI18nLocale(() => ({
         good: '良好',
         strong: '较强',
       },
+    },
+    security: {
+      title: '账户安全',
+      eyebrow: '账户保护',
+      instructions: '请输入当前密码和六位邮箱验证码。新密码长度为 8 至 72 个字符。',
+      currentPassword: '当前密码',
+      change: '修改密码',
+      changed: '密码已修改',
+      signInAgain: '请使用新密码重新登录。',
+      unconfirmed: '未能确认密码修改结果。',
+      failed: '修改密码失败。',
+      twoStep: '两步验证',
+      twoStepUnavailable: '目前暂不支持设置两步登录验证。',
     },
     password: {
       show: '显示密码',

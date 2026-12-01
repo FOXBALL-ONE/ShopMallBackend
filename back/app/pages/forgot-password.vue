@@ -38,7 +38,7 @@ async function submitRequest() {
 </script>
 
 <template>
-  <main class="recovery-page" aria-busy="isSubmitting">
+  <main class="recovery-page" :aria-busy="isSubmitting">
     <StoreHeader />
     <section class="store-container recovery-shell">
       <div class="recovery-panel">

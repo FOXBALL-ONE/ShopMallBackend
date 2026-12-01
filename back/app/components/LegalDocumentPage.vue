@@ -11,15 +11,24 @@ const props = defineProps<{
 
 const { t, tm } = useI18n()
 const prefix = computed(() => `legal.${props.document}`)
-const sections = computed(() => tm(`${prefix.value}.sections`) as unknown as LegalSection[])
+const sections = computed(() => {
+  const key = `${prefix.value}.sections`
+  const items = tm(key) as unknown as LegalSection[]
+  return items.map((item, index) => ({
+    title: t(`${key}[${index}].title`),
+    paragraphs: item.paragraphs?.map((_, i) => t(`${key}[${index}].paragraphs[${i}]`)),
+    bullets: item.bullets?.map((_, i) => t(`${key}[${index}].bullets[${i}]`)),
+  }))
+})
 const activeSection = ref(1)
 
-let sectionObserver: IntersectionObserver | undefined
+const legalCopy = ref<HTMLElement | null>(null)
 
-onMounted(() => {
-  const sectionElements = Array.from(document.querySelectorAll<HTMLElement>('.legal-section[id]'))
+watch([legalCopy, sections], ([article], _previous, onCleanup) => {
+  if (!article || typeof IntersectionObserver === 'undefined') return
+  const sectionElements = article.querySelectorAll<HTMLElement>('.legal-section[id]')
 
-  sectionObserver = new IntersectionObserver(
+  const sectionObserver = new IntersectionObserver(
     entries => {
       const visibleEntries = entries.filter(entry => entry.isIntersecting)
       if (!visibleEntries.length) return
@@ -34,10 +43,9 @@ onMounted(() => {
     { rootMargin: '-18% 0px -68% 0px', threshold: 0 },
   )
 
-  sectionElements.forEach(section => sectionObserver?.observe(section))
-})
-
-onBeforeUnmount(() => sectionObserver?.disconnect())
+  sectionElements.forEach(section => sectionObserver.observe(section))
+  onCleanup(() => sectionObserver.disconnect())
+}, { flush: 'post' })
 
 useHead(() => ({
   title: t(`${prefix.value}.seoTitle`),
@@ -81,7 +89,7 @@ useHead(() => ({
         </ol>
       </aside>
 
-      <article class="legal-copy">
+      <article ref="legalCopy" class="legal-copy">
         <p class="legal-notice">
           <UIcon name="i-lucide-info" aria-hidden="true" />
           <span>{{ t(`${prefix}.notice`) }}</span>

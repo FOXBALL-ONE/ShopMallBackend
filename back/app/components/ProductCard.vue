@@ -13,7 +13,9 @@ const props = withDefaults(defineProps<{
 })
 
 const { formatMoney, t } = useStorefrontI18n()
-const isFavorite = ref(false)
+const toast = useToast()
+const wishlist = useCustomerWishlist()
+const isFavorite = computed(() => wishlist.contains(props.product.id))
 const videoRef = ref<HTMLVideoElement | null>(null)
 const videoPlaybackFailed = ref(false)
 const images = computed(() => catalogImages(props.product))
@@ -42,6 +44,15 @@ function pauseHoverVideo() {
 function handleVideoError() {
   videoPlaybackFailed.value = true
   videoRef.value?.pause()
+}
+
+function toggleFavorite() {
+  try {
+    if (isFavorite.value) wishlist.remove(props.product.id)
+    else wishlist.add(props.product.id)
+  } catch {
+    toast.add({ title: t('header.wishlistStorageError'), color: 'error' })
+  }
 }
 </script>
 
@@ -90,9 +101,11 @@ function handleVideoError() {
         :class="{ active: isFavorite }"
         type="button"
         :aria-label="t(isFavorite ? 'productCard.removeFavorite' : 'productCard.addFavorite', { name: product.name })"
-        @click="isFavorite = !isFavorite"
+        :aria-pressed="isFavorite"
+        :disabled="wishlist.status.value === 'loading'"
+        @click="toggleFavorite"
       >
-        <UIcon :name="isFavorite ? 'i-lucide-heart' : 'i-lucide-heart'" />
+        <UIcon name="i-lucide-heart" />
       </button>
     </div>
 

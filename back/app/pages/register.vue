@@ -33,6 +33,8 @@ const formError = ref('')
 let cooldownTimer: ReturnType<typeof setInterval> | null = null
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const maxEmailLength = 100
+const emailLengthError = 'Email address may contain at most 100 characters.'
 const codeButtonLabel = computed(() => {
   if (isSendingCode.value) return 'Sending…'
   if (codeCooldown.value > 0) return `Resend in ${codeCooldown.value}s`
@@ -59,6 +61,10 @@ function startCooldown() {
 async function sendVerificationCode() {
   const email = form.email.trim()
   formError.value = ''
+  if (email.length > maxEmailLength) {
+    formError.value = emailLengthError
+    return
+  }
   if (!emailPattern.test(email)) {
     formError.value = 'Enter a valid email address before requesting a code.'
     return
@@ -82,7 +88,9 @@ async function sendVerificationCode() {
 function validate() {
   const email = form.email.trim()
   const username = form.username.trim()
+  if (email.length > maxEmailLength) return emailLengthError
   if (!emailPattern.test(email)) return 'Enter a valid email address.'
+  if (username.includes('@')) return 'Username cannot contain the @ character.'
   if (username.length < 3 || username.length > 50) return 'Username must contain 3 to 50 characters.'
   if (form.password.length < 8 || form.password.length > 72) return 'Password must contain 8 to 72 characters.'
   if (form.password !== form.confirmPassword) return 'The confirmation password does not match.'
@@ -98,7 +106,7 @@ async function submitRegistration() {
 
   isSubmitting.value = true
   try {
-    await authApi.registerAccount({
+    const registered = await authApi.registerAccount({
       email: form.email.trim(),
       username: form.username.trim(),
       password: form.password,
@@ -107,7 +115,7 @@ async function submitRegistration() {
       lastName: form.lastName.trim() || undefined,
       marketingConsent: form.marketingConsent
     })
-    const session = await authApi.login(form.username.trim(), form.password)
+    const session = await authApi.login(registered.email, form.password)
     form.password = ''
     form.confirmPassword = ''
     const displayName = session.user_info.first_name.trim() || session.user_info.username
@@ -127,7 +135,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="register-page" aria-busy="isSubmitting || isSendingCode">
+  <main class="register-page" :aria-busy="isSubmitting || isSendingCode">
     <StoreHeader />
     <section class="store-container register-shell">
       <header class="register-heading">

@@ -15,6 +15,7 @@ const { formatDate } = useStorefrontI18n()
 const announcement = ref<CustomerAnnouncementDetail | null>(null)
 const isLoading = ref(true)
 const errorKey = ref('')
+let detailRequestId = 0
 
 function typeLabel(type: CustomerAnnouncementDetail['type']) {
   return type === 'IMPORTANT' ? 'Important' : type.charAt(0) + type.slice(1).toLowerCase()
@@ -32,6 +33,7 @@ function reportSeen(id: number, ownerId = customerSession.userId.value ?? null) 
   }
 }
 async function loadAnnouncement() {
+  const requestId = ++detailRequestId
   const ownerId = customerSession.userId.value ?? null
   const id = Number(route.params.id)
   announcement.value = null
@@ -43,12 +45,15 @@ async function loadAnnouncement() {
     return
   }
   try {
-    announcement.value = await announcementApi.getOne(id)
-    reportSeen(announcement.value.id, ownerId)
+    const response = await announcementApi.getOne(id)
+    if (requestId !== detailRequestId || Number(route.params.id) !== id) return
+    announcement.value = response
+    reportSeen(response.id, ownerId)
   } catch {
+    if (requestId !== detailRequestId || Number(route.params.id) !== id) return
     errorKey.value = 'unavailable'
   } finally {
-    isLoading.value = false
+    if (requestId === detailRequestId && Number(route.params.id) === id) isLoading.value = false
   }
 }
 
@@ -66,7 +71,7 @@ useHead(() => ({ title: announcement.value ? `${announcement.value.title} | Peli
 </script>
 
 <template>
-  <main class="store-page announcement-detail-page" aria-busy="isLoading">
+  <main class="store-page announcement-detail-page" :aria-busy="isLoading">
     <StoreHeader />
     <section class="store-container detail-shell">
       <NuxtLink class="back-link" to="/announcements"><UIcon name="i-lucide-arrow-left" /> All notices</NuxtLink>

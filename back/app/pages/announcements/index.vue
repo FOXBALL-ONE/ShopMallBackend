@@ -16,6 +16,7 @@ const isCurrentLoading = ref(true)
 const isHistoryLoading = ref(true)
 const errorMessage = ref('')
 const filters = reactive({ keyword: '', type: '' as CustomerAnnouncementType | '', year: '' as number | '' })
+let historyRequestId = 0
 const yearOptions = computed(() => Array.from({ length: 10 }, (_, index) => new Date().getFullYear() - index))
 
 function typeLabel(type: CustomerAnnouncementType) {
@@ -35,6 +36,7 @@ async function loadCurrentAnnouncements() {
   }
 }
 async function loadHistory() {
+  const requestId = ++historyRequestId
   isHistoryLoading.value = true
   errorMessage.value = ''
   try {
@@ -45,17 +47,19 @@ async function loadHistory() {
       ...(filters.year ? { year: filters.year } : {}),
       ...(filters.keyword.trim() ? { keyword: filters.keyword.trim() } : {})
     })
+    if (requestId !== historyRequestId) return
     historyItems.value = response.items
     page.value = response.page
     totalPages.value = response.total_pages
     totalElements.value = response.total_elements
   } catch {
+    if (requestId !== historyRequestId) return
     historyItems.value = []
     totalPages.value = 0
     totalElements.value = 0
     errorMessage.value = 'The announcement archive is temporarily unavailable.'
   } finally {
-    isHistoryLoading.value = false
+    if (requestId === historyRequestId) isHistoryLoading.value = false
   }
 }
 function applyFilters() {

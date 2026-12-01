@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { customerRequestMessage } from '~/composables/useCustomerAccountApi'
+import { useProductReviews } from '~/composables/useProductReviews'
 import { catalogImages } from '~/utils/catalog-images'
 import { buildVariantIndex, evaluateVariantSelection, MISSING_OPTION, optionText, SKU_DIMENSION } from '~/utils/catalog-variants'
 
 const route = useRoute()
 const router = useRouter()
 const catalogApi = useCatalogApi()
-const http = useHttp()
 const session = useCustomerSession()
 const customerCart = useCustomerCart()
 const toast = useToast()
@@ -32,33 +32,8 @@ const { data: relatedPage } = useAsyncData(
 )
 const relatedProducts = computed(() => (relatedPage.value?.list ?? []).filter(item => item.id !== product.value?.id).slice(0, 4))
 
-type PublicReview = {
-  id: number
-  product_id: number
-  rating: number
-  title: string | null
-  content: string
-  verified_purchase: boolean
-  merchant_reply: string | null
-  merchant_replied_at: string | null
-  created_at: string | null
-}
-type ReviewListResponse = { list: PublicReview[] }
-const {
-  data: reviewsData,
-  status: reviewsStatus,
-  error: reviewsError,
-  refresh: refreshReviews,
-} = useAsyncData(
-  () => `other-product-reviews-${product.value?.id ?? ''}`,
-  () => product.value ? http.get<ReviewListResponse>(`/products/${product.value.id}/reviews`) : Promise.resolve({ list: [] }),
-  { default: () => ({ list: [] }), lazy: true, server: false },
-)
-const reviews = computed(() => reviewsData.value?.list ?? [])
-const reviewAverage = computed(() => {
-  const ratings = reviews.value.map(review => Number(review.rating)).filter(rating => rating >= 1 && rating <= 5)
-  return ratings.length ? ratings.reduce((total, rating) => total + rating, 0) / ratings.length : 0
-})
+const reviewProductId = computed(() => product.value?.id === productId.value ? productId.value : undefined)
+const { reviews, reviewsStatus, reviewPage, reviewPageCount, changeReviewPage, refreshReviews } = useProductReviews(reviewProductId)
 
 const selectedImage = ref(0)
 const isImagePreviewOpen = ref(false)
@@ -403,11 +378,11 @@ useHead(() => ({
         </div>
       </section>
 
-      <section class="review-section" :aria-busy="reviewsStatus === 'pending'">
+      <section v-if="reviewProductId !== undefined" class="review-section" :aria-busy="reviewsStatus === 'pending'">
         <div class="review-heading">
           <div>
             <p class="store-eyebrow">Customer reviews</p>
-            <h2 v-if="reviewAverage > 0">{{ reviewAverage.toFixed(1) }} / 5</h2>
+            <h2 v-if="product.score > 0">{{ product.score.toFixed(1) }} / 5</h2>
             <h2 v-else>Reviews</h2>
           </div>
           <button v-if="reviewsStatus === 'success'" type="button" @click="refreshReviews()">Refresh</button>
@@ -415,7 +390,7 @@ useHead(() => ({
         <div v-if="reviewsStatus === 'pending' || reviewsStatus === 'idle'" class="review-grid" aria-live="polite">
           <article v-for="index in 3" :key="index" class="review-skeleton" aria-hidden="true"><strong /><span /><small /></article>
         </div>
-        <div v-else-if="reviewsError" class="review-state" role="alert">
+        <div v-else-if="reviewsStatus === 'error'" class="review-state" role="alert">
           <UIcon name="i-lucide-cloud-alert" />
           <p>Reviews could not be loaded.</p>
           <button class="state-button" type="button" @click="refreshReviews()">Retry</button>
@@ -441,6 +416,11 @@ useHead(() => ({
           <UIcon name="i-lucide-message-square-off" />
           <p>No published reviews are available for this product.</p>
         </div>
+        <nav v-if="reviewPageCount > 1" class="review-pagination" aria-label="Review pages">
+          <button class="state-button" type="button" :disabled="reviewPage === 1" @click="changeReviewPage(reviewPage - 1)">Previous</button>
+          <span aria-live="polite">Page {{ reviewPage }} of {{ reviewPageCount }}</span>
+          <button class="state-button" type="button" :disabled="reviewPage === reviewPageCount" @click="changeReviewPage(reviewPage + 1)">Next</button>
+        </nav>
       </section>
 
       <section v-if="relatedProducts.length" class="related">
@@ -919,6 +899,20 @@ useHead(() => ({
 
 .review-section {
   padding: 0 clamp(20px, 4vw, 64px) 88px;
+}
+
+.review-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.review-pagination button:disabled {
+  cursor: default;
+  opacity: .5;
 }
 
 .review-heading {

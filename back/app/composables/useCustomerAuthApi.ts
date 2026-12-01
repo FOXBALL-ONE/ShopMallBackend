@@ -35,6 +35,11 @@ export interface PasswordResetResponse {
   sessions_revoked: boolean
 }
 
+interface PasswordChangeResponse {
+  password_changed: boolean
+  sessions_revoked: boolean
+}
+
 export interface CustomerEmailVerificationResponse {
   email_verified: boolean
 }
@@ -88,6 +93,18 @@ export function useCustomerAuthApi() {
         email: email.trim()
       }), formRequestOptions)
       return response.message
+    },
+
+    sendPasswordChangeCode() {
+      return http.postRaw<unknown>('/auth/password-code')
+    },
+
+    changePassword(currentPassword: string, newPassword: string, verificationCode: string) {
+      return http.post<PasswordChangeResponse, URLSearchParams>('/auth/change-password', formBody({
+        current_password: currentPassword,
+        new_password: newPassword,
+        verification_code: verificationCode.trim()
+      }), formRequestOptions)
     },
 
     async resetPassword(resetKey: string, newPassword: string, confirmPassword: string) {

@@ -88,7 +88,7 @@ useHead(() => ({ title: 'Track your order | Pelissa', meta: [{ name: 'descriptio
 </script>
 
 <template>
-  <main class="store-page track-page" aria-busy="isSubmitting">
+  <main class="store-page track-page" :aria-busy="isSubmitting">
     <HelpCenterShell eyebrow="Order visibility" title="Follow your parcel" intro="Signed-in customers can trace an order directly; anonymous tracking uses carrier details from dispatch email." index="02">
       <div class="lookup-layout">
         <section class="lookup-panel">

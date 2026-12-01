@@ -1,41 +1,4 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-
-type AccessibilityStatement = {
-  statement_version: string
-  last_reviewed_at: string
-  conformance_status: 'CONFORMS' | 'PARTIALLY_CONFORMS' | 'NOT_CONFORMS' | 'UNDER_REVIEW'
-  standards: string[]
-  contact_url: string
-  contact_email: string
-}
-
-const http = useHttp()
-const { locale } = useStorefrontI18n()
-
-const {
-  data: statement,
-  status,
-  error,
-  refresh,
-} = await useAsyncData<AccessibilityStatement | null>(
-  'other-accessibility-statement',
-  async () => {
-    const response = await http.get<{ statement: AccessibilityStatement }>('/accessibility/statement')
-    return response.statement
-  },
-  { default: () => null },
-)
-
-const standards = computed(() => statement.value?.standards?.length ? statement.value.standards : ['WCAG 2.1 Level AA'])
-const conformanceLabel = computed(() => statement.value
-  ? statement.value.conformance_status.replaceAll('_', ' ').toLocaleLowerCase()
-  : 'Under review')
-const lastReviewed = computed(() => {
-  const value = statement.value?.last_reviewed_at
-  return value ? new Intl.DateTimeFormat(locale.value, { dateStyle: 'long' }).format(new Date(value)) : '—'
-})
-
 const commitments = [
   { title: 'Perceivable', copy: 'Meaningful alt text, contrast checks, and captions for moving media.' },
   { title: 'Operable', copy: 'Visible focus, full keyboard use, and controls with clear names and states.' },
@@ -58,7 +21,7 @@ useHead(() => ({
 <template>
   <div class="editorial-page">
     <StoreHeader />
-    <main :aria-busy="status === 'pending'">
+    <main>
       <section class="page-masthead">
         <p class="masthead-kicker">Operations / Access</p>
         <h1>Dressing should<br>be open to all.</h1>
@@ -66,33 +29,10 @@ useHead(() => ({
       </section>
 
       <section class="accessibility-zone">
-        <div v-if="status === 'pending'" class="statement-card" role="status" aria-live="polite" aria-busy="true">
-          <p>Loading accessibility statement…</p>
-        </div>
-        <div v-else-if="error" class="statement-card" role="alert" aria-live="assertive">
-          <UIcon name="i-lucide-cloud-alert" />
-          <h2>Statement unavailable</h2>
-          <p>The accessibility service did not respond. The commitments below still describe this storefront.</p>
-          <button type="button" @click="refresh()">Retry</button>
-        </div>
-        <div v-else-if="!statement" class="statement-card" aria-live="polite">
-          <UIcon name="i-lucide-file-question" />
+        <div class="statement-card">
           <h2>No published statement</h2>
-          <p>The service has not returned an official statement. Contact us for details.</p>
-          <NuxtLink to="/contact-us">Contact us</NuxtLink>
+          <NuxtLink to="/account/support-tickets">Contact support</NuxtLink>
         </div>
-        <article v-else class="statement-card loaded">
-          <span>{{ statement.statement_version }}</span>
-          <h2>{{ conformanceLabel }}</h2>
-          <p>Reviewed {{ lastReviewed }}.</p>
-          <div class="standard-list">
-            <small v-for="standard in standards" :key="standard">{{ standard }}</small>
-          </div>
-          <div class="statement-actions">
-            <a :href="statement.contact_url || routes[0]?.href">Feedback</a>
-            <a :href="`mailto:${statement.contact_email}`">Email</a>
-          </div>
-        </article>
       </section>
 
       <section class="commitment-zone">

@@ -1,4 +1,17 @@
 export default defineI18nLocale(() => ({
+  storeAvailability: {
+    about: { title: '关于 Pelissa', description: '品牌故事暂未发布。' },
+    careers: { title: '加入我们', description: '目前无法在此查看招聘职位。' },
+    stores: { title: '门店', description: '目前无法在此查看门店目录。' },
+    sizes: { title: '尺码指南', description: '目前暂无尺码表。如需选码帮助，请联系客户支持。' },
+    journal: { title: '品牌日志', description: '目前暂无可阅读的日志文章。' },
+    article: { title: '日志文章', description: '目前无法查看这篇文章。' },
+    gifts: { title: '礼品卡', description: '目前暂不支持购买礼品卡。' },
+    loyalty: { title: '会员积分', description: '目前暂不支持查询积分或兑换奖励。' },
+    newsletter: { title: '邮件订阅', description: '你可以在账户档案中管理营销邮件授权。' },
+    status: { title: '服务状态', description: '目前无法查看实时服务状态。可前往公告查看商店通知。' },
+    returns: { title: '退换货', description: '请打开对应订单，联系售后客服申请退换货。' },
+  },
   header: {
     notices: '公告',
     help: '帮助',
@@ -6,6 +19,8 @@ export default defineI18nLocale(() => ({
     home: 'Pelissa 首页',
     searchProducts: '搜索商品',
     account: '我的账户',
+    wishlist: '收藏夹',
+    wishlistStorageError: '浏览器无法保存此次收藏变更。',
     cart: '购物车',
     mainNavigation: '主导航',
     searchPlaceholder: '搜索蕾丝、泳装、居家内衣…',

@@ -35,6 +35,10 @@ const requestedOrderNo = computed(() => {
   const value = route.query.order_no
   return Array.isArray(value) ? value[0] || '' : typeof value === 'string' ? value : ''
 })
+const requestedShipmentNo = computed(() => {
+  const value = route.query.shipment_no
+  return Array.isArray(value) ? value[0] || '' : typeof value === 'string' ? value : ''
+})
 const selectedOrder = computed(() => orders.value.find(order => order.order_no === selectedShipment.value?.order_no) || null)
 const availableOrders = computed(() => orders.value.filter(order => order.order_no === requestedOrderNo.value || customerOrderMayHaveShipments(order)))
 const selectedOrderShipments = computed(() => {
@@ -226,7 +230,7 @@ async function confirmDelivery() {
   }
 }
 
-watch([() => route.query.order_no, () => route.query.shipment_no], () => {
+watch([requestedOrderNo, requestedShipmentNo], () => {
   if (import.meta.client) void loadLogistics()
 })
 onMounted(() => void loadLogistics())

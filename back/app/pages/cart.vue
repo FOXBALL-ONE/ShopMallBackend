@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { CustomerProfile } from '~/types/customer-account'
 import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
-import { customerCartItemPurchasable, customerCartItemVariant } from '~/utils/customer-display'
+import { customerCartItemPurchasable, customerCartItemVariant, customerCartQuantityTarget } from '~/utils/customer-display'
 import { useStorefrontI18n } from '~/composables/useStorefrontI18n'
 
 definePageMeta({ middleware: ['customer-auth'] })
@@ -11,7 +11,7 @@ const api = useCustomerAccountApi()
 const customerCart = useCustomerCart()
 const session = useCustomerSession()
 const toast = useToast()
-const { formatDate, formatMoney, t } = useStorefrontI18n()
+const { formatMoney, t } = useStorefrontI18n()
 
 useHead(() => ({
   title: 'Cart · Pelissa',
@@ -28,7 +28,8 @@ let disposed = false
 const items = computed(() => customerCart.items.value)
 const unavailableItems = computed(() => items.value.filter(item => !customerCartItemPurchasable(item)))
 const selectedCount = computed(() => customerCart.selectedItems.value.reduce((total, item) => total + item.quantity, 0))
-const shippingPreview = computed(() => customerCart.selectedSubtotal.value >= 79 && customerCart.selectedSubtotal.value > 0 ? 0 : 9)
+const { shippingCountryPolicy } = useStorefrontRegion()
+const shippingPreview = computed(() => shippingFeeForSubtotal(shippingCountryPolicy.value, customerCart.selectedSubtotal.value))
 
 async function initialize() {
   isInitializing.value = true
@@ -57,15 +58,20 @@ function itemVariant(item: typeof items.value[number]) {
 }
 
 function maxQuantity(item: typeof items.value[number]) {
-  return Math.max(customerCartItemPurchasable(item) ? 1 : 0, Math.min(item.stock, 10))
+  return Math.max(1, Math.min(item.stock, 99))
 }
 
-async function changeQuantity(item: typeof items.value[number], quantity: number) {
-  const boundedQuantity = Math.min(Math.max(quantity, 1), Math.max(item.stock, 1))
-  if (customerCart.isBusy.value || localBusyItemId.value || boundedQuantity === item.quantity) return
+function quantityBusy(item: typeof items.value[number]) {
+  return customerCart.isBusy.value || localBusyItemId.value !== null || customerCart.pendingCleanupIds.value.has(item.id)
+}
+
+async function changeQuantity(item: typeof items.value[number], requested: number) {
+  if (quantityBusy(item)) return
+  const quantity = customerCartQuantityTarget(item, requested)
+  if (quantity === null) return
   localBusyItemId.value = item.id
   try {
-    await customerCart.updateItem(item.id, boundedQuantity)
+    await customerCart.updateItem(item.id, quantity)
   } catch (error: unknown) {
     toast.add({
       title: t('cartPage.errors.updateTitle'),
@@ -75,6 +81,13 @@ async function changeQuantity(item: typeof items.value[number], quantity: number
   } finally {
     localBusyItemId.value = null
   }
+}
+
+function commitQuantity(item: typeof items.value[number], event: Event) {
+  const input = event.target as HTMLInputElement
+  const requested = input.valueAsNumber
+  input.value = String(item.quantity)
+  return changeQuantity(item, requested)
 }
 
 async function removeItem(item: typeof items.value[number]) {
@@ -123,13 +136,10 @@ async function clearCart() {
 async function beginCheckout() {
   if (!customerCart.canCheckout.value) return
   try {
-    const selection = customerCart.beginCheckout()
     await navigateTo('/checkout')
-    void selection
   } catch {
-    customerCart.endCheckout(customerCart.captureContext() as never)
     toast.add({
-      title: t('checkoutPage.errors.prepareTitle'),
+      title: t('checkoutPage.errors.temporarilyUnavailable'),
       description: t('checkoutPage.errors.prepare'),
       color: 'error'
     })
@@ -147,9 +157,9 @@ onBeforeUnmount(() => {
 
 <template>
   <CustomerAccountShell
-    eyebrow="Transaction domain"
-    title="Shopping bag"
-    intro="A considered selection, held in quiet order until you are ready."
+    :eyebrow="t('cartPage.eyebrow')"
+    :title="t('cartPage.title')"
+    :intro="t('cartPage.intro')"
     :profile="profile"
   >
     <div class="transaction-page" :aria-busy="isInitializing || customerCart.isBusy.value">
@@ -161,9 +171,9 @@ onBeforeUnmount(() => {
 
       <div v-if="customerCart.unavailableSelection.value.length" class="transaction-notice" role="status">
         <UIcon name="i-lucide-package-x" />
-        <span>{{ t('cartPage.unavailableNotice', customerCart.unavailableSelection.value.length) }}</span>
+        <span>{{ t('cartPage.unavailableWarning', customerCart.unavailableSelection.value.length) }}</span>
         <button type="button" :disabled="customerCart.isBusy.value" @click="customerCart.acknowledgeUnavailableItems()">
-          {{ t('cartPage.unavailableAcknowledge') }}
+          {{ t('common.actions.continue') }}
         </button>
       </div>
 
@@ -204,35 +214,37 @@ onBeforeUnmount(() => {
               <h2>{{ item.name }}</h2>
               <p>{{ item.color }} · {{ itemVariant(item) }}</p>
               <small v-if="customerCart.pendingCleanupIds.value.has(item.id)">{{ t('cartPage.orderedItem') }}</small>
-              <small v-else-if="!customerCartItemPurchasable(item)">{{ t('cartPage.unavailableItem') }}</small>
-              <small v-else-if="item.stock <= 5">{{ t('cartPage.stock', item.stock) }}</small>
+              <small v-else-if="!customerCartItemPurchasable(item)">{{ t('cartPage.unavailableSelection') }}</small>
+              <small v-else-if="item.stock <= 5">{{ t('cartPage.lowStock', item.stock) }}</small>
             </div>
             <div class="line-controls">
               <div class="quantity-control">
                 <button
                   type="button"
                   aria-label="Decrease quantity"
-                  :disabled="localBusyItemId === item.id || customerCart.isBusy.value || customerCart.pendingCleanupIds.value.has(item.id) || item.quantity <= 1"
+                  :disabled="quantityBusy(item) || customerCartQuantityTarget(item, item.quantity - 1) === null"
                   @click="changeQuantity(item, item.quantity - 1)"
                 >−</button>
                 <input
-                  v-model.number="item.quantity"
+                  :value="item.quantity"
                   type="number"
                   min="1"
+                  step="1"
+                  aria-label="Quantity"
                   :max="maxQuantity(item)"
-                  :disabled="localBusyItemId === item.id || customerCart.isBusy.value || customerCart.pendingCleanupIds.value.has(item.id)"
-                  @change="changeQuantity(item, item.quantity)"
+                  :disabled="quantityBusy(item)"
+                  @change="commitQuantity(item, $event)"
                 >
                 <button
                   type="button"
                   aria-label="Increase quantity"
-                  :disabled="localBusyItemId === item.id || customerCart.isBusy.value || customerCart.pendingCleanupIds.value.has(item.id) || item.quantity >= maxQuantity(item)"
+                  :disabled="quantityBusy(item) || item.quantity >= maxQuantity(item) || customerCartQuantityTarget(item, item.quantity + 1) === null"
                   @click="changeQuantity(item, item.quantity + 1)"
                 >+</button>
               </div>
               <strong>{{ formatMoney(item.line_total, 'USD') }}</strong>
               <button class="text-action" type="button" :disabled="localBusyItemId === item.id || customerCart.isBusy.value" @click="removeItem(item)">
-                {{ t('common.actions.remove') }}
+                {{ t('cartPage.remove') }}
               </button>
             </div>
           </article>
@@ -249,7 +261,7 @@ onBeforeUnmount(() => {
           <h2>{{ t('cartPage.pieces', selectedCount) }}</h2>
           <dl>
             <div><dt>{{ t('cartPage.subtotal') }}</dt><dd>{{ formatMoney(customerCart.selectedSubtotal.value, 'USD') }}</dd></div>
-            <div><dt>Shipping preview</dt><dd>{{ shippingPreview ? formatMoney(shippingPreview, 'USD') : 'Free' }}</dd></div>
+            <div><dt>Shipping preview</dt><dd>{{ shippingPreview === null ? t('shippingPolicy.unavailable') : formatMoney(shippingPreview, 'USD') }}</dd></div>
             <div><dt>Estimated tax</dt><dd>Calculated at checkout</dd></div>
           </dl>
           <button
@@ -258,12 +270,12 @@ onBeforeUnmount(() => {
             :disabled="!customerCart.canCheckout.value || isInitializing"
             @click="beginCheckout"
           >
-            {{ t('cartPage.checkout') }}
+            {{ t('cartPage.secureCheckout') }}
           </button>
           <p v-if="!customerCart.canCheckout.value && items.length" class="summary-hint">
             Select at least one available piece. Checkout supports 1–10 lines.
           </p>
-          <p class="summary-note">Free delivery on orders from $79.</p>
+          <p class="summary-note">{{ t('shippingPolicy.checkoutQuote') }}</p>
         </aside>
       </div>
     </div>

@@ -37,6 +37,7 @@ export default defineI18nLocale(() => ({
       createAccount: 'Создать аккаунт',
     },
     login: {
+      alreadySignedIn: 'Вы уже вошли. При продолжении текущий аккаунт может измениться.',
       eyebrow: 'С ВОЗВРАЩЕНИЕМ',
       titleStart: 'Ваше пространство',
       titleEmphasis: 'ждёт вас.',
@@ -117,6 +118,19 @@ export default defineI18nLocale(() => ({
         good: 'Хороший',
         strong: 'Надёжный',
       },
+    },
+    security: {
+      title: 'Безопасность аккаунта',
+      eyebrow: 'Защита аккаунта',
+      instructions: 'Введите текущий пароль и шестизначный код из письма. Новый пароль должен содержать от 8 до 72 символов.',
+      currentPassword: 'Текущий пароль',
+      change: 'Изменить пароль',
+      changed: 'Пароль изменён',
+      signInAgain: 'Войдите с новым паролем.',
+      unconfirmed: 'Смена пароля не подтверждена.',
+      failed: 'Не удалось изменить пароль.',
+      twoStep: 'Двухэтапная проверка',
+      twoStepUnavailable: 'Настройки двухэтапной проверки сейчас недоступны.',
     },
     password: {
       show: 'Показать пароль',

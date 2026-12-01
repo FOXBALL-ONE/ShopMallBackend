@@ -4,9 +4,10 @@ import type { HomeRecommendationSection } from '~/types/home-recommendation'
 import { catalogImages } from '~/utils/catalog-images'
 
 const HERO_CAROUSEL_CODE = 'hero_carousel'
+const HERO_CAROUSEL_MAX_ITEMS = 8
 
 const {
-  data: recommendations,
+  data: homePayload,
   status: recommendationStatus,
   error: recommendationError,
   refresh: refreshRecommendations,
@@ -43,40 +44,45 @@ type OtherHeroSlide = {
   to: string
 }
 
-const editorialSections = computed(() => recommendations.value.sections
+const editorialSections = computed(() => homePayload.value.sections
   .filter(section => section.code !== HERO_CAROUSEL_CODE)
   .filter(section => section.groups.some(group => group.products.length > 0)))
 const heroProducts = computed(() => {
-  const configured = recommendations.value.sections.find(section => section.code === HERO_CAROUSEL_CODE)?.groups[0]?.products ?? []
-  const fallback = recommendations.value.sections
+  const configured = homePayload.value.sections.find(section => section.code === HERO_CAROUSEL_CODE)?.groups[0]?.products ?? []
+  const fallback = homePayload.value.sections
     .filter(section => section.code !== HERO_CAROUSEL_CODE)
     .flatMap(section => section.groups.flatMap(group => group.products))
-  const products = configured.length > 0 ? configured : fallback
-  const seen = new Set<number>()
-  return products.filter((product) => {
-    if (seen.has(product.id) || !catalogImages(product)[0]?.url) return false
-    seen.add(product.id)
-    return true
-  }).slice(0, 7)
+  const toSlides = (products: typeof configured) => {
+    const seen = new Set<number>()
+    return products.flatMap(product => {
+      const images = catalogImages(product)
+      const imageIndex = images.findIndex(image => image.url.trim())
+      const image = images[imageIndex]
+      if (!image || seen.has(product.id)) return []
+      seen.add(product.id)
+      return [{ product, image, imageIndex }]
+    }).slice(0, HERO_CAROUSEL_MAX_ITEMS)
+  }
+  const configuredSlides = toSlides(configured)
+  return configuredSlides.length ? configuredSlides : toSlides(fallback)
 })
-const heroSlides = computed<OtherHeroSlide[]>(() => heroProducts.value.map((product, index) => {
-  const image = catalogImages(product)[0]
+const heroSlides = computed<OtherHeroSlide[]>(() => heroProducts.value.map(({ product, image, imageIndex }) => {
   return {
     id: product.id,
     eyebrow: product.badge?.trim() || (product.is_sale ? t('productCard.sale') : product.is_new ? t('productCard.new') : 'ISSUE 01'),
     title: product.name,
     copy: product.description.trim() || product.highlight[0] || t('home.featuredFallback'),
-    image: image!.url,
-    alt: image!.alt_text?.trim() || product.name,
-    position: product.image_positions?.[0] || 'center 38%',
+    image: image.url,
+    alt: image.alt_text?.trim() || product.name,
+    position: product.image_positions?.[imageIndex] || 'center 38%',
     to: `/product/${product.id}`,
   }
 }))
 const activeHeroIndex = ref(0)
 const activeHero = computed(() => heroSlides.value[activeHeroIndex.value] ?? null)
 const categoryLinks = computed(() => {
-  if (recommendations.value.categories_configured) {
-    return recommendations.value.categories.map(category => ({
+  if (homePayload.value.categories_configured) {
+    return homePayload.value.categories.map(category => ({
       id: category.category_id,
       name: catalogCategoryName(category.code, category.name),
       code: category.code,
@@ -92,8 +98,8 @@ const categoryLinks = computed(() => {
     alt: catalogCategoryName(category.code, category.name),
   }))
 })
-const showCategorySkeleton = computed(() => !recommendations.value.categories_configured && categoryStatus.value === 'pending')
-const showCategoryError = computed(() => !recommendations.value.categories_configured && categoryStatus.value !== 'pending' && Boolean(categoryError.value))
+const showCategorySkeleton = computed(() => !homePayload.value.categories_configured && categoryStatus.value === 'pending')
+const showCategoryError = computed(() => !homePayload.value.categories_configured && categoryStatus.value !== 'pending' && Boolean(categoryError.value))
 const searchQuery = ref('')
 let carouselTimer: ReturnType<typeof setInterval> | undefined
 

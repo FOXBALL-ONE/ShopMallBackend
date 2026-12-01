@@ -113,6 +113,9 @@ watch(() => session.userId.value, userId => {
           <NuxtLink class="store-icon-button store-account-link" to="/account" :aria-label="t('header.account')">
             <UIcon name="i-lucide-user-round"/>
           </NuxtLink>
+          <NuxtLink class="store-icon-button" to="/wishlist" :aria-label="t('header.wishlist')">
+            <UIcon name="i-lucide-heart"/>
+          </NuxtLink>
           <button
             class="store-icon-button store-cart-button"
             type="button"

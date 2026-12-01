@@ -1,107 +1,80 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { CatalogProduct } from '~/data/catalog'
-import type { CustomerCartItem } from '~/types/customer-account'
-import { useCatalogApi } from '~/composables/useCatalogApi'
-import { customerRequestMessage, useCustomerAccountApi } from '~/composables/useCustomerAccountApi'
-import { useCustomerCart } from '~/composables/useCustomerCart'
-import { useCustomerSession } from '~/composables/useCustomerSession'
+import { catalogImages } from '~/utils/catalog-images'
+import { customerRequestDetails } from '~/composables/useCustomerAccountApi'
 
-definePageMeta({ middleware: ['customer-auth'] })
+useHead({
+  title: 'Wishlist · Atelier',
+  meta: [{ name: 'description', content: 'Saved pieces and fitting notes from this browser.' }]
+})
 
 const catalogApi = useCatalogApi()
-const accountApi = useCustomerAccountApi()
-const session = useCustomerSession()
-const cart = useCustomerCart()
-
-useHead(() => ({
-  title: 'Wishlist · Atelier',
-  meta: [{ name: 'description', content: 'Saved lingerie pieces, wish notes and live pricing.' }]
-}))
-
-const items = ref<CustomerCartItem[]>([])
-const savedProducts = ref<CatalogProduct[]>([])
-const savedNotes = ref<Record<string, string>>({})
-const isLoading = ref(true)
-const requestError = ref('')
-const actionMessage = ref('')
-const actingVariantId = ref<number | null>(null)
+const wishlist = useCustomerWishlist()
+const { formatMoney } = useStorefrontI18n()
+const savedProducts = ref<Record<number, CatalogProduct | 'unavailable' | 'error'>>({})
+const isLoadingProducts = ref(false)
+const storageError = ref('')
 const editingNoteId = ref<number | null>(null)
 const noteDraft = ref('')
-let retryToken = 0
+let loadVersion = 0
 
-async function loadWishlist() {
-  const token = ++retryToken
-  isLoading.value = true
-  requestError.value = ''
-  actionMessage.value = ''
-  const userId = await session.requireSignIn('/wishlist')
-  if (!userId) return
-  try {
-    const result = await accountApi.request<{ wishlist: Array<{ variant_id: number, product_id?: number, note?: string, created_at?: string }> }>('/users/me/wishlist')
-    if (token !== retryToken) return
-    const wishlistItems = Array.isArray(result.wishlist) ? result.wishlist : []
-    savedNotes.value = Object.fromEntries(wishlistItems
-      .filter(item => typeof item?.variant_id === 'number')
-      .map(item => [String(item.variant_id), typeof item.note === 'string' ? item.note : '']))
-    const [cartResult] = await Promise.all([cart.refresh(true)])
-    if (token !== retryToken) return
-    items.value = cartResult?.items ?? []
-    const productIds = [...new Set(wishlistItems.map(item => Number(item.product_id)).filter(Number.isSafeInteger))]
-    const products: CatalogProduct[] = []
-    for (const productId of productIds) {
-      try {
-        products.push(await catalogApi.getProduct(productId))
-      } catch {
-      }
-    }
-    savedProducts.value = products
-  } catch (error: unknown) {
-    if (token === retryToken) requestError.value = customerRequestMessage(error, 'Wishlist could not be loaded.')
-  } finally {
-    if (token === retryToken) isLoading.value = false
-  }
-}
-
-const cartMap = computed(() => new Map(items.value.map(item => [item.variant_id, item])))
-const enrichedItems = computed(() => Object.entries(savedNotes.value).map(([key, note]) => {
-  const variantId = Number(key)
-  const product = savedProducts.value.find(candidate => candidate.variants?.some(variant => variant.id === variantId)) || null
-  return {
-    variantId,
-    note,
-    product,
-    cartItem: cartMap.value.get(variantId) || null
-  }
+const productIds = computed(() => wishlist.entries.value.map(entry => entry.productId).join(','))
+const isLoading = computed(() => wishlist.status.value === 'loading' || isLoadingProducts.value)
+const items = computed(() => wishlist.entries.value.map(entry => {
+  const result = savedProducts.value[entry.productId]
+  const product = typeof result === 'object' ? result : null
+  return { ...entry, product, image: product ? catalogImages(product)[0] : undefined, status: typeof result === 'string' ? result : undefined }
 }))
+const hasCatalogError = computed(() => items.value.some(item => item.status === 'error'))
 
-function openNote(item: (typeof enrichedItems.value)[number]) {
-  editingNoteId.value = item.variantId
+async function loadProducts() {
+  const version = ++loadVersion
+  const ids = wishlist.entries.value.map(entry => entry.productId)
+  const results = { ...savedProducts.value }
+  const missing = ids.filter(id => !results[id] || results[id] === 'error')
+  isLoadingProducts.value = missing.length > 0
+  await Promise.all(missing.map(async id => {
+    try {
+      const product = await catalogApi.getProduct(id)
+      results[id] = product.status === 'ACTIVE' ? product : 'unavailable'
+    } catch (error: unknown) {
+      results[id] = customerRequestDetails(error).status === 404 ? 'unavailable' : 'error'
+    }
+  }))
+  if (version !== loadVersion) return
+  savedProducts.value = results
+  isLoadingProducts.value = false
+}
+
+function openNote(item: (typeof items.value)[number]) {
+  editingNoteId.value = item.productId
   noteDraft.value = item.note
+  storageError.value = ''
 }
 
-async function saveNote(item: (typeof enrichedItems.value)[number]) {
-  const note = noteDraft.value.trim()
-  savedNotes.value[item.variantId] = note
-  editingNoteId.value = null
-  actionMessage.value = 'Wish note updated locally. Sync with the wishlist endpoint when available.'
-}
-
-async function addToBag(item: (typeof enrichedItems.value)[number]) {
-  if (actingVariantId.value) return
-  actingVariantId.value = item.variantId
-  actionMessage.value = ''
+function saveNote(productId: number) {
+  storageError.value = ''
   try {
-    await cart.addItem(item.variantId, 1)
-    actionMessage.value = 'Added to your shopping bag.'
-  } catch (error: unknown) {
-    actionMessage.value = customerRequestMessage(error, 'This piece could not be added to the bag.')
-  } finally {
-    actingVariantId.value = null
+    wishlist.saveNote(productId, noteDraft.value)
+    editingNoteId.value = null
+  } catch {
+    storageError.value = 'The note could not be saved in this browser.'
   }
 }
 
-onMounted(() => { void loadWishlist() })
+function remove(productId: number) {
+  storageError.value = ''
+  try {
+    wishlist.remove(productId)
+    if (editingNoteId.value === productId) editingNoteId.value = null
+  } catch {
+    storageError.value = 'The piece could not be removed from this browser’s wishlist.'
+  }
+}
+
+watch(productIds, loadProducts, { immediate: true })
+onBeforeUnmount(() => { loadVersion += 1 })
 </script>
 
 <template>
@@ -109,53 +82,59 @@ onMounted(() => { void loadWishlist() })
     <StoreHeader />
     <section class="wishlist-cover">
       <div class="cover-inner">
-        <p class="cover-eyebrow">Private edit</p>
+        <p class="cover-eyebrow">Wishlist</p>
         <h1>Kept for<br>another fitting.</h1>
-        <p class="cover-copy">Pieces held aside, with notes and live availability from your shopping bag.</p>
+        <p class="cover-copy">Your saved pieces and notes are stored only in this browser profile on this device.</p>
       </div>
     </section>
     <section class="wishlist-body" :aria-busy="isLoading">
       <div class="state-row" aria-live="polite">
-        <template v-if="isLoading">
-          <div v-for="index in 3" :key="index" class="skeleton-card" />
-        </template>
+        <p v-if="isLoading" role="status">Loading saved pieces…</p>
+        <div v-else-if="wishlist.status.value === 'unavailable'" class="notice error" role="alert">
+          <UIcon name="i-lucide-triangle-alert" aria-hidden="true" />
+          <span>Your wishlist could not be read from this browser.</span>
+          <button type="button" @click="wishlist.restore">Retry</button>
+        </div>
         <template v-else>
-          <div v-if="requestError" class="notice error" role="alert">
-            <UIcon name="i-lucide-triangle-alert" /><span>{{ requestError }}</span>
-            <button type="button" @click="loadWishlist">Retry</button>
+          <div v-if="storageError" class="notice error" role="alert">{{ storageError }}</div>
+          <div v-if="hasCatalogError" class="notice error" role="alert">
+            <UIcon name="i-lucide-triangle-alert" aria-hidden="true" />
+            <span>Some saved pieces could not be loaded from the catalog.</span>
+            <button type="button" @click="loadProducts">Retry</button>
           </div>
-          <div v-else-if="!enrichedItems.length" class="empty">
-            <span>No. 01</span>
+          <div v-if="!items.length" class="empty">
             <h2>Your wishlist is open</h2>
-            <p>Save lace, swim and lounge pieces here. Your live bag will show stock and size readiness.</p>
+            <p>Use the heart on a product card to save it for another fitting.</p>
             <NuxtLink class="line-link" to="/collections/shop">Explore the collection</NuxtLink>
           </div>
-          <div v-else-if="actionMessage" class="notice" role="status">{{ actionMessage }}</div>
+          <div v-else class="wishlist-grid">
+            <article v-for="item in items" :key="item.productId" class="wish-card">
+              <div class="wish-media">
+                <img v-if="item.image" :src="item.image.url" :alt="item.image.alt_text || item.product?.name || ''" loading="lazy">
+                <div v-else class="media-fallback" aria-hidden="true">P°</div>
+              </div>
+              <div class="wish-copy">
+                <h2>{{ item.product?.name || (item.status === 'unavailable' ? 'Piece no longer available' : 'Catalog details unavailable') }}</h2>
+                <template v-if="item.product">
+                  <p class="variant">{{ formatMoney(item.product.price, 'USD') }}<template v-if="item.product.color"> · {{ item.product.color }}</template></p>
+                  <p class="availability" :class="{ ready: item.product.warehouse_volume > 0 }">{{ item.product.warehouse_volume > 0 ? 'In stock' : 'Out of stock' }}</p>
+                </template>
+                <p v-if="item.note && editingNoteId !== item.productId" class="variant">{{ item.note }}</p>
+                <div class="wish-actions">
+                  <button class="quiet-action" type="button" @click="openNote(item)">{{ item.note ? 'Edit note' : 'Add note' }}</button>
+                  <button class="quiet-action" type="button" @click="remove(item.productId)">Remove from wishlist</button>
+                </div>
+              </div>
+              <form v-if="editingNoteId === item.productId" class="note-editor" @submit.prevent="saveNote(item.productId)">
+                <label :for="`wishlist-note-${item.productId}`">Fitting note</label>
+                <textarea :id="`wishlist-note-${item.productId}`" v-model="noteDraft" maxlength="280" rows="3" />
+                <button class="quiet-action" type="submit">Save note</button>
+                <button class="quiet-action" type="button" @click="editingNoteId = null">Cancel</button>
+              </form>
+              <NuxtLink v-if="item.product" class="solid-action" :to="`/product/${item.productId}`">View piece</NuxtLink>
+            </article>
+          </div>
         </template>
-      </div>
-      <div v-if="!isLoading && enrichedItems.length" class="wishlist-grid" aria-live="polite">
-        <article v-for="item in enrichedItems" :key="item.variantId" class="wish-card">
-          <div class="wish-media">
-            <img v-if="item.product?.image_details?.[0]?.url" :src="item.product.image_details[0].url" :alt="item.product.image_details[0].alt_text || item.product.name">
-            <div v-else class="media-fallback">P°</div>
-            <span class="wish-index">{{ String(item.variantId).slice(-4) }}</span>
-          </div>
-          <div class="wish-copy">
-            <h2>{{ item.product?.name || item.cartItem?.name || `Variant ${item.variantId}` }}</h2>
-            <p class="variant">{{ item.cartItem?.color || item.product?.color || 'Color to confirm' }} · {{ item.cartItem?.size || item.cartItem?.top_size || 'Size to confirm' }}</p>
-            <p class="availability" :class="{ ready: item.cartItem && item.cartItem.stock > 0 }">{{ item.cartItem ? `${item.cartItem.stock} available` : 'Awaiting bag sync' }}</p>
-            <button class="quiet-action" type="button" @click="openNote(item)">Edit note</button>
-          </div>
-          <div v-if="editingNoteId === item.variantId" class="note-editor">
-            <label for="wishlist-note">Private fitting note</label>
-            <textarea id="wishlist-note" v-model="noteDraft" maxlength="280" rows="3" />
-            <button class="solid-action" type="button" @click="saveNote(item)">Save note</button>
-          </div>
-          <button class="solid-action add" type="button" :disabled="Boolean(actingVariantId) || !item.cartItem || item.cartItem.stock < 1" @click="addToBag(item)">
-            <UIcon :name="actingVariantId === item.variantId ? 'i-lucide-loader-circle' : 'i-lucide-shopping-bag'" />
-            {{ actingVariantId === item.variantId ? 'Adding…' : 'Add to bag' }}
-          </button>
-        </article>
       </div>
     </section>
     <StoreFooter />
@@ -175,7 +154,6 @@ onMounted(() => { void loadWishlist() })
 .notice.error { border-color: rgba(154,64,85,.45); color: var(--store-wine); }
 .notice button { margin-left: auto; border: 1px solid currentColor; background: transparent; padding: 7px 12px; font-family: 'DM Mono', monospace; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; }
 .empty { max-width: 520px; }
-.empty span { color: var(--store-wine); font-family: 'DM Mono', monospace; font-size: 10px; letter-spacing: .18em; }
 .empty h2 { margin: 10px 0 0; font-family: 'Playfair Display', Georgia, serif; font-size: clamp(30px, 4vw, 44px); font-weight: 500; letter-spacing: -.03em; }
 .empty p { margin: 12px 0 18px; color: var(--store-muted); line-height: 1.7; }
 .line-link { display: inline-flex; color: var(--store-wine); font-family: 'DM Mono', monospace; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
@@ -184,21 +162,18 @@ onMounted(() => { void loadWishlist() })
 .wish-media { position: relative; overflow: hidden; aspect-ratio: .82; background: var(--store-linen); }
 .wish-media img { width: 100%; height: 100%; object-fit: cover; }
 .media-fallback { display: grid; place-items: center; width: 100%; height: 100%; color: var(--store-wine); font-family: 'Playfair Display', Georgia, serif; font-size: 42px; }
-.wish-index { position: absolute; top: 14px; left: 14px; color: #fff; background: rgba(36,29,33,.72); padding: 5px 8px; font-family: 'DM Mono', monospace; font-size: 8px; letter-spacing: .12em; }
 .wish-copy { padding: 21px 20px 16px; }
 .wish-copy h2 { margin: 0; font-family: 'Playfair Display', Georgia, serif; font-size: 24px; font-weight: 500; line-height: 1.15; }
 .variant { margin: 10px 0 0; color: var(--store-muted); font-size: 12px; }
 .availability { margin: 8px 0 0; color: var(--store-plum); font-size: 11px; }
 .availability.ready { color: var(--store-wine); }
+.wish-actions { display: flex; flex-wrap: wrap; gap: 16px; }
 .quiet-action { margin-top: 16px; border: 0; padding: 0; color: var(--store-wine); background: none; cursor: pointer; font-family: 'DM Mono', monospace; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; }
 .note-editor { padding: 0 20px 18px; display: grid; gap: 9px; }
 .note-editor label { color: var(--store-plum); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; }
 .note-editor textarea { resize: vertical; min-height: 78px; border: 1px solid var(--store-line); background: var(--store-paper); padding: 10px; font-size: 13px; line-height: 1.6; }
-.solid-action { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 9px; margin: 0 20px 20px; border: 1px solid var(--store-ink); color: #fff; background: var(--store-ink); cursor: pointer; font-family: 'DM Mono', monospace; font-size: 10px; letter-spacing: .09em; text-transform: uppercase; }
-.solid-action:disabled { opacity: .48; cursor: not-allowed; }
-.is-spinning { animation: spin .8s linear infinite; }
+.solid-action { text-decoration: none; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 9px; margin: 0 20px 20px; border: 1px solid var(--store-ink); color: #fff; background: var(--store-ink); cursor: pointer; font-family: 'DM Mono', monospace; font-size: 10px; letter-spacing: .09em; text-transform: uppercase; }
 .wishlist-page :deep(a:focus-visible), .wishlist-page :deep(button:focus-visible), .wishlist-page :deep(textarea:focus-visible) { outline: 2px solid var(--store-wine); outline-offset: 3px; }
 @media (max-width: 900px) { .wishlist-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; } }
 @media (max-width: 620px) { .cover-inner { padding: 54px 0 40px; } .wishlist-body { padding: 44px 0 72px; } .wishlist-grid { grid-template-columns: 1fr; } }
-@media (prefers-reduced-motion: reduce) { .is-spinning { animation: none; } }
 </style>

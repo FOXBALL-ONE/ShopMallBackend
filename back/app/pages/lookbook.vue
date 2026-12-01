@@ -4,35 +4,11 @@ import type { CatalogProduct } from '~/data/catalog'
 import type { HomeRecommendationResponse } from '~/types/home-recommendation'
 import { catalogImages } from '~/utils/catalog-images'
 
-type LookGroup = {
-  group_id: number
-  code: string
-  title: string
-  subtitle: string
-  image_url: string
-  products: CatalogProduct[]
-}
-
-const http = useHttp()
 const recommendationApi = useHomeRecommendationApi()
 const { formatMoney } = useStorefrontI18n()
 
 const {
-  data: lookGroups,
-  status: lookStatus,
-  error: lookError,
-  refresh: refreshLooks,
-} = await useAsyncData<LookGroup[]>(
-  'other-lookbook-groups',
-  async () => {
-    const response = await http.get<{ list: LookGroup[] }>('/lookbook/groups')
-    return response.list ?? []
-  },
-  { default: () => [] },
-)
-
-const {
-  data: recommendations,
+  data: sections,
   status: recommendationStatus,
   error: recommendationError,
   refresh: refreshRecommendations,
@@ -42,35 +18,12 @@ const {
   { default: () => [] },
 )
 
-const realProducts = computed<CatalogProduct[]>(() => recommendations.value
+const displayProducts = computed<CatalogProduct[]>(() => sections.value
   .flatMap(section => section.groups.flatMap(group => group.products))
   .filter((product, index, products) => products.findIndex(item => item.id === product.id) === index)
   .slice(0, 12))
 
-const activeGroups = computed<LookGroup[]>(() => lookGroups.value.length > 0 ? lookGroups.value : [{
-  group_id: 0,
-  code: 'live_catalog',
-  title: 'The live edit',
-  subtitle: 'Configured groups are unavailable; this page displays products returned by the recommendation API.',
-  image_url: '',
-  products: realProducts.value.slice(0, 6),
-}])
-
-const mergedProducts = computed<CatalogProduct[]>(() => {
-  const groupProducts = lookGroups.value.flatMap(group => group.products)
-  const ids = new Set(groupProducts.map(product => product.id))
-  return [...groupProducts, ...realProducts.value.filter(product => !ids.has(product.id))].slice(0, 18)
-})
-
-const displayProducts = computed<CatalogProduct[]>(() =>
-  lookGroups.value.length > 0 ? mergedProducts.value : realProducts.value)
-
 const catalogPending = computed(() => recommendationStatus.value === 'pending')
-
-async function refreshAll() {
-  if (lookError.value) await refreshLooks()
-  if (recommendationError.value) await refreshRecommendations()
-}
 
 function productImage(product: CatalogProduct) {
   return catalogImages(product)[0]?.url ?? ''
@@ -85,45 +38,29 @@ useHead(() => ({
 <template>
   <div class="editorial-page">
     <StoreHeader />
-    <main :aria-busy="lookStatus === 'pending' || catalogPending">
+    <main :aria-busy="catalogPending">
       <section class="page-masthead">
         <p class="masthead-kicker">Operations / Editorial</p>
         <h1>Fit as a<br>sequence.</h1>
         <p class="masthead-lede">Looks are arranged in scenes, then linked directly to live catalog products.</p>
       </section>
 
-      <section class="look-zone">
-        <div v-if="lookStatus === 'pending'" class="look-skeleton" role="status" aria-live="polite" aria-busy="true">
-          <article v-for="index in 2" :key="index" aria-hidden="true" />
-        </div>
-        <div v-else-if="lookError && activeGroups.length === 0" class="look-state" role="alert" aria-live="assertive">
-          <UIcon name="i-lucide-cloud-alert" />
-          <h2>Lookbook unavailable</h2>
-          <p>The editorial groups could not be loaded. Retry or browse the live catalog instead.</p>
-          <div class="state-actions">
-            <button type="button" @click="refreshLooks()">Retry</button>
-            <NuxtLink to="/collections/shop">Browse catalog</NuxtLink>
-          </div>
-        </div>
-        <template v-else>
-          <article v-for="(look, lookIndex) in activeGroups" :key="look.group_id" class="look-scene" :class="{ alternate: lookIndex % 2 === 1 }">
+      <section v-if="sections.some(section => section.groups.some(group => group.products.length))" class="look-zone">
+        <template v-for="section in sections" :key="section.code">
+          <article v-for="group in section.groups.filter(group => group.products.length)" :key="group.code" class="look-scene">
             <div class="scene-media">
-              <img v-if="look.image_url" :src="look.image_url" :alt="look.title" loading="lazy">
-              <div v-else class="scene-placeholder" aria-hidden="true"><span>{{ String(lookIndex + 1).padStart(2, '0') }}</span></div>
+              <img v-if="group.products[0] && productImage(group.products[0])" :src="productImage(group.products[0])" :alt="group.products[0].name" loading="lazy">
             </div>
             <div class="scene-copy">
-              <p>{{ look.code.replaceAll('_', ' ') }}</p>
-              <h2>{{ look.title }}</h2>
-              <span class="scene-line" />
-              <p class="scene-subtitle">{{ look.subtitle }}</p>
-              <div v-if="look.products.length" class="scene-products">
-                <NuxtLink v-for="product in look.products.slice(0, 3)" :key="product.id" :to="`/product/${product.id}`">
-                  <img v-if="productImage(product)" :src="productImage(product)" :alt="product.name" loading="lazy">
+              <p>{{ section.eyebrow || section.title }}</p>
+              <h2>{{ group.title || section.title }}</h2>
+              <p v-if="section.subtitle" class="scene-subtitle">{{ section.subtitle }}</p>
+              <div class="scene-products">
+                <NuxtLink v-for="product in group.products.slice(0, 3)" :key="product.id" :to="`/product/${product.id}`">
                   <strong>{{ product.name }}</strong>
                   <small>{{ formatMoney(product.price) }}</small>
                 </NuxtLink>
               </div>
-              <p v-else class="scene-empty">No products are attached to this scene.</p>
             </div>
           </article>
         </template>
@@ -141,7 +78,7 @@ useHead(() => ({
           <UIcon name="i-lucide-cloud-alert" />
           <h2>Products unavailable</h2>
           <p>The recommendation request did not complete.</p>
-          <button type="button" @click="refreshAll()">Retry</button>
+          <button type="button" @click="refreshRecommendations()">Retry</button>
         </div>
         <div v-else-if="displayProducts.length === 0" class="look-state" aria-live="polite">
           <UIcon name="i-lucide-package-open" />

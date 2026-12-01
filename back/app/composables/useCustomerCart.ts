@@ -50,10 +50,10 @@ export function useCustomerCart() {
   const isBusy = computed(() => pending.value > 0 || checkoutLocked.value)
   const isLoading = computed(() => pending.value > 0)
   const pendingCleanupItems = computed(() => {
-    // The revision invalidates this view when another component saves a receipt.
+    // Checkout confirmation and receipt writes both invalidate pending lines.
     void checkoutSession.cartCleanupRevision.value
     if (!session.isAuthenticated.value) return []
-    return checkoutSession.readCartCleanups().flatMap(cleanup => cleanup.items)
+    return checkoutSession.readPendingCartCleanups().flatMap(cleanup => cleanup.items.filter(item => item.updated_at))
   })
   const pendingCleanupIds = computed(() => new Set(pendingCleanupItems.value.map(item => item.id)))
   const pendingCleanupVariantIds = computed(() => new Set(pendingCleanupItems.value.map(item => item.variant_id)))
@@ -208,9 +208,13 @@ export function useCustomerCart() {
   }
 
   async function refresh(force = false) {
-    if (!captureContext().customerId) return null
-    if (!force && cart.value && !isBusy.value) return cart.value
-    const result = await enqueue(() => api.getCart(), t('cartPage.errors.load'))
+    const context = captureContext()
+    if (!context.customerId) return null
+    if (!state.checkout) checkoutSession.recoverCartCleanup()
+    const result = !force && cart.value && !isBusy.value
+      ? cart.value
+      : await enqueue(() => api.getCart(), t('cartPage.errors.load'))
+    if (!isCurrent(context)) return null
     if (result && !state.checkout) void completeCheckout().catch(() => {})
     return result ? cart.value : null
   }
@@ -297,15 +301,22 @@ export function useCustomerCart() {
   }
 
   async function cleanCartReceipt(context: CartContext, cleanup: CheckoutCartCleanup) {
-    let remaining = [...cleanup.items]
+    const items = cleanup.items.filter(item => item.updated_at)
+    if (items.length !== cleanup.items.length) {
+      checkoutSession.writeCartCleanup(context.customerId!, cleanup.orderNo, items)
+    }
+    if (!items.length) return
+
+    let remaining = items
     let response = await api.getCart()
-    for (const item of cleanup.items) {
+    for (const item of items) {
       if (!isCurrent(context) || response.customer_id !== context.customerId) return
       const current = response.items.find(line => line.id === item.id)
       const before = cart.value
-      if (current?.variant_id === item.variant_id && current.quantity === item.quantity) {
-        // Quantity is rechecked under the cart lock; later edits must survive.
-        response = await api.removeCartItem(item.id, item.quantity)
+      if (item.updated_at && current?.variant_id === item.variant_id
+        && current.quantity === item.quantity && current.updated_at === item.updated_at) {
+        // The backend rechecks the item snapshot under the cart lock.
+        response = await api.removeCartItem(item.id, item.quantity, item.updated_at)
       }
       if (!isCurrent(context) || response.customer_id !== context.customerId) return
       const latest = response.items.find(line => line.id === item.id)

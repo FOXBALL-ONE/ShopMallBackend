@@ -1,4 +1,17 @@
 export default defineI18nLocale(() => ({
+  storeAvailability: {
+    about: { title: 'О Pelissa', description: 'История бренда пока не опубликована.' },
+    careers: { title: 'Вакансии', description: 'На сайте пока нет списка вакансий.' },
+    stores: { title: 'Магазины', description: 'Справочник магазинов пока недоступен.' },
+    sizes: { title: 'Таблица размеров', description: 'Таблица размеров пока недоступна. Подобрать размер поможет поддержка.' },
+    journal: { title: 'Журнал', description: 'Статьи журнала пока недоступны.' },
+    article: { title: 'Статья журнала', description: 'Эта статья пока недоступна.' },
+    gifts: { title: 'Подарочные карты', description: 'Покупка подарочных карт пока недоступна.' },
+    loyalty: { title: 'Программа лояльности', description: 'Баланс баллов и обмен на вознаграждения пока недоступны.' },
+    newsletter: { title: 'Рассылка', description: 'Согласие на маркетинговую рассылку можно изменить в профиле.' },
+    status: { title: 'Состояние сервисов', description: 'Состояние сервисов в реальном времени недоступно. Следите за объявлениями магазина.' },
+    returns: { title: 'Возврат и обмен', description: 'Откройте нужный заказ и обратитесь в поддержку для возврата или обмена.' },
+  },
   header: {
     notices: 'Объявления',
     help: 'Помощь',
@@ -6,6 +19,8 @@ export default defineI18nLocale(() => ({
     home: 'Главная Pelissa',
     searchProducts: 'Поиск товаров',
     account: 'Мой аккаунт',
+    wishlist: 'Избранное',
+    wishlistStorageError: 'Браузер не смог сохранить изменения в избранном.',
     cart: 'Корзина',
     mainNavigation: 'Главная навигация',
     searchPlaceholder: 'Искать кружево, купальники, домашнее бельё…',

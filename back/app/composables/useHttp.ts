@@ -1,4 +1,4 @@
-import type {FetchOptions} from "ofetch";
+import type {FetchOptions, ResponseType} from "ofetch";
 import type {ApiResult} from "~/types/http";
 
 type ParamMode = "query" | "json";
@@ -34,7 +34,8 @@ interface JwtTiming {
     expiresAt: number;
 }
 
-export interface HttpRequestOptions<T> extends Omit<FetchOptions<"json">, "baseURL" | "query" | "params" | "body"> {
+export interface HttpRequestOptions<T> extends Omit<FetchOptions<ResponseType, unknown>, "baseURL" | "query" | "params" | "body" | "responseType"> {
+    responseType?: "json" | "blob";
     method?: "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
     payloadMode?: ParamMode;
     params?: QueryParams;

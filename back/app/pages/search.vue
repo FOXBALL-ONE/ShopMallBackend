@@ -61,8 +61,8 @@ async function retrySearch() {
 }
 
 useHead(() => ({
-  title: submittedQuery.value ? `${submittedQuery.value} — Other search` : 'Other search',
-  meta: [{ name: 'description', content: 'Search the live product catalog by keyword, category, sorting and page.' }],
+  title: submittedQuery.value ? t('catalogPage.search.seoQueryTitle', { query: submittedQuery.value }) : t('catalogPage.search.seoTitle'),
+  meta: [{ name: 'description', content: t('catalogPage.search.seoDescription') }],
 }))
 </script>
 
@@ -72,9 +72,9 @@ useHead(() => ({
 
     <section class="search-cover">
       <div class="cover-inner">
-        <p>Search the archive</p>
+        <p>{{ t('catalogPage.search.eyebrow') }}</p>
         <h1 v-if="submittedQuery">“{{ submittedQuery }}”</h1>
-        <h1 v-else>Find the exact<br>piece you meant.</h1>
+        <h1 v-else>{{ t('catalogPage.search.title') }}</h1>
         <form class="search-main-form" role="search" @submit.prevent="submitSearch">
           <label class="sr-only" for="other-product-search">{{ t('catalogPage.search.label') }}</label>
           <input
@@ -85,19 +85,19 @@ useHead(() => ({
             :placeholder="t('catalogPage.search.placeholder')"
           >
           <button type="submit">
-            Search <UIcon name="i-lucide-arrow-right" />
+            {{ t('catalogPage.search.submit') }} <UIcon name="i-lucide-arrow-right" />
           </button>
         </form>
-        <p class="coverage">Keyword queries run against the live catalog product endpoint. Results are not simulated.</p>
+        <p class="coverage">{{ t('catalogPage.search.coverage') }}</p>
       </div>
     </section>
 
     <section class="search-body">
       <div class="results-heading">
         <div>
-          <p>{{ submittedQuery ? 'Matches' : 'Browse' }}</p>
-          <h2 v-if="submittedQuery">Results for {{ submittedQuery }}</h2>
-          <h2 v-else>All pieces</h2>
+          <p>{{ t(submittedQuery ? 'catalogPage.search.resultsEyebrow' : 'catalogPage.search.exploreEyebrow') }}</p>
+          <h2 v-if="submittedQuery">{{ t('catalogPage.search.resultsFor', { query: submittedQuery }) }}</h2>
+          <h2 v-else>{{ t('catalogPage.search.allPieces') }}</h2>
         </div>
         <span v-if="status === 'success' && !error" aria-live="polite">
           {{ t('catalogPage.search.matches', pagination?.total_items ?? 0) }}
@@ -147,8 +147,7 @@ useHead(() => ({
       </div>
       <div v-else-if="error" class="result-state" role="alert">
         <UIcon name="i-lucide-cloud-alert" />
-        <h2>Search failed</h2>
-        <p>The catalog service returned an error. Retry without losing the current filters.</p>
+        <h2>{{ t('catalogPage.search.loadFailed') }}</h2>
         <button class="state-button" type="button" @click="retrySearch()">{{ t('common.actions.retry') }}</button>
       </div>
       <div v-else-if="results.length" class="result-grid">
@@ -161,9 +160,9 @@ useHead(() => ({
       </div>
       <div v-else class="result-state">
         <UIcon name="i-lucide-search-x" />
-        <h2>No matching pieces</h2>
-        <p>Shorten the keyword or clear a category filter.</p>
-        <button class="state-button" type="button" @click="resetSearch">Clear search</button>
+        <h2>{{ t('catalogPage.search.emptyEyebrow') }}</h2>
+        <p>{{ t('catalogPage.search.emptyCopy') }}</p>
+        <button class="state-button" type="button" @click="resetSearch">{{ t('catalogPage.search.clear') }}</button>
       </div>
 
       <nav
@@ -171,16 +170,16 @@ useHead(() => ({
         class="catalog-pagination"
         :aria-label="t('catalogPage.pagination.label')"
       >
-        <button type="button" :disabled="page <= 1" @click="changePage(page - 1)">Previous</button>
+        <button type="button" :disabled="page <= 1" @click="changePage(page - 1)">{{ t('catalogPage.pagination.previous') }}</button>
         <span aria-live="polite">{{ t('catalogPage.pagination.page', { current: page, total: Math.max(1, pagination?.total_pages ?? 1) }) }}</span>
-        <button type="button" :disabled="page >= (pagination?.total_pages ?? 1)" @click="changePage(page + 1)">Next</button>
+        <button type="button" :disabled="page >= (pagination?.total_pages ?? 1)" @click="changePage(page + 1)">{{ t('catalogPage.pagination.next') }}</button>
       </nav>
     </section>
 
     <section v-if="filterCategories.length && !categoryStatus.includes('pending')" class="discover">
       <div class="discover-inner">
-        <p>Discover</p>
-        <h2>Move through categories</h2>
+        <p>{{ t('catalogPage.search.discoverEyebrow') }}</p>
+        <h2>{{ t('catalogPage.search.discoverTitle') }}</h2>
         <div class="discover-grid">
           <NuxtLink
             v-for="category in filterCategories.slice(0, 3)"

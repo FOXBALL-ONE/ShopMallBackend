@@ -1,4 +1,4 @@
-import { catalogDetailMessages } from '../../../app/i18n/catalog-detail'
+import { catalogDetailMessages } from '../../../../app/i18n/catalog-detail'
 
 export default defineI18nLocale(() => ({
   ...catalogDetailMessages['ru-RU'],

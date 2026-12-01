@@ -51,14 +51,11 @@ async function loadOverview() {
     if (ordersResult.status === 'fulfilled') orders.value = ordersResult.value.list || []
     if (cartResult.status === 'fulfilled') cart.value = cartResult.value
     if (addressResult.status === 'fulfilled') addresses.value = addressResult.value.list || []
-    const failures = [profileResult, ordersResult, cartResult, addressResult].filter(result => result.status === 'rejected')
-    if (failures.length && !profile.value && !orders.value.length && !cart.value) {
-      throw failures[0].status === 'rejected' ? failures[0].reason : new Error('Account unavailable.')
+    const failure = [profileResult, ordersResult, cartResult, addressResult].find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') {
+      if (!profile.value && !orders.value.length && !cart.value) throw failure.reason
+      requestError.value = customerRequestMessage(failure.reason, 'Some account details could not be loaded.')
     }
-    if (failures.length) requestError.value = customerRequestMessage(
-      failures[0].status === 'rejected' ? failures[0].reason : null,
-      'Some account details could not be loaded.'
-    )
   } catch (error: unknown) {
     requestError.value = customerRequestMessage(error, 'Account could not be loaded.')
   } finally {

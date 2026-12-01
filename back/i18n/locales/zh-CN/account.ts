@@ -381,6 +381,8 @@ export default defineI18nLocale(() => ({
     status: { ALL: '全部请求', OPEN: '待处理', IN_PROGRESS: '处理中', RESOLVED: '已解决', CLOSED: '已关闭' },
     results: '本页共 {count} 条请求',
     errors: {
+      expiredCreate: '请先核对工单列表中是否已有上次提交的工单，确认需要新建后再提交。',
+      expiredReply: '请先核对会话中是否已有上次发送的回复，确认需要发送新回复后再提交。',
       account: '暂时无法确认账户访问权限。',
       preselect: '无法预选此订单，请在下方选择其他订单。',
       load: '暂时无法加载客服请求。',
@@ -418,6 +420,8 @@ export default defineI18nLocale(() => ({
       requestClosedCopy: '感谢你告知我们问题已经解决。',
       requestNotClosed: '请求未关闭',
     },
+    confirmExpiredCreate: '已核对工单列表，确认创建一张新工单吗？',
+    confirmExpiredReply: '已核对会话，确认发送一条新回复吗？',
     closeConfirm: '确定关闭此客服请求吗？关闭后将无法继续从账户中回复。',
     refresh: '刷新',
     refreshing: '正在刷新…',

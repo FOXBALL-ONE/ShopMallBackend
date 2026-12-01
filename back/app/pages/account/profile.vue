@@ -108,25 +108,25 @@ function closeAddressForm() {
   resetAddressForm()
 }
 
-function buildProfileInput(): CustomerProfileUpdateInput {
-  const phone = profileForm.phone.trim()
+function buildProfileInput(current: CustomerProfile): CustomerProfileUpdateInput {
+  const currentLocale = isStorefrontLocale(current.locale) ? current.locale : 'en-US'
   return {
-    first_name: profileForm.firstName.trim(),
-    last_name: profileForm.lastName.trim(),
-    ...(phone ? { phone } : {}),
-    birthday: profileForm.birthday || undefined,
-    locale: profileForm.locale,
-    currency: profileForm.currency,
-    avatar: profileForm.avatar.trim() || undefined,
-    marketing_consent: profileForm.marketingConsent
+    first_name: profileForm.firstName === current.first_name ? undefined : profileForm.firstName.trim(),
+    last_name: profileForm.lastName === current.last_name ? undefined : profileForm.lastName.trim(),
+    phone: profileForm.phone === (current.phone ?? '') ? undefined : profileForm.phone.trim(),
+    avatar: profileForm.avatar === (current.avatar ?? '') ? undefined : profileForm.avatar.trim(),
+    locale: profileForm.locale === currentLocale ? undefined : profileForm.locale,
+    currency: profileForm.currency === (current.currency || 'USD') ? undefined : profileForm.currency,
+    birthday: profileForm.birthday === (current.birthday ?? '') ? undefined : profileForm.birthday,
+    marketing_consent: profileForm.marketingConsent === current.marketing_consent ? undefined : profileForm.marketingConsent
   }
 }
 
-function validateProfile() {
-  if (profileForm.firstName.trim().length > 50 || profileForm.lastName.trim().length > 50) {
+function validateProfile(input: CustomerProfileUpdateInput) {
+  if ((input.first_name?.length ?? 0) > 50 || (input.last_name?.length ?? 0) > 50) {
     return 'Each name may contain at most 50 characters.'
   }
-  if (profileForm.phone.trim() && !/^\+[1-9]\d{7,14}$/.test(profileForm.phone.trim())) {
+  if (input.phone && !/^\+[1-9]\d{7,14}$/.test(input.phone)) {
     return 'Phone must use E.164 format, for example +12025550123.'
   }
   return ''
@@ -134,16 +134,18 @@ function validateProfile() {
 
 async function saveProfile() {
   const userId = session.userId.value
-  profileError.value = validateProfile()
-  if (!userId || profileError.value) return
+  if (!userId || !profile.value) return
+  const input = buildProfileInput(profile.value)
+  profileError.value = validateProfile(input)
+  if (profileError.value) return
 
   isSavingProfile.value = true
   try {
-    const updated = await api.updateProfile(userId, buildProfileInput())
+    const updated = await api.updateProfile(userId, input)
     if (profile.value) {
       profile.value = { ...profile.value, ...updated, marketing_consent: updated.marketing_consent }
     }
-    if (isStorefrontLocale(updated.locale)) await setStorefrontLocale(updated.locale)
+    if (input.locale && isStorefrontLocale(updated.locale)) await setStorefrontLocale(updated.locale)
     toast.add({ title: 'Profile saved', description: 'Your details are up to date.', color: 'success' })
   } catch (error: unknown) {
     profileError.value = customerRequestMessage(error, 'Profile could not be saved.')
@@ -312,7 +314,6 @@ async function loadProfilePage() {
     const [profileResult, addressResult] = await Promise.all([api.getProfile(userId), api.getAddresses()])
     profile.value = profileResult
     syncProfileForm(profileResult)
-    if (isStorefrontLocale(profileResult.locale)) await setStorefrontLocale(profileResult.locale)
     addresses.value = addressResult.list || []
   } catch (error: unknown) {
     profileError.value = customerRequestMessage(error, 'Account details are temporarily unavailable.')
@@ -377,7 +378,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section class="account-panel">
+      <section v-if="profile" class="account-panel">
         <div class="panel-heading"><div><p class="kicker">Personal details</p><h2>Edit your record</h2></div><span class="panel-index">01</span></div>
         <form class="record-form" @submit.prevent="saveProfile">
           <label><span>First name</span><input v-model="profileForm.firstName" type="text" maxlength="50" autocomplete="given-name"></label>
@@ -395,7 +396,7 @@ onBeforeUnmount(() => {
         </form>
       </section>
 
-      <section id="addresses" class="account-panel">
+      <section v-if="profile" id="addresses" class="account-panel">
         <div class="panel-heading"><div><p class="kicker">Delivery</p><h2>Saved addresses</h2></div><button class="outline-action" type="button" @click="addressFormOpen ? closeAddressForm() : openNewAddress()">{{ addressFormOpen ? 'Close' : 'Add address' }}</button></div>
         <div v-if="addressError && !addressFormOpen" class="inline-error" role="alert"><UIcon name="i-lucide-circle-alert" />{{ addressError }}</div>
 

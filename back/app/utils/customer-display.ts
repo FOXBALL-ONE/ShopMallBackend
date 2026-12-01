@@ -68,10 +68,15 @@ export function customerCanRefundOrder(order: OrderPaymentState | null | undefin
 }
 
 export function customerOrderDisplayStatus(order: OrderPaymentState) {
+  if (order.status === 'REFUNDED' && order.payment_status === 'CANCELLED') return order.payment_status
   if (['PROCESSING', 'REFUNDING', 'REFUND_FAILED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(order.payment_status)) {
     return order.payment_status
   }
   return order.status
+}
+
+export function customerOrderPaymentLabelKey(order: OrderPaymentState) {
+  return order.payment_cancellation_pending ? 'customerPayment.cancelling' : `orderPaymentStatus.${order.payment_status}`
 }
 
 export function customerPaymentResultState(order: OrderPaymentState) {

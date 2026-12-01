@@ -73,17 +73,18 @@ function scheduleVerification() {
 async function verifyPayment() {
   if (verificationTimer) { clearTimeout(verificationTimer); verificationTimer = null }
   if (disposed || !isPolling.value) return
+  const customerId = session.userId.value
   if (state.value !== 'processing') state.value = 'verifying'
   attempts.value += 1
   try {
     const payment = await api.getOrderPayment(orderNo.value)
-    if (disposed) return
+    if (disposed || session.userId.value !== customerId) return
     if (payment.order_no !== orderNo.value) throw new Error('Payment record does not match this order.')
     if (applyPaymentState(payment)) {
       isPolling.value = false
       if (customerPaymentResultState(payment) === 'success' && order.value && !order.value.paid_at) {
         const confirmed = await api.getOrder(orderNo.value).catch(() => null)
-        if (!disposed && confirmed) order.value.paid_at = confirmed.paid_at
+        if (!disposed && session.userId.value === customerId && confirmed) order.value.paid_at = confirmed.paid_at
       }
       return
     }
@@ -91,7 +92,7 @@ async function verifyPayment() {
     isPolling.value = false
     if (state.value !== 'processing') { state.value = 'pending'; message.value = 'Verification paused. Check again shortly.' }
   } catch (error: unknown) {
-    if (disposed) return
+    if (disposed || session.userId.value !== customerId) return
     isPolling.value = false
     state.value = 'error'
     message.value = customerRequestMessage(error, 'Payment status is temporarily unavailable.')
@@ -105,13 +106,14 @@ async function loadResult() {
   message.value = ''
   try {
     const orderResult = await api.getOrder(orderNo.value)
-    if (disposed) return
+    if (disposed || session.userId.value !== userId) return
+    if (orderResult.order_no !== orderNo.value) throw new Error('Payment record does not match this order.')
     order.value = orderResult
     if (applyPaymentState(orderResult)) return
     isPolling.value = true
     await verifyPayment()
   } catch (error: unknown) {
-    if (disposed) return
+    if (disposed || session.userId.value !== userId) return
     state.value = 'error'
     message.value = customerRequestMessage(error, 'Payment result could not be loaded.')
   }

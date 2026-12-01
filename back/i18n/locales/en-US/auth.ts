@@ -37,6 +37,7 @@ export default defineI18nLocale(() => ({
       createAccount: 'Create account',
     },
     login: {
+      alreadySignedIn: 'You are already signed in. Continuing may switch the current session.',
       eyebrow: 'WELCOME BACK',
       titleStart: 'Your space,',
       titleEmphasis: 'waiting.',
@@ -117,6 +118,19 @@ export default defineI18nLocale(() => ({
         good: 'Good',
         strong: 'Strong',
       },
+    },
+    security: {
+      title: 'Account security',
+      eyebrow: 'Account protection',
+      instructions: 'Enter your current password and the six-digit code from your email. Use 8 to 72 characters for your new password.',
+      currentPassword: 'Current password',
+      change: 'Change password',
+      changed: 'Password changed',
+      signInAgain: 'Sign in with your new password.',
+      unconfirmed: 'The password change was not confirmed.',
+      failed: 'Password could not be changed.',
+      twoStep: 'Two-step verification',
+      twoStepUnavailable: 'Two-step sign-in settings are currently unavailable.',
     },
     password: {
       show: 'Show password',

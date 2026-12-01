@@ -8,7 +8,7 @@ const {
   profile, tickets, activeFilter, statusFilterOptions, page, totalPages, pageLabel, resultLabel,
   isLoading, isRefreshing, requestError, setFilter, changePage, refreshSupport, retrySeconds,
   ticketForm, serviceOptions, priorityOptions, isCreateFormOpen, isCreating, createError, openCreateForm,
-  closeCreateForm, createTicket, orderSearch, orderError, availableOrderOptions, isLoadingOrders,
+  closeCreateForm, createTicket, createReview, orderSearch, orderError, availableOrderOptions, isLoadingOrders,
   isSearchingOrder, isVerifyingOrder, hasMoreOrders, searchOrder, loadMoreOrders,
   selectedTicketId, ticketDetail, detailPanel, isDetailLoading, detailError, historyError, attachmentError,
   ticketTimeline, selectedTicketIsClosed, openTicket, loadDetail, canLoadEarlierMessages,
@@ -34,7 +34,7 @@ const {
 
       <section v-if="isCreateFormOpen" class="create-panel">
         <div class="create-heading"><div><p class="kicker">New request</p><h2>Describe what you need</h2></div><p>Pre-sales questions and after-sales requests use the same private thread.</p></div>
-        <form class="record-form" @submit.prevent="createTicket">
+        <form class="record-form" @submit.prevent="createTicket()">
           <label><span>Help type</span><select v-model="ticketForm.serviceType" :disabled="isCreating"><option v-for="value in serviceOptions" :key="value" :value="value">{{ serviceTypeLabel(value) }}</option></select></label>
           <label><span>Priority</span><select v-model="ticketForm.priority" :disabled="isCreating"><option v-for="value in priorityOptions" :key="value" :value="value">{{ priorityLabel(value) }}</option></select></label>
           <div v-if="ticketForm.serviceType === 'AFTER_SALES'" class="support-order-picker span-two">
@@ -57,8 +57,24 @@ const {
           <label class="span-two"><span>Subject <small>{{ ticketForm.subject.trim().length }}/120</small></span><input v-model="ticketForm.subject" :disabled="isCreating" type="text" maxlength="120" autocomplete="off"></label>
           <label class="span-two"><span>Message <small>{{ ticketForm.content.trim().length }}/5000</small></span><textarea v-model="ticketForm.content" :disabled="isCreating" rows="5" maxlength="5000" /></label>
           <div v-if="createError" class="inline-error span-two" role="alert"><UIcon name="i-lucide-circle-alert" />{{ createError }}</div>
+          <ul v-if="createReview?.candidates.length" class="span-two review-candidates" :aria-label="t('accountSupport.requestList')">
+            <li v-for="candidate in createReview.candidates" :key="candidate.id">
+              <span>{{ t('accountSupport.requestNumber', { number: candidate.id }) }} · {{ candidate.subject }} · {{ ticketStatusLabel(candidate.status) }} · {{ formatDate(candidate.created_at, 'long') }}</span>
+              <button class="open-button" type="button" :aria-expanded="selectedTicketId === candidate.id" @click="openTicket(candidate.id, true)">
+                {{ t(selectedTicketId === candidate.id ? 'accountSupport.close' : 'accountSupport.open') }}
+              </button>
+            </li>
+          </ul>
           <p v-if="retrySeconds.create" class="span-two" role="status">{{ t('accountSupport.retryAfter', { seconds: retrySeconds.create }) }}</p>
-          <div class="form-actions span-two"><button class="ghost-action" type="button" :disabled="isCreating" @click="closeCreateForm">Cancel</button><button class="primary-action" type="submit" :disabled="isCreating || isVerifyingOrder || !!retrySeconds.create"><UIcon :name="isCreating ? 'i-lucide-loader-circle' : 'i-lucide-send'" :class="{ spin: isCreating }" />{{ isCreating ? 'Sending…' : 'Send request' }}</button></div>
+          <div class="form-actions span-two">
+            <button class="ghost-action" type="button" :disabled="isCreating" @click="closeCreateForm">Cancel</button>
+            <button v-if="createReview" class="primary-action" type="button" :disabled="isCreating || isVerifyingOrder || !!retrySeconds.create" @click="createTicket(true)">
+              <UIcon name="i-lucide-message-square-plus" /> {{ t('accountSupport.newRequest') }}
+            </button>
+            <button v-else class="primary-action" type="submit" :disabled="isCreating || isVerifyingOrder || !!retrySeconds.create">
+              <UIcon :name="isCreating ? 'i-lucide-loader-circle' : 'i-lucide-send'" :class="{ spin: isCreating }" />{{ isCreating ? 'Sending…' : 'Send request' }}
+            </button>
+          </div>
         </form>
       </section>
 
@@ -181,6 +197,8 @@ const {
 .record-form textarea { min-height: 110px; padding: 11px; resize: vertical; line-height: 1.55; }
 .record-form input:focus, .record-form select:focus, .record-form textarea:focus { border-color: var(--store-wine); box-shadow: 0 0 0 3px rgba(154,64,85,.1); }
 .span-two { grid-column: 1 / -1; }
+.review-candidates { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.review-candidates li { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
 .form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
 .inline-error { display: flex; align-items: flex-start; gap: 8px; color: #9d3f4b; font-size: 11px; line-height: 1.5; }
 .inline-error .iconify { width: 15px; height: 15px; flex: 0 0 auto; }
