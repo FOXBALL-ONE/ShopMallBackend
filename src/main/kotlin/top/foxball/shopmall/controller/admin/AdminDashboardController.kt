@@ -42,6 +42,8 @@ class AdminDashboardController(
             val delivered: Long,
             val completed: Long,
             val cancelled: Long,
+            val refunding: Long,
+            val refunded: Long,
         )
 
         data class ShipmentData(
@@ -70,6 +72,7 @@ class AdminDashboardController(
 
         data class Response(
             val orders: OrderData,
+            @param:JsonProperty("fulfillment_pending_orders") val fulfillmentPendingOrders: Long,
             val shipments: ShipmentData,
             val tickets: TicketData,
             val products: ProductData,
@@ -84,7 +87,10 @@ class AdminDashboardController(
                 delivered = summary.deliveredOrders,
                 completed = summary.completedOrders,
                 cancelled = summary.cancelledOrders,
+                refunding = summary.refundingOrders,
+                refunded = summary.refundedOrders,
             ),
+            fulfillmentPendingOrders = summary.fulfillmentPendingOrders,
             shipments = ShipmentData(
                 labelPending = summary.labelPendingShipments,
                 labelCreated = summary.labelCreatedShipments,

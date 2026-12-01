@@ -1,14 +1,15 @@
 package top.foxball.shopmall.service.impl
 
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.SupportTicketStatus
-import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.AdminDashboardReportRepository
+import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.ProductRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.ShipmentRepository
@@ -25,7 +26,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 
 @Service
-@Transactional(readOnly = true)
+@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 class AdminDashboardServiceImpl(
     private val orderRepository: OrderRepository,
     private val shipmentRepository: ShipmentRepository,
@@ -44,6 +45,9 @@ class AdminDashboardServiceImpl(
             deliveredOrders = orderRepository.countByStatus(OrderStatus.DELIVERED),
             completedOrders = orderRepository.countByStatus(OrderStatus.COMPLETED),
             cancelledOrders = orderRepository.countByStatus(OrderStatus.CANCELLED),
+            refundingOrders = orderRepository.countByStatus(OrderStatus.REFUNDING),
+            refundedOrders = orderRepository.countByStatus(OrderStatus.REFUNDED),
+            fulfillmentPendingOrders = orderRepository.countFulfillmentPending(),
             labelPendingShipments = shipmentRepository.countByStatus(ShipmentStatus.LABEL_PENDING),
             labelCreatedShipments = shipmentRepository.countByStatus(ShipmentStatus.LABEL_CREATED),
             cancelPendingShipments = shipmentRepository.countByStatus(ShipmentStatus.CANCEL_PENDING),

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import top.foxball.shopmall.entity.jdbc.OrderStatus
 import top.foxball.shopmall.repository.AdminDailyCustomerCount
 import top.foxball.shopmall.repository.AdminDailyOrderCount
 import top.foxball.shopmall.repository.AdminDailyRevenue
@@ -36,6 +37,19 @@ class AdminDashboardServiceImplTest {
         reportRepository,
         adminAccessService,
     )
+
+    @Test
+    fun `summary counts fulfillment through the admin query and includes refund states`() {
+        `when`(orderRepository.countFulfillmentPending()).thenReturn(3)
+        `when`(orderRepository.countByStatus(OrderStatus.REFUNDING)).thenReturn(1)
+        `when`(orderRepository.countByStatus(OrderStatus.REFUNDED)).thenReturn(2)
+
+        val summary = service.summary(adminId = 99, lowStockThreshold = 5)
+
+        assertEquals(3L, summary.fulfillmentPendingOrders)
+        assertEquals(1L, summary.refundingOrders)
+        assertEquals(2L, summary.refundedOrders)
+    }
 
     @Test
     fun `operations compares equal periods and fills missing dates`() {

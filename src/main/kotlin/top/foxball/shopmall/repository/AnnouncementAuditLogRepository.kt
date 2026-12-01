@@ -7,4 +7,6 @@ import top.foxball.shopmall.entity.jdbc.AnnouncementAuditLog
 
 interface AnnouncementAuditLogRepository : JpaRepository<AnnouncementAuditLog, Long> {
     fun findAllByAnnouncementIdOrderByCreatedAtDescIdDesc(announcementId: Long, pageable: Pageable): Page<AnnouncementAuditLog>
+
+    fun existsByAnnouncementIdAndPublicationEvidence(announcementId: Long, publicationEvidence: Int): Boolean
 }

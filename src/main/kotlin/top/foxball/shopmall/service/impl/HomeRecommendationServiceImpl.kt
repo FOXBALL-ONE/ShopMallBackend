@@ -22,8 +22,10 @@ import top.foxball.shopmall.handler.ParamErrorException
 import top.foxball.shopmall.repository.HomeRecommendationPlanRepository
 import top.foxball.shopmall.repository.ProductCategoryRepository
 import top.foxball.shopmall.repository.ProductRepository
+import top.foxball.shopmall.repository.TagRepository
 import top.foxball.shopmall.service.HomeRecommendationCache
 import top.foxball.shopmall.service.HomeRecommendationService
+import top.foxball.shopmall.service.publicationContentError
 import java.time.Clock
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -39,13 +41,22 @@ class HomeRecommendationServiceImpl(
     @Value("\${shopmall.home-recommendation.time-zone:Asia/Shanghai}") recommendationTimeZone: String,
     @Value("\${shopmall.home-recommendation.cache-ttl-seconds:60}") private val cacheTtlSeconds: Long,
     transactionManager: PlatformTransactionManager,
+    private val tagRepository: TagRepository,
 ) : HomeRecommendationService {
     private val recommendationZoneId = ZoneId.of(recommendationTimeZone)
     private val logger = LoggerFactory.getLogger(javaClass)
     private val readTransaction = TransactionTemplate(transactionManager).apply {
         isReadOnly = true
         propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
+        isolationLevel = TransactionDefinition.ISOLATION_REPEATABLE_READ
     }
+
+    private data class SelectedProduct(
+        val product: Product,
+        val strategy: HomeRecommendationGroup.Strategy,
+        val customBadge: String? = null,
+        val showStrategyBadge: Boolean = true,
+    )
 
     override fun current(sectionLimit: Int, productLimitPerGroup: Int?): HomeRecommendationService.ResolvedPlan {
         if (sectionLimit !in 1..20) throw ParamErrorException("section_limit 必须在 1 到 20 之间")
@@ -58,68 +69,87 @@ class HomeRecommendationServiceImpl(
             productLimitPerGroup,
             ::now,
         ) {
-            val currentTime = now()
+            val channel = HomeRecommendationPlan.Channel.CUSTOMER_WEB
             var boundary: LocalDateTime? = null
+            var crossedBoundary: LocalDateTime? = null
             try {
-                val resolved = requireNotNull(readTransaction.execute {
-                    // 已批准的排期在生效时即可读取，避免等待定时任务改状态时再次缓存旧方案。
-                    val plan = listOf(HomeRecommendationPlan.Status.PUBLISHED, HomeRecommendationPlan.Status.SCHEDULED)
-                        .mapNotNull { status ->
-                            planRepository.findCurrent(
-                                HomeRecommendationPlan.Channel.CUSTOMER_WEB, status, currentTime, PageRequest.of(0, 1),
-                            ).firstOrNull()
-                        }
-                        .maxWithOrNull(
-                            compareBy<HomeRecommendationPlan> { it.effectiveFrom }
-                                .thenBy { it.publishedAt }.thenBy { it.id },
+                repeat(2) {
+                    val currentTime = now()
+                    val resolved = requireNotNull(readTransaction.execute {
+                        val currentPlans = planRepository.findCurrentCandidates(channel.name, currentTime)
+                        val published = currentPlans.firstOrNull { it.status == HomeRecommendationPlan.Status.PUBLISHED }
+                        val scheduled = currentPlans.firstOrNull { it.status == HomeRecommendationPlan.Status.SCHEDULED }
+                        boundary = listOfNotNull(published?.effectiveUntil, scheduled?.effectiveUntil).minOrNull()
+                        val nextPlan = planRepository.findAll(
+                            Specification<HomeRecommendationPlan> { root, _, cb ->
+                                cb.and(
+                                    cb.equal(root.get<HomeRecommendationPlan.Channel>("channel"), channel),
+                                    root.get<HomeRecommendationPlan.Status>("status").`in`(
+                                        HomeRecommendationPlan.Status.PUBLISHED, HomeRecommendationPlan.Status.SCHEDULED,
+                                    ),
+                                    cb.greaterThan(root.get("effectiveFrom"), currentTime),
+                                )
+                            },
+                            PageRequest.of(0, 1, Sort.by("effectiveFrom").ascending()),
+                        ).content.firstOrNull()
+                        boundary = listOfNotNull(boundary, scheduled?.effectiveUntil, nextPlan?.effectiveFrom).minOrNull()
+                        val newest = listOfNotNull(published, scheduled).maxWithOrNull(
+                            compareBy<HomeRecommendationPlan> { it.effectiveFrom }.thenBy { it.publishedAt }.thenBy { it.id },
                         )
-                    boundary = plan?.effectiveUntil
-                    val nextPlan = planRepository.findAll(
-                        Specification<HomeRecommendationPlan> { root, _, cb ->
-                            cb.and(
-                                cb.equal(root.get<HomeRecommendationPlan.Channel>("channel"), HomeRecommendationPlan.Channel.CUSTOMER_WEB),
-                                root.get<HomeRecommendationPlan.Status>("status").`in`(
-                                    HomeRecommendationPlan.Status.PUBLISHED, HomeRecommendationPlan.Status.SCHEDULED,
-                                ),
-                                cb.greaterThan(root.get("effectiveFrom"), currentTime),
-                            )
-                        },
-                        PageRequest.of(0, 1, Sort.by("effectiveFrom").ascending()),
-                    ).content.firstOrNull()
-                    boundary = listOfNotNull(boundary, nextPlan?.effectiveFrom).minOrNull()
-                    val value = if (plan == null) {
-                        resolveDefault(sectionLimit, productLimitPerGroup, currentTime)
-                    } else {
-                        resolvePlan(plan, sectionLimit, productLimitPerGroup, currentTime, fallback = false)
-                    }
-                    value.copy(expiresAt = minOf(value.expiresAt, boundary ?: value.expiresAt))
-                })
-                if (resolved.expiresAt <= now()) {
-                    throw IllegalStateException("Recommendation expired while loading")
+                        // 排期在调度前也可见，但必须先按完整配置复验商品，不受请求截断参数影响。
+                        val approvedSchedule = if (scheduled != null && newest === scheduled) {
+                            val full = resolvePlan(scheduled, 20, null, currentTime, fallback = false, useDefaultFallback = false)
+                            full.takeIf { it.publicationContentError(scheduled) == null }
+                        } else {
+                            null
+                        }
+                        val plan = if (approvedSchedule != null) scheduled else published
+                        boundary = listOfNotNull(plan?.effectiveUntil, nextPlan?.effectiveFrom).minOrNull()
+                        val value = when {
+                            plan == null -> resolveDefault(sectionLimit, productLimitPerGroup, currentTime)
+                            approvedSchedule != null && sectionLimit >= plan.sections.size && productLimitPerGroup == null &&
+                                (!plan.fallbackEnabled || approvedSchedule.sections.any { it.groups.isNotEmpty() }) -> approvedSchedule
+                            else -> resolvePlan(plan, sectionLimit, productLimitPerGroup, currentTime, fallback = false)
+                        }
+                        value.copy(
+                            expiresAt = minOf(value.expiresAt, boundary ?: value.expiresAt),
+                            scheduleBoundary = boundary,
+                        )
+                    })
+                    if (resolved.expiresAt > now()) return@getOrLoadCurrent resolved
+                    // 下一次读取使用新的事务快照；故障时仍禁止复用跨过该切换点的旧缓存。
+                    crossedBoundary = listOfNotNull(crossedBoundary, resolved.scheduleBoundary).minOrNull()
                 }
-                resolved
+                error("Recommendation expired while loading on both attempts")
             } catch (error: Exception) {
                 val failedAt = now()
+                val retryAt = failedAt.plusSeconds(cacheTtlSeconds.coerceIn(1, 5))
                 homeRecommendationCache.getLastSuccessful(
-                    HomeRecommendationPlan.Channel.CUSTOMER_WEB,
+                    channel,
                     sectionLimit,
                     productLimitPerGroup,
                 )?.let { successfulSnapshot ->
-                    logger.warn(
-                        "Home recommendation load failed; serving the most recent successful snapshot " +
-                            "(sectionLimit={}, productLimitPerGroup={})",
-                        sectionLimit,
-                        productLimitPerGroup,
-                        error,
+                    val reuseUntil = minOf(
+                        successfulSnapshot.expiresAt.plusSeconds(cacheTtlSeconds.coerceIn(1, 60)),
+                        successfulSnapshot.scheduleBoundary ?: LocalDateTime.MAX,
+                        crossedBoundary ?: LocalDateTime.MAX,
+                        boundary ?: LocalDateTime.MAX,
                     )
-                    return@getOrLoadCurrent successfulSnapshot.copy(
-                        degraded = true,
-                        requestId = "rec_${UUID.randomUUID().toString().replace("-", "")}",
-                        generatedAt = failedAt,
-                    )
+                    if (failedAt < reuseUntil) {
+                        logger.warn(
+                            "Home recommendation load failed; serving the most recent successful snapshot " +
+                                "(sectionLimit={}, productLimitPerGroup={})",
+                            sectionLimit,
+                            productLimitPerGroup,
+                            error,
+                        )
+                        return@getOrLoadCurrent successfulSnapshot.copy(
+                            degraded = true,
+                            expiresAt = minOf(retryAt, reuseUntil),
+                        )
+                    }
                 }
-                val retryAt = failedAt.plusSeconds(cacheTtlSeconds.coerceIn(1, 5))
-                val expiresAt = minOf(retryAt, boundary ?: retryAt).coerceAtLeast(failedAt)
+                val expiresAt = minOf(retryAt, boundary?.takeIf { it > failedAt } ?: retryAt)
                 logger.warn(
                     "Home recommendation load failed; serving empty fallback until {} (sectionLimit={}, productLimitPerGroup={})",
                     expiresAt, sectionLimit, productLimitPerGroup, error,
@@ -196,8 +226,19 @@ class HomeRecommendationServiceImpl(
             )
         }
         val sections = mutableListOf<HomeRecommendationService.ResolvedSection>()
-        plan.sections.sortedWith(compareBy(HomeRecommendationSection::sortOrder, HomeRecommendationSection::id))
+        val configuredSections = plan.sections.sortedWith(compareBy(HomeRecommendationSection::sortOrder, HomeRecommendationSection::id))
             .take(sectionLimit)
+        val tagFilters = configuredSections.flatMap { it.groups }
+            .filter {
+                it.selectionMode != HomeRecommendationGroup.SelectionMode.MANUAL ||
+                    it.fallbackStrategy != HomeRecommendationGroup.FallbackStrategy.NONE
+            }
+            .mapNotNull { it.tagId }
+            .toSet()
+        val inactiveTagFilters = if (tagFilters.isEmpty()) emptySet() else {
+            tagFilters - tagRepository.findAllById(tagFilters).filter { it.active }.mapNotNull { it.id }.toSet()
+        }
+        configuredSections
             .forEach { section ->
                 val seenBeforeSection = globallySeen.toSet()
                 val seenInSection = linkedSetOf<Long>()
@@ -213,6 +254,7 @@ class HomeRecommendationServiceImpl(
                             excludedIds = if (plan.deduplicateAcrossSections) seenBeforeSection else emptySet(),
                             manualProducts = manualProducts,
                             currentTime = currentTime,
+                            allowAutomaticSelection = group.tagId !in inactiveTagFilters,
                         )
                         seenInSection += resolved.products.map { it.product.id }
                         resolved.takeIf { it.products.isNotEmpty() }
@@ -234,7 +276,9 @@ class HomeRecommendationServiceImpl(
                     )
                 }
         }
-        if (sections.isEmpty() && plan.fallbackEnabled && !fallback && useDefaultFallback) {
+        if (sections.none { it.groups.isNotEmpty() } && plan.fallbackEnabled && !fallback && useDefaultFallback &&
+            inactiveTagFilters.isEmpty()
+        ) {
             val default = resolveDefault(sectionLimit, productLimitPerGroup, currentTime)
             return default.copy(
                 expiresAt = minOf(default.expiresAt, plan.effectiveUntil ?: default.expiresAt),
@@ -322,8 +366,10 @@ class HomeRecommendationServiceImpl(
         excludedIds: Set<Long>,
         manualProducts: Map<Long, Product>,
         currentTime: LocalDateTime,
+        allowAutomaticSelection: Boolean,
     ): HomeRecommendationService.ResolvedGroup {
-        val selected = linkedMapOf<Long, Pair<Product, String?>>()
+        val selected = linkedMapOf<Long, SelectedProduct>()
+        val requireImage = section.code == HomeRecommendationSection.HERO_CAROUSEL_CODE
         if (group.selectionMode != HomeRecommendationGroup.SelectionMode.AUTO) {
             val manualOrder = compareBy<HomeRecommendationItem> { it.sortOrder }.thenBy { it.id }
             val order = if (group.selectionMode == HomeRecommendationGroup.SelectionMode.HYBRID) {
@@ -336,16 +382,16 @@ class HomeRecommendationServiceImpl(
                 val product = manualProducts[item.productId]
                 if (
                     product != null && item.productId !in excludedIds && item.productId !in selected &&
-                    eligible(product, group.minimumStock, requireImage = false)
+                    eligible(product, group.minimumStock, requireImage = requireImage)
                 ) {
-                    selected[item.productId] = product to item.customBadge
+                    selected[item.productId] = SelectedProduct(product, group.strategy, item.customBadge)
                 }
             }
         }
-        if (group.selectionMode != HomeRecommendationGroup.SelectionMode.MANUAL && selected.size < limit) {
+        if (allowAutomaticSelection && group.selectionMode != HomeRecommendationGroup.SelectionMode.MANUAL && selected.size < limit) {
             appendCandidates(group.strategy, group, currentTime, limit, excludedIds, selected)
         }
-        if (selected.size < limit) {
+        if (allowAutomaticSelection && selected.size < limit) {
             val fallbackStrategy = when (group.fallbackStrategy) {
                 HomeRecommendationGroup.FallbackStrategy.NONE -> null
                 HomeRecommendationGroup.FallbackStrategy.LATEST -> HomeRecommendationGroup.Strategy.NEW_ARRIVALS
@@ -360,10 +406,18 @@ class HomeRecommendationServiceImpl(
                     tagId = group.tagId,
                     lookbackDays = null,
                 )
-                appendCandidates(fallbackStrategy, fallbackGroup, currentTime, limit, excludedIds, selected)
+                appendCandidates(
+                    fallbackStrategy,
+                    fallbackGroup,
+                    currentTime,
+                    limit,
+                    excludedIds,
+                    selected,
+                    showStrategyBadge = group.fallbackStrategy != HomeRecommendationGroup.FallbackStrategy.LATEST,
+                )
             }
         }
-        val products = selected.values.take(limit).mapIndexed { index, (product, customBadge) ->
+        val products = selected.values.take(limit).mapIndexed { index, (product, strategy, customBadge, showStrategyBadge) ->
             HomeRecommendationService.ResolvedProduct(
                 product = HomeRecommendationService.ProductData(
                     id = requireNotNull(product.id),
@@ -391,7 +445,7 @@ class HomeRecommendationServiceImpl(
                     description = product.description,
                     designAndExtras = product.designAndExtras.toList(),
                     careInstructions = product.careInstructions.map { it.text },
-                    tags = product.tags.map { it.name }.sorted(),
+                    tags = product.tags.filter { it.active }.map { it.name }.sorted(),
                     score = product.score,
                     variants = product.variants
                         .filter { variant ->
@@ -418,18 +472,22 @@ class HomeRecommendationServiceImpl(
                     createdAt = product.createdAt,
                     updatedAt = product.updatedAt,
                 ),
-                badge = customBadge ?: when (group.strategy) {
-                    HomeRecommendationGroup.Strategy.NEW_ARRIVALS -> "NEW"
-                    HomeRecommendationGroup.Strategy.BEST_SELLERS -> "BEST SELLER"
-                    HomeRecommendationGroup.Strategy.HIGH_RATED -> "TOP RATED"
-                    HomeRecommendationGroup.Strategy.EDITOR_PICKS -> null
+                badge = customBadge ?: if (showStrategyBadge) {
+                    when (strategy) {
+                        HomeRecommendationGroup.Strategy.NEW_ARRIVALS -> "NEW"
+                        HomeRecommendationGroup.Strategy.BEST_SELLERS -> "BEST SELLER"
+                        HomeRecommendationGroup.Strategy.HIGH_RATED -> "TOP RATED"
+                        HomeRecommendationGroup.Strategy.EDITOR_PICKS -> null
+                    }
+                } else {
+                    null
                 },
                 context = HomeRecommendationService.RecommendationContext(
                     requestId = requestId,
                     planId = planId,
                     sectionCode = section.code,
                     groupCode = group.code,
-                    strategy = group.strategy,
+                    strategy = strategy,
                     position = index + 1,
                 ),
             )
@@ -451,7 +509,8 @@ class HomeRecommendationServiceImpl(
         currentTime: LocalDateTime,
         limit: Int,
         excludedIds: Set<Long>,
-        selected: MutableMap<Long, Pair<Product, String?>>,
+        selected: MutableMap<Long, SelectedProduct>,
+        showStrategyBadge: Boolean = true,
     ) {
         val pageSize = maxOf(limit * 4, 32).coerceAtMost(100)
         // 每个策略最多 16 页、每页最多 100 条；达到目标或候选耗尽即停止。
@@ -460,7 +519,7 @@ class HomeRecommendationServiceImpl(
             for (product in candidates) {
                 val productId = product.id ?: continue
                 if (productId !in excludedIds && productId !in selected && eligible(product, group.minimumStock)) {
-                    selected[productId] = product to null
+                    selected[productId] = SelectedProduct(product, strategy, showStrategyBadge = showStrategyBadge)
                     if (selected.size >= limit) return
                 }
             }
@@ -528,7 +587,7 @@ class HomeRecommendationServiceImpl(
 
     private fun eligible(product: Product, minimumStock: Int, requireImage: Boolean = true): Boolean =
         product.id != null && product.productType != null && product.status == Product.Status.ACTIVE &&
-            product.deletedAt == null && (!requireImage || product.images.isNotEmpty()) && product.variants.any {
+            product.deletedAt == null && (!requireImage || product.images.any { it.url.isNotBlank() }) && product.variants.any {
                 it.id != null && it.status == ProductVariant.Status.ACTIVE &&
                     it.warehouseVolume >= minimumStock && it.price.signum() > 0
             }

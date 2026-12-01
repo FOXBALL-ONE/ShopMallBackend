@@ -94,6 +94,9 @@ class AdminOverviewControllerTest {
                 deliveredOrders = 4,
                 completedOrders = 5,
                 cancelledOrders = 6,
+                refundingOrders = 22,
+                refundedOrders = 23,
+                fulfillmentPendingOrders = 24,
                 labelPendingShipments = 7,
                 labelCreatedShipments = 8,
                 cancelPendingShipments = 9,
@@ -115,6 +118,9 @@ class AdminOverviewControllerTest {
         mockMvc.perform(get("/admin/api/dashboard/summary").param("low_stock_threshold", "5"))
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.orders.pending_payment").value(1))
+            .andExpect(jsonPath("$.data.orders.refunding").value(22))
+            .andExpect(jsonPath("$.data.orders.refunded").value(23))
+            .andExpect(jsonPath("$.data.fulfillment_pending_orders").value(24))
             .andExpect(jsonPath("$.data.shipments.errors").value(14))
             .andExpect(jsonPath("$.data.tickets.high_priority").value(17))
             .andExpect(jsonPath("$.data.products.low_stock").value(21))

@@ -22,7 +22,11 @@ import java.time.LocalDateTime
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 
-@SpringBootTest
+@SpringBootTest(
+    properties = [
+        "spring.datasource.url=jdbc:h2:mem:admin-home-recommendation;MODE=PostgreSQL;DB_CLOSE_ON_EXIT=FALSE",
+    ],
+)
 @ActiveProfiles("test")
 @MockitoBean(name = "redisMessageListenerContainer", types = [RedisMessageListenerContainer::class])
 @MockitoBean(name = "loggingSettingsMessageListenerContainer", types = [RedisMessageListenerContainer::class])

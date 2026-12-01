@@ -11,6 +11,14 @@ import top.foxball.shopmall.entity.jdbc.Announcement
 import java.time.LocalDateTime
 
 interface AnnouncementRepository : JpaRepository<Announcement, Long>, JpaSpecificationExecutor<Announcement> {
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select a from Announcement a where a.id = :id")
+    fun findByIdForUpdate(@Param("id") id: Long): Announcement?
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select a from Announcement a where a.id in :ids order by a.id asc")
+    fun findAllByIdForUpdate(@Param("ids") ids: Collection<Long>): List<Announcement>
+
     @Query(
         "select a from Announcement a where a.channel = :channel and a.status in :statuses " +
             "and a.effectiveFrom <= :now and (a.effectiveUntil is null or a.effectiveUntil > :now) " +

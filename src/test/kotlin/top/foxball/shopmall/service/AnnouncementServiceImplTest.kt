@@ -5,9 +5,12 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
+import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.Page
+import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
 import tools.jackson.databind.ObjectMapper
 import top.foxball.shopmall.entity.jdbc.Announcement
@@ -28,6 +31,7 @@ import java.util.Optional
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
@@ -150,7 +154,7 @@ class AnnouncementServiceImplTest {
             lastSeenAt = currentTime.minusHours(3),
             dismissedAt = dismissedAt,
         )
-        `when`(announcementRepository.findById(8)).thenReturn(Optional.of(announcement))
+        `when`(announcementRepository.findByIdForUpdate(8)).thenReturn(announcement)
         `when`(userStateRepository.findByAnnouncementIdAndUserId(8, 41)).thenReturn(existing)
         `when`(userStateRepository.saveAndFlush(any(AnnouncementUserState::class.java))).thenAnswer {
             it.arguments[0] as AnnouncementUserState
@@ -249,6 +253,152 @@ class AnnouncementServiceImplTest {
         verify(auditLogRepository).save(any(AnnouncementAuditLog::class.java))
     }
 
+    @Test
+    fun `an expired announcement accepts an equal length correction within its original window and audits it`() {
+        val expired = announcement(9, 50, Announcement.AutoShowMode.ONCE_PER_ANNOUNCEMENT).apply {
+            version = 6
+            status = Announcement.Status.EXPIRED
+            effectiveUntil = currentTime
+            content = "Old body"
+        }
+        val originalStart = expired.effectiveFrom
+        val originalEnd = expired.effectiveUntil
+        val mapper = ObjectMapper()
+        `when`(announcementRepository.findById(9)).thenReturn(Optional.of(expired))
+        `when`(announcementRepository.saveAndFlush(expired)).thenReturn(expired)
+        `when`(objectMapper.writeValueAsString(any())).thenAnswer { invocation ->
+            mapper.writeValueAsString(invocation.arguments[0])
+        }
+
+        val command = AnnouncementService.UpdateCommand(
+            title = expired.title,
+            summary = expired.summary,
+            content = "New body",
+            type = expired.type,
+            priority = expired.priority,
+            publicHistory = expired.publicHistory,
+            autoShowEnabled = expired.autoShowEnabled,
+            autoShowMode = expired.autoShowMode,
+            autoShowCooldownHours = expired.autoShowCooldownHours,
+            actionUrl = expired.actionUrl,
+            publishedAt = expired.publishedAt,
+            effectiveFrom = originalStart,
+            effectiveUntil = originalEnd,
+            expectedVersion = 6,
+        )
+        val updated = assertNotNull(service.update(99, 9, command))
+
+        assertEquals("New body", updated.content)
+        assertEquals(originalStart, updated.effectiveFrom)
+        assertEquals(originalEnd, updated.effectiveUntil)
+        assertEquals(Announcement.Status.EXPIRED, updated.status)
+        val captor = ArgumentCaptor.forClass(AnnouncementAuditLog::class.java)
+        verify(auditLogRepository).save(captor.capture())
+        val audit = captor.value
+        assertEquals(AnnouncementAuditLog.Action.UPDATED, audit.action)
+        val before = mapper.readTree(assertNotNull(audit.beforeSnapshot))
+        val after = mapper.readTree(audit.afterSnapshot)
+        assertEquals(before.get("content_length").asInt(), after.get("content_length").asInt())
+        assertEquals(64, before.get("content_sha256").asString().length)
+        assertNotEquals(before.get("content_sha256").asString(), after.get("content_sha256").asString())
+    }
+
+    @Test
+    fun `deletion logs remain readable and past the last page is an empty result`() {
+        val deleted = announcement(9, 50, Announcement.AutoShowMode.EVERY_LOAD)
+        `when`(announcementRepository.findByIdForUpdate(9)).thenReturn(deleted)
+        `when`(objectMapper.writeValueAsString(any())).thenReturn("{}")
+        assertNotNull(service.delete(99, 9))
+        val captor = ArgumentCaptor.forClass(AnnouncementAuditLog::class.java)
+        verify(auditLogRepository).save(captor.capture())
+        val log = captor.value
+
+        val firstPage = PageRequest.of(0, 25)
+        val pastLastPage = PageRequest.of(2, 25)
+        `when`(auditLogRepository.findAllByAnnouncementIdOrderByCreatedAtDescIdDesc(9, firstPage))
+            .thenReturn(PageImpl(listOf(log), firstPage, 1))
+        `when`(auditLogRepository.findAllByAnnouncementIdOrderByCreatedAtDescIdDesc(9, pastLastPage))
+            .thenReturn(PageImpl(emptyList(), pastLastPage, 1))
+        `when`(auditLogRepository.findAllByAnnouncementIdOrderByCreatedAtDescIdDesc(10, firstPage))
+            .thenReturn(Page.empty(firstPage))
+
+        assertEquals(log, assertNotNull(service.auditLogs(99, 9, 0, 25)).content.single())
+        assertEquals(0, assertNotNull(service.auditLogs(99, 9, 2, 25)).numberOfElements)
+        assertNull(service.auditLogs(99, 10, 0, 25))
+    }
+
+    @Test
+    fun `an expired published announcement remains visible while a draft with a past window does not`() {
+        val expired = announcement(9, 50, Announcement.AutoShowMode.EVERY_LOAD).apply {
+            status = Announcement.Status.EXPIRED
+            effectiveFrom = currentTime.minusDays(2)
+            effectiveUntil = currentTime.minusDays(1)
+            publishedAt = currentTime.minusDays(2)
+        }
+        val draft = announcement(10, 40, Announcement.AutoShowMode.EVERY_LOAD).apply {
+            status = Announcement.Status.DRAFT
+            effectiveFrom = currentTime.minusDays(2)
+            effectiveUntil = currentTime.minusDays(1)
+            publishedAt = currentTime.minusDays(2)
+        }
+        `when`(announcementRepository.findById(9)).thenReturn(Optional.of(expired))
+        `when`(announcementRepository.findById(10)).thenReturn(Optional.of(draft))
+
+        assertNotNull(service.getForCustomer(null, 9))
+        assertNull(service.getForCustomer(null, 10))
+    }
+
+    @Test
+    fun `archived history requires publication audit evidence`() {
+        val publishedArchive = announcement(11, 50, Announcement.AutoShowMode.EVERY_LOAD).apply {
+            status = Announcement.Status.ARCHIVED
+            effectiveFrom = currentTime.minusDays(2)
+            effectiveUntil = currentTime.minusDays(1)
+            publishedAt = currentTime.minusDays(2)
+        }
+        val unprovenArchive = announcement(12, 40, Announcement.AutoShowMode.EVERY_LOAD).apply {
+            status = Announcement.Status.ARCHIVED
+            effectiveFrom = currentTime.minusDays(2)
+            effectiveUntil = currentTime.minusDays(1)
+            publishedAt = currentTime.minusDays(2)
+        }
+        `when`(announcementRepository.findById(11)).thenReturn(Optional.of(publishedArchive))
+        `when`(announcementRepository.findById(12)).thenReturn(Optional.of(unprovenArchive))
+        `when`(auditLogRepository.existsByAnnouncementIdAndPublicationEvidence(11, AnnouncementAuditLog.ACTUAL_PUBLICATION))
+            .thenReturn(true)
+
+        assertNotNull(service.getForCustomer(null, 11))
+        assertNull(service.getForCustomer(null, 12))
+    }
+
+    @Test
+    fun `historical reading state uses actual publication and excludes a cancelled schedule`() {
+        val expired = announcement(11, 50, Announcement.AutoShowMode.EVERY_LOAD).apply {
+            status = Announcement.Status.EXPIRED
+            effectiveUntil = currentTime
+            publishedAt = effectiveFrom.minusDays(1)
+        }
+        val cancelled = announcement(12, 40, Announcement.AutoShowMode.EVERY_LOAD).apply {
+            status = Announcement.Status.OFFLINE
+            publishedAt = effectiveFrom
+        }
+        `when`(announcementRepository.findByIdForUpdate(11)).thenReturn(expired)
+        `when`(announcementRepository.findByIdForUpdate(12)).thenReturn(cancelled)
+        `when`(auditLogRepository.existsByAnnouncementIdAndPublicationEvidence(11, AnnouncementAuditLog.ACTUAL_PUBLICATION))
+            .thenReturn(true)
+        `when`(
+            auditLogRepository.existsByAnnouncementIdAndPublicationEvidence(
+                12,
+                AnnouncementAuditLog.SCHEDULED_WITHOUT_PUBLICATION,
+            ),
+        ).thenReturn(true)
+        `when`(userStateRepository.saveAndFlush(any(AnnouncementUserState::class.java))).thenAnswer { it.arguments[0] }
+
+        val saved = assertNotNull(service.recordCustomerState(41, 11, AnnouncementUserState.State.SEEN))
+        assertEquals(11L, saved.announcementId)
+        assertNull(service.recordCustomerState(41, 12, AnnouncementUserState.State.SEEN))
+        verify(userStateRepository, never()).findByAnnouncementIdAndUserId(12, 41)
+    }
 
     @Test
     fun `auto show searches the next page when the first page has no eligible announcement`() {
@@ -292,7 +442,7 @@ class AnnouncementServiceImplTest {
     @Test
     fun `customer state serializes concurrent creation through the user row lock`() {
         val announcement = announcement(8, 50, Announcement.AutoShowMode.ONCE_PER_ANNOUNCEMENT)
-        `when`(announcementRepository.findById(8)).thenReturn(Optional.of(announcement))
+        `when`(announcementRepository.findByIdForUpdate(8)).thenReturn(announcement)
         `when`(userStateRepository.findByAnnouncementIdAndUserId(8, 41)).thenReturn(null)
         `when`(userStateRepository.saveAndFlush(any(AnnouncementUserState::class.java))).thenAnswer {
             it.arguments[0] as AnnouncementUserState
@@ -300,7 +450,12 @@ class AnnouncementServiceImplTest {
 
         service.recordCustomerState(41, 8, AnnouncementUserState.State.SEEN)
 
+        verify(announcementRepository).findByIdForUpdate(8)
         verify(userRepository).findByIdForUpdate(41)
+        inOrder(announcementRepository, userRepository).apply {
+            verify(announcementRepository).findByIdForUpdate(8)
+            verify(userRepository).findByIdForUpdate(41)
+        }
     }
 
     @Test
@@ -341,10 +496,11 @@ class AnnouncementServiceImplTest {
     fun `deleting announcements uses an action accepted by legacy audit constraint`() {
         val first = announcement(1, 50, Announcement.AutoShowMode.EVERY_LOAD)
         val second = announcement(2, 40, Announcement.AutoShowMode.EVERY_LOAD)
-        `when`(announcementRepository.findAllById(listOf(1, 2))).thenReturn(listOf(first, second))
+        `when`(announcementRepository.findAllByIdForUpdate(listOf(1, 2))).thenReturn(listOf(first, second))
         `when`(objectMapper.writeValueAsString(any())).thenReturn("{}")
 
         assertEquals(listOf(1L, 2L), service.deleteBatch(99, listOf(2, 1)))
+        verify(announcementRepository).findAllByIdForUpdate(listOf(1, 2))
 
         val captor = ArgumentCaptor.forClass(AnnouncementAuditLog::class.java)
         verify(auditLogRepository, times(2)).save(captor.capture())

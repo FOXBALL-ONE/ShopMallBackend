@@ -1,6 +1,7 @@
 package top.foxball.shopmall.service.impl
 
 import jakarta.persistence.criteria.Predicate
+import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.PageRequest
@@ -24,8 +25,10 @@ import top.foxball.shopmall.repository.ProductTypeRepository
 import top.foxball.shopmall.repository.TagRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminHomeRecommendationService
+import top.foxball.shopmall.service.FileService
 import top.foxball.shopmall.service.HomeRecommendationCache
 import top.foxball.shopmall.service.HomeRecommendationService
+import top.foxball.shopmall.service.publicationContentError
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -45,7 +48,9 @@ class AdminHomeRecommendationServiceImpl(
     private val homeRecommendationCache: HomeRecommendationCache,
     private val clock: Clock,
     @Value("\${shopmall.home-recommendation.time-zone:Asia/Shanghai}") recommendationTimeZone: String,
+    private val fileService: FileService,
 ) : AdminHomeRecommendationService {
+    private val logger = LoggerFactory.getLogger(javaClass)
     private val recommendationZoneId = ZoneId.of(recommendationTimeZone)
 
     @Transactional
@@ -116,6 +121,7 @@ class AdminHomeRecommendationServiceImpl(
         )
         plan.replaceCategories(buildCategories(command.categories))
         plan.replaceSections(buildSections(command.sections))
+        lockCategoryImages(plan.categories)
         return planRepository.saveAndFlush(plan).also(::initializePlan)
     }
 
@@ -141,9 +147,11 @@ class AdminHomeRecommendationServiceImpl(
                 categories = command.categories,
                 sections = command.sections,
             ),
+            existingPlan = plan,
         )
         val categories = buildCategories(command.categories)
         val sections = buildSections(command.sections)
+        lockCategoryImages(categories, plan.categories)
         plan.replaceCategories(emptyList())
         plan.replaceSections(emptyList())
         planRepository.flush()
@@ -240,12 +248,15 @@ class AdminHomeRecommendationServiceImpl(
                     }
                 },
         )
+        requireActiveTags(clone.sections.flatMap { section -> section.groups.mapNotNull { it.tagId } }.toSet())
+        lockCategoryImages(clone.categories)
         return planRepository.saveAndFlush(clone).also(::initializePlan)
     }
 
     @Transactional
     override fun publish(adminId: Long, planId: Long, expectedVersion: Long): HomeRecommendationPlan? {
         adminAccessService.requireAdmin(adminId)
+        planRepository.lockChannel(HomeRecommendationPlan.Channel.CUSTOMER_WEB)
         val plan = planRepository.findByIdForUpdate(planId) ?: return null
         requireExpectedVersion(plan, expectedVersion)
         if (plan.status !in setOf(HomeRecommendationPlan.Status.DRAFT, HomeRecommendationPlan.Status.OFFLINE)) {
@@ -292,6 +303,7 @@ class AdminHomeRecommendationServiceImpl(
     @Transactional
     override fun offline(adminId: Long, planId: Long, expectedVersion: Long): HomeRecommendationPlan? {
         adminAccessService.requireAdmin(adminId)
+        planRepository.lockChannel(HomeRecommendationPlan.Channel.CUSTOMER_WEB)
         val plan = planRepository.findByIdForUpdate(planId) ?: return null
         requireExpectedVersion(plan, expectedVersion)
         if (plan.status !in setOf(HomeRecommendationPlan.Status.SCHEDULED, HomeRecommendationPlan.Status.PUBLISHED)) {
@@ -332,10 +344,12 @@ class AdminHomeRecommendationServiceImpl(
         val plan = planRepository.findById(planId).orElse(null) ?: return null
         initializePlan(plan)
         return homeRecommendationService.resolve(plan, productLimitPerGroup = productLimitPerGroup)
+            .copy(planId = plan.id, planVersion = plan.version)
     }
 
     @Transactional
     override fun synchronizeLifecycle(): Int {
+        HomeRecommendationPlan.Channel.entries.forEach(planRepository::lockChannel)
         val currentTime = now()
         val expired = planRepository.findDueForExpiration(
             listOf(HomeRecommendationPlan.Status.SCHEDULED, HomeRecommendationPlan.Status.PUBLISHED),
@@ -351,6 +365,16 @@ class AdminHomeRecommendationServiceImpl(
             val winner = channelPlans.maxWithOrNull(
                 compareBy<HomeRecommendationPlan> { it.effectiveFrom }.thenBy { it.id },
             ) ?: return@forEach
+            val contentError = homeRecommendationService.resolve(winner, useDefaultFallback = false)
+                .publicationContentError(winner)
+            if (contentError != null) {
+                logger.warn("首页推荐方案 #{} 排期上线复验失败：{}", winner.id, contentError)
+                channelPlans.forEach { rejectedPlan ->
+                    rejectedPlan.status = HomeRecommendationPlan.Status.OFFLINE
+                    rejectedPlan.updatedBy = SYSTEM_OPERATOR_ID
+                }
+                return@forEach
+            }
             planRepository.findActiveForUpdate(
                 channel,
                 listOf(HomeRecommendationPlan.Status.PUBLISHED),
@@ -421,6 +445,17 @@ class AdminHomeRecommendationServiceImpl(
             }
         }
 
+    private fun lockCategoryImages(
+        categories: Collection<HomeRecommendationCategory>,
+        existingCategories: Collection<HomeRecommendationCategory> = emptyList(),
+    ) {
+        val existingUrls = existingCategories.associate { it.categoryId to it.imageUrl.trim() }
+        val newUrls = categories.mapNotNull { category ->
+            category.imageUrl.trim().takeIf { it.isNotEmpty() && it != existingUrls[category.categoryId] }
+        }.distinct()
+        if (newUrls.isNotEmpty()) fileService.lockManagedImageReferences(newUrls)
+    }
+
     private fun buildCategories(
         commands: List<AdminHomeRecommendationService.CategoryCommand>,
     ): List<HomeRecommendationCategory> = commands.map { command ->
@@ -432,7 +467,10 @@ class AdminHomeRecommendationServiceImpl(
         )
     }
 
-    private fun validateCommand(command: AdminHomeRecommendationService.CreateCommand) {
+    private fun validateCommand(
+        command: AdminHomeRecommendationService.CreateCommand,
+        existingPlan: HomeRecommendationPlan? = null,
+    ) {
         if (command.name.trim().isEmpty()) throw ParamErrorException("方案名称不能为空")
         if (command.name.trim().length > 120) throw ParamErrorException("方案名称不能超过 120 个字符")
         if (command.effectiveUntil != null && command.effectiveUntil <= command.effectiveFrom) {
@@ -447,6 +485,9 @@ class AdminHomeRecommendationServiceImpl(
         val referencedCategoryIds = mutableSetOf<Long>()
         val referencedProductTypes = mutableSetOf<String>()
         val referencedTagIds = mutableSetOf<Long>()
+        val existingTagBindings = existingPlan?.sections.orEmpty().flatMap { section ->
+            section.groups.map { group -> (section.code to group.code) to group.tagId }
+        }.toMap()
         val configuredCategoryIds = mutableSetOf<Long>()
         command.categories.forEachIndexed { index, category ->
             val location = "第 ${index + 1} 个首页展示分类"
@@ -464,7 +505,9 @@ class AdminHomeRecommendationServiceImpl(
         command.sections.forEachIndexed { sectionIndex, section ->
             val location = "第 ${sectionIndex + 1} 个楼层"
             val code = section.code.trim().lowercase()
-            if (!CODE_PATTERN.matches(code)) throw ParamErrorException("$location 的 code 格式无效")
+            if (code.length > MAX_CODE_LENGTH || !CODE_PATTERN.matches(code)) {
+                throw ParamErrorException("$location 的 code 必须以英文字母开头，只能包含英文字母、数字或下划线，最多 $MAX_CODE_LENGTH 个字符")
+            }
             if (!sectionCodes.add(code)) throw ParamErrorException("楼层 code 不能重复：$code")
             if (code == HomeRecommendationSection.HERO_CAROUSEL_CODE) {
                 if (sectionIndex != 0 || section.sortOrder != 0) {
@@ -506,7 +549,9 @@ class AdminHomeRecommendationServiceImpl(
             section.groups.forEachIndexed { groupIndex, group ->
                 val groupLocation = "${location}的第 ${groupIndex + 1} 个商品组"
                 val groupCode = group.code.trim().lowercase()
-                if (!CODE_PATTERN.matches(groupCode)) throw ParamErrorException("$groupLocation 的 code 格式无效")
+                if (groupCode.length > MAX_CODE_LENGTH || !CODE_PATTERN.matches(groupCode)) {
+                    throw ParamErrorException("$groupLocation 的 code 必须以英文字母开头，只能包含英文字母、数字或下划线，最多 $MAX_CODE_LENGTH 个字符")
+                }
                 if (!groupCodes.add(groupCode)) throw ParamErrorException("同一楼层的商品组 code 不能重复：$groupCode")
                 if ((group.title?.trim()?.length ?: 0) > 80) throw ParamErrorException("$groupLocation 的标题不能超过 80 个字符")
                 if (section.displayStyle == HomeRecommendationSection.DisplayStyle.TABS && group.title.isNullOrBlank()) {
@@ -538,7 +583,7 @@ class AdminHomeRecommendationServiceImpl(
                 if ((group.productType?.trim()?.length ?: 0) > 64) throw ParamErrorException("$groupLocation 的商品类型过长")
                 group.categoryId?.let(referencedCategoryIds::add)
                 group.productType?.trim()?.uppercase()?.takeIf(String::isNotEmpty)?.let(referencedProductTypes::add)
-                group.tagId?.let(referencedTagIds::add)
+                group.tagId?.takeUnless { it == existingTagBindings[code to groupCode] }?.let(referencedTagIds::add)
                 if (group.strategy == HomeRecommendationGroup.Strategy.NEW_ARRIVALS && group.lookbackDays !in 1..365) {
                     throw ParamErrorException("$groupLocation 的新品回溯天数必须为 1 到 365")
                 }
@@ -577,10 +622,15 @@ class AdminHomeRecommendationServiceImpl(
         referencedProductTypes.sorted().firstOrNull { !productTypeRepository.existsByCode(it) }?.let { code ->
             throw ParamErrorException("商品类型不存在：$code")
         }
-        if (referencedTagIds.isNotEmpty()) {
-            val existingIds = tagRepository.findAllById(referencedTagIds).mapNotNull { it.id }.toSet()
-            val missingIds = referencedTagIds - existingIds
-            if (missingIds.isNotEmpty()) throw ParamErrorException("商品标签不存在：${missingIds.sorted().joinToString()}")
+        requireActiveTags(referencedTagIds)
+    }
+
+    private fun requireActiveTags(tagIds: Set<Long>) {
+        if (tagIds.isEmpty()) return
+        val activeIds = tagRepository.findAllByIdForUpdate(tagIds).filter { it.active }.mapNotNull { it.id }.toSet()
+        val unavailableIds = tagIds - activeIds
+        if (unavailableIds.isNotEmpty()) {
+            throw ParamErrorException("商品标签已停用或不存在，请清除筛选或选择启用中的标签：${unavailableIds.sorted().joinToString()}")
         }
     }
 
@@ -643,25 +693,7 @@ class AdminHomeRecommendationServiceImpl(
             ),
         )
         val resolved = homeRecommendationService.resolve(plan, useDefaultFallback = false)
-        if (!plan.fallbackEnabled && resolved.sections.none { section -> section.groups.any { it.products.isNotEmpty() } }) {
-            throw ParamErrorException("所有商品组解析后都为空，且方案未开启系统兜底")
-        }
-        val resolvedSections = resolved.sections.associateBy { it.code }
-        if (plan.sections.any { it.code == HomeRecommendationSection.HERO_CAROUSEL_CODE }) {
-            val heroProductCount = resolvedSections[HomeRecommendationSection.HERO_CAROUSEL_CODE]
-                ?.groups
-                ?.sumOf { it.products.size }
-                ?: 0
-            if (heroProductCount == 0) {
-                throw ParamErrorException("首页顶部轮播解析后没有可展示商品")
-            }
-        }
-        plan.sections.filter { it.displayStyle == HomeRecommendationSection.DisplayStyle.TABS }.forEach { section ->
-            val effectiveGroupCount = resolvedSections[section.code]?.groups?.count { it.products.isNotEmpty() } ?: 0
-            if (effectiveGroupCount < 2) {
-                throw ParamErrorException("TABS 楼层 ${section.code} 少于两个有效商品组")
-            }
-        }
+        resolved.publicationContentError(plan)?.let { throw ParamErrorException(it) }
     }
 
     private fun normalizedLinkUrl(linkUrl: String?): String? {
@@ -748,6 +780,7 @@ class AdminHomeRecommendationServiceImpl(
     private fun now(): LocalDateTime = LocalDateTime.ofInstant(clock.instant(), recommendationZoneId)
 
     companion object {
+        private const val MAX_CODE_LENGTH = 64
         private const val SYSTEM_OPERATOR_ID = 0L
         private val CODE_PATTERN = Regex("^[a-z][a-z0-9_]*$")
     }

@@ -31,17 +31,19 @@ class AdminDashboardReportRepository(
     fun findDailyOrderCounts(from: LocalDateTime, until: LocalDateTime): List<AdminDailyOrderCount> =
         jdbcTemplate.query(
             """
-            SELECT CAST(created_at AS DATE) AS report_date,
+            SELECT $UTC_ORDER_DATE AS report_date,
                    COUNT(*) AS order_count,
                    SUM(CASE WHEN paid_at IS NOT NULL THEN 1 ELSE 0 END) AS paid_order_count
             FROM orders
-            WHERE created_at >= ? AND created_at < ? AND status <> 'DELETED'
-            GROUP BY CAST(created_at AS DATE)
+            WHERE created_at >= $UTC_ORDER_BOUND
+              AND created_at < $UTC_ORDER_BOUND
+              AND status <> 'DELETED'
+            GROUP BY report_date
             ORDER BY report_date
             """.trimIndent(),
             { rs, _ ->
                 AdminDailyOrderCount(
-                    date = rs.getDate("report_date").toLocalDate(),
+                    date = rs.getObject("report_date", LocalDate::class.java),
                     orders = rs.getLong("order_count"),
                     paidOrders = rs.getLong("paid_order_count"),
                 )
@@ -53,18 +55,19 @@ class AdminDashboardReportRepository(
     fun findDailyRevenue(from: LocalDateTime, until: LocalDateTime): List<AdminDailyRevenue> =
         jdbcTemplate.query(
             """
-            SELECT CAST(created_at AS DATE) AS report_date,
+            SELECT $UTC_ORDER_DATE AS report_date,
                    currency,
                    COALESCE(SUM(total_amount), 0) AS revenue
             FROM orders
-            WHERE created_at >= ? AND created_at < ?
+            WHERE created_at >= $UTC_ORDER_BOUND
+              AND created_at < $UTC_ORDER_BOUND
               AND status <> 'DELETED' AND paid_at IS NOT NULL
-            GROUP BY CAST(created_at AS DATE), currency
+            GROUP BY report_date, currency
             ORDER BY report_date, currency
             """.trimIndent(),
             { rs, _ ->
                 AdminDailyRevenue(
-                    date = rs.getDate("report_date").toLocalDate(),
+                    date = rs.getObject("report_date", LocalDate::class.java),
                     currency = rs.getString("currency"),
                     amount = rs.getBigDecimal("revenue"),
                 )
@@ -73,6 +76,8 @@ class AdminDashboardReportRepository(
             until,
         )
 
+    // JPA writes new customer creation times as UTC wall time. Legacy rows carry no source zone,
+    // so use the stored date for both, independent of the database session zone.
     fun findDailyCustomerCounts(from: LocalDateTime, until: LocalDateTime): List<AdminDailyCustomerCount> =
         jdbcTemplate.query(
             """
@@ -85,11 +90,19 @@ class AdminDashboardReportRepository(
             """.trimIndent(),
             { rs, _ ->
                 AdminDailyCustomerCount(
-                    date = rs.getDate("report_date").toLocalDate(),
+                    date = rs.getObject("report_date", LocalDate::class.java),
                     customers = rs.getLong("customer_count"),
                 )
             },
             from,
             until,
         )
+
+    private companion object {
+        private const val UTC_EPOCH = "TIMESTAMP WITH TIME ZONE '1970-01-01 00:00:00+00'"
+
+        // Use elapsed seconds so the database session's local date and DST do not affect UTC buckets or bounds.
+        private const val UTC_ORDER_DATE = "(DATE '1970-01-01' + CAST(FLOOR(EXTRACT(EPOCH FROM created_at) / 86400) AS INTEGER))"
+        private const val UTC_ORDER_BOUND = "($UTC_EPOCH + EXTRACT(EPOCH FROM CAST(? AS TIMESTAMP)) * INTERVAL '1' SECOND)"
+    }
 }

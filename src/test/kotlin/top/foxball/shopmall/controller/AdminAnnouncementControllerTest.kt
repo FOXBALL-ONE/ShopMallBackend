@@ -6,15 +6,18 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import org.springframework.data.domain.PageImpl
 import org.springframework.security.authentication.TestingAuthenticationToken
 import org.springframework.security.core.context.SecurityContextHolder
 import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver
 import org.springframework.test.web.servlet.MockMvc
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.test.web.servlet.setup.MockMvcBuilders
 import top.foxball.shopmall.entity.jdbc.Announcement
+import top.foxball.shopmall.entity.jdbc.AnnouncementAuditLog
 import top.foxball.shopmall.handler.GlobalExceptionHandler
 import top.foxball.shopmall.service.AnnouncementService
 import top.foxball.shopmall.shared.ResponseBuilder
@@ -39,6 +42,32 @@ class AdminAnnouncementControllerTest {
     @AfterEach
     fun clearSecurityContext() {
         SecurityContextHolder.clearContext()
+    }
+
+    @Test
+    fun `audit response distinguishes legacy deletions from ordinary archives`() {
+        val records = listOf(
+            AnnouncementAuditLog(id = 3, announcementId = 7, action = AnnouncementAuditLog.Action.ARCHIVED),
+            AnnouncementAuditLog(
+                id = 4,
+                announcementId = 7,
+                action = AnnouncementAuditLog.Action.ARCHIVED,
+                reason = AnnouncementAuditLog.DELETE_REASON,
+            ),
+            AnnouncementAuditLog(
+                id = 5,
+                announcementId = 7,
+                action = AnnouncementAuditLog.Action.ARCHIVED,
+                reason = AnnouncementAuditLog.BATCH_DELETE_REASON,
+            ),
+        )
+        `when`(announcementService.auditLogs(99, 7, 0, 25)).thenReturn(PageImpl(records))
+
+        mockMvc.perform(get("/admin/api/announcements/7/audit-logs"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.items[0].action").value("ARCHIVED"))
+            .andExpect(jsonPath("$.data.items[1].action").value("DELETED"))
+            .andExpect(jsonPath("$.data.items[2].action").value("DELETED"))
     }
 
     @Test

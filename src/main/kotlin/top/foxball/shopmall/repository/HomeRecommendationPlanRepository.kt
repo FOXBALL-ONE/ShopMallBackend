@@ -7,12 +7,18 @@ import org.springframework.data.jpa.repository.JpaSpecificationExecutor
 import org.springframework.data.jpa.repository.Lock
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
+import org.springframework.jdbc.core.ConnectionCallback
+import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationPlan
 import java.time.LocalDateTime
+import java.util.concurrent.locks.ReentrantLock
 
 interface HomeRecommendationPlanRepository :
     JpaRepository<HomeRecommendationPlan, Long>,
-    JpaSpecificationExecutor<HomeRecommendationPlan> {
+    JpaSpecificationExecutor<HomeRecommendationPlan>,
+    HomeRecommendationChannelLock {
 
     @Query(
         "select p from HomeRecommendationPlan p where p.channel = :channel and p.status = :status " +
@@ -24,6 +30,26 @@ interface HomeRecommendationPlanRepository :
         @Param("status") status: HomeRecommendationPlan.Status,
         @Param("now") now: LocalDateTime,
         pageable: Pageable,
+    ): List<HomeRecommendationPlan>
+
+    // 先按状态各选一条，保留排期复验失败时可以使用的已发布方案。
+    @Query(
+        value = """
+            select p.* from home_recommendation_plans p
+            join (
+                select id, row_number() over (
+                    partition by status order by effective_from desc, published_at desc nulls last, id desc
+                ) as status_rank
+                from home_recommendation_plans
+                where channel = :channel and status in ('PUBLISHED', 'SCHEDULED')
+                    and effective_from <= :now and (effective_until is null or effective_until > :now)
+            ) ranked on ranked.id = p.id and ranked.status_rank = 1
+        """,
+        nativeQuery = true,
+    )
+    fun findCurrentCandidates(
+        @Param("channel") channel: String,
+        @Param("now") now: LocalDateTime,
     ): List<HomeRecommendationPlan>
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
@@ -60,4 +86,36 @@ interface HomeRecommendationPlanRepository :
         @Param("status") status: HomeRecommendationPlan.Status,
         @Param("now") now: LocalDateTime,
     ): List<HomeRecommendationPlan>
+}
+
+interface HomeRecommendationChannelLock {
+    fun lockChannel(channel: HomeRecommendationPlan.Channel)
+}
+
+class HomeRecommendationChannelLockImpl(private val jdbcTemplate: JdbcTemplate) : HomeRecommendationChannelLock {
+    override fun lockChannel(channel: HomeRecommendationPlan.Channel) {
+        check(TransactionSynchronizationManager.isActualTransactionActive())
+        val database = jdbcTemplate.execute(ConnectionCallback { connection ->
+            val product = connection.metaData.databaseProductName
+            if (product == "PostgreSQL") {
+                connection.prepareStatement("select pg_advisory_xact_lock(hashtextextended(?, 0))").use {
+                    it.setString(1, "home-recommendation:${channel.name}")
+                    it.execute()
+                }
+            }
+            product
+        })
+        if (database == "PostgreSQL") return
+        check(database == "H2")
+        // Match the transaction lifetime of the PostgreSQL lock in the embedded test database.
+        val lock = embeddedLocks.getValue(channel)
+        lock.lock()
+        TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+            override fun afterCompletion(status: Int) = lock.unlock()
+        })
+    }
+
+    private companion object {
+        val embeddedLocks = HomeRecommendationPlan.Channel.entries.associateWith { ReentrantLock() }
+    }
 }

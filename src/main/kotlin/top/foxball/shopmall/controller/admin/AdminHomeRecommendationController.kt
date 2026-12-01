@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.PutMapping
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
+import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationCategory
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationGroup
@@ -310,7 +311,7 @@ class AdminHomeRecommendationController(
                 mobileColumns = sectionNode.get("mobile_columns")?.asString()?.toIntOrNull() ?: 2,
                 linkLabel = sectionNode.get("link_label")?.takeUnless { it.isNull }?.asString(),
                 linkUrl = sectionNode.get("link_url")?.takeUnless { it.isNull }?.asString(),
-                itemLimit = sectionNode.get("item_limit")?.asString()?.toIntOrNull() ?: 8,
+                itemLimit = sectionNode.positiveInt("item_limit", 8, 24, "楼层"),
                 hideWhenEmpty = sectionNode.get("hide_when_empty")?.asString()?.toBooleanStrictOrNull() ?: true,
                 sortOrder = sectionNode.get("sort_order")?.asString()?.toIntOrNull() ?: sectionIndex,
                 groups = groupsNode.mapIndexed { groupIndex, groupNode ->
@@ -330,12 +331,12 @@ class AdminHomeRecommendationController(
                         strategy = runCatching {
                             HomeRecommendationGroup.Strategy.valueOf(groupNode.get("strategy")?.asString()?.uppercase() ?: "")
                         }.getOrElse { throw ParamErrorException("商品组 strategy 无效") },
-                        itemLimit = groupNode.get("item_limit")?.asString()?.toIntOrNull() ?: 8,
-                        categoryId = groupNode.get("category_id")?.takeUnless { it.isNull }?.asString()?.toLongOrNull(),
+                        itemLimit = groupNode.positiveInt("item_limit", 8, 24, "商品组"),
+                        categoryId = groupNode.optionalPositiveId("category_id"),
                         productType = groupNode.get("product_type")?.takeUnless { it.isNull }?.asString(),
-                        tagId = groupNode.get("tag_id")?.takeUnless { it.isNull }?.asString()?.toLongOrNull(),
+                        tagId = groupNode.optionalPositiveId("tag_id"),
                         lookbackDays = groupNode.get("lookback_days")?.takeUnless { it.isNull }?.asString()?.toIntOrNull(),
-                        minimumStock = groupNode.get("minimum_stock")?.asString()?.toIntOrNull() ?: 1,
+                        minimumStock = groupNode.positiveInt("minimum_stock", 1, Int.MAX_VALUE, "商品组"),
                         fallbackStrategy = runCatching {
                             HomeRecommendationGroup.FallbackStrategy.valueOf(
                                 groupNode.get("fallback_strategy")?.asString()?.uppercase() ?: "LATEST",
@@ -422,7 +423,7 @@ class AdminHomeRecommendationController(
                 mobileColumns = sectionNode.get("mobile_columns")?.asString()?.toIntOrNull() ?: 2,
                 linkLabel = sectionNode.get("link_label")?.takeUnless { it.isNull }?.asString(),
                 linkUrl = sectionNode.get("link_url")?.takeUnless { it.isNull }?.asString(),
-                itemLimit = sectionNode.get("item_limit")?.asString()?.toIntOrNull() ?: 8,
+                itemLimit = sectionNode.positiveInt("item_limit", 8, 24, "楼层"),
                 hideWhenEmpty = sectionNode.get("hide_when_empty")?.asString()?.toBooleanStrictOrNull() ?: true,
                 sortOrder = sectionNode.get("sort_order")?.asString()?.toIntOrNull() ?: sectionIndex,
                 groups = groupsNode.mapIndexed { groupIndex, groupNode ->
@@ -442,12 +443,12 @@ class AdminHomeRecommendationController(
                         strategy = runCatching {
                             HomeRecommendationGroup.Strategy.valueOf(groupNode.get("strategy")?.asString()?.uppercase() ?: "")
                         }.getOrElse { throw ParamErrorException("商品组 strategy 无效") },
-                        itemLimit = groupNode.get("item_limit")?.asString()?.toIntOrNull() ?: 8,
-                        categoryId = groupNode.get("category_id")?.takeUnless { it.isNull }?.asString()?.toLongOrNull(),
+                        itemLimit = groupNode.positiveInt("item_limit", 8, 24, "商品组"),
+                        categoryId = groupNode.optionalPositiveId("category_id"),
                         productType = groupNode.get("product_type")?.takeUnless { it.isNull }?.asString(),
-                        tagId = groupNode.get("tag_id")?.takeUnless { it.isNull }?.asString()?.toLongOrNull(),
+                        tagId = groupNode.optionalPositiveId("tag_id"),
                         lookbackDays = groupNode.get("lookback_days")?.takeUnless { it.isNull }?.asString()?.toIntOrNull(),
-                        minimumStock = groupNode.get("minimum_stock")?.asString()?.toIntOrNull() ?: 1,
+                        minimumStock = groupNode.positiveInt("minimum_stock", 1, Int.MAX_VALUE, "商品组"),
                         fallbackStrategy = runCatching {
                             HomeRecommendationGroup.FallbackStrategy.valueOf(
                                 groupNode.get("fallback_strategy")?.asString()?.uppercase() ?: "LATEST",
@@ -576,6 +577,7 @@ class AdminHomeRecommendationController(
             @param:JsonProperty("plan_id") val planId: Long?,
             @param:JsonProperty("request_id") val requestId: String,
             @param:JsonProperty("generated_at") val generatedAt: LocalDateTime,
+            val fallback: Boolean,
             val categories: List<CategoryData>,
             val sections: List<SectionData>,
         )
@@ -586,6 +588,7 @@ class AdminHomeRecommendationController(
             planId = preview.planId,
             requestId = preview.requestId,
             generatedAt = preview.generatedAt,
+            fallback = preview.fallback,
             categories = preview.categories.map { category ->
                 CategoryData(
                     categoryId = category.categoryId,
@@ -630,4 +633,17 @@ class AdminHomeRecommendationController(
         )
         return builder.ok().header("Cache-Control", "no-store").data(rs).build()
     }
+
+    private fun JsonNode.optionalPositiveId(field: String): Long? {
+        val node = get(field)?.takeUnless { it.isNull } ?: return null
+        return node.asString().toLongOrNull()?.takeIf { it > 0 }
+            ?: throw ParamErrorException("商品组 $field 必须为 1 到 ${Long.MAX_VALUE} 的整数或 null")
+    }
+
+    private fun JsonNode.positiveInt(field: String, default: Int, max: Int, scope: String): Int {
+        val node = get(field) ?: return default
+        return node.asString().toIntOrNull()?.takeIf { it in 1..max }
+            ?: throw ParamErrorException("$scope $field 必须为 1 到 $max 的整数")
+    }
+
 }

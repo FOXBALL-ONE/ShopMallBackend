@@ -7,9 +7,13 @@ import org.springframework.data.domain.PageRequest
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.transaction.annotation.Transactional
 import top.foxball.shopmall.entity.jdbc.Announcement
+import top.foxball.shopmall.entity.jdbc.AnnouncementAuditLog
 import top.foxball.shopmall.entity.jdbc.AnnouncementUserState
+import top.foxball.shopmall.service.AnnouncementService
 import java.time.LocalDateTime
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 @SpringBootTest
 @ActiveProfiles("test")
@@ -20,6 +24,80 @@ class AnnouncementRepositoryIntegrationTest {
 
     @Autowired
     private lateinit var announcementUserStateRepository: AnnouncementUserStateRepository
+
+    @Autowired
+    private lateinit var announcementAuditLogRepository: AnnouncementAuditLogRepository
+
+    @Autowired
+    private lateinit var announcementService: AnnouncementService
+
+    @Test
+    fun `history pagination and details use publication evidence and preserve legacy terminal rows`() {
+        val effectiveFrom = LocalDateTime.of(2026, 8, 11, 12, 0)
+        fun notice(name: String, lifecycle: Announcement.Status, displayTime: LocalDateTime?) =
+            announcement("publication-history $name", Announcement.Type.IMPORTANT, 90, effectiveFrom).apply {
+                status = lifecycle
+                publishedAt = displayTime
+            }
+
+        val expired = notice("activated schedule", Announcement.Status.EXPIRED, effectiveFrom.minusDays(1))
+        val corrected = notice("published by edit", Announcement.Status.ARCHIVED, null)
+        val immediate = notice("published immediately", Announcement.Status.OFFLINE, effectiveFrom.minusDays(1))
+        val legacyExpired = notice("legacy expired", Announcement.Status.EXPIRED, effectiveFrom)
+        val legacyOffline = notice("legacy offline", Announcement.Status.OFFLINE, effectiveFrom)
+        val cancelled = notice("cancelled schedule", Announcement.Status.OFFLINE, effectiveFrom.plusHours(1))
+        val archivedSchedule = notice("archived schedule", Announcement.Status.ARCHIVED, effectiveFrom)
+        val privateNotice = notice("private", Announcement.Status.EXPIRED, effectiveFrom).apply { publicHistory = false }
+        announcementRepository.saveAllAndFlush(
+            listOf(expired, corrected, immediate, legacyExpired, legacyOffline, cancelled, archivedSchedule, privateNotice),
+        )
+        fun id(notice: Announcement) = requireNotNull(notice.id)
+        announcementAuditLogRepository.saveAllAndFlush(
+            listOf(
+                AnnouncementAuditLog(
+                    announcementId = id(expired),
+                    action = AnnouncementAuditLog.Action.PUBLISHED,
+                    afterSnapshot = """{"status":"SCHEDULED"}""",
+                ),
+                AnnouncementAuditLog(
+                    announcementId = id(expired),
+                    action = AnnouncementAuditLog.Action.SYSTEM_PUBLISHED,
+                ),
+                AnnouncementAuditLog(
+                    announcementId = id(corrected),
+                    action = AnnouncementAuditLog.Action.UPDATED,
+                    beforeSnapshot = """{"status":"SCHEDULED"}""",
+                    afterSnapshot = """{"status": "PUBLISHED"}""",
+                ),
+                AnnouncementAuditLog(
+                    announcementId = id(immediate),
+                    action = AnnouncementAuditLog.Action.PUBLISHED,
+                    afterSnapshot = """{"status":"PUBLISHED"}""",
+                ),
+                AnnouncementAuditLog(
+                    announcementId = id(cancelled),
+                    action = AnnouncementAuditLog.Action.OFFLINE,
+                    beforeSnapshot = """{"status":"SCHEDULED"}""",
+                    afterSnapshot = """{"status":"OFFLINE"}""",
+                ),
+                AnnouncementAuditLog(
+                    announcementId = id(archivedSchedule),
+                    action = AnnouncementAuditLog.Action.PUBLISHED,
+                    afterSnapshot = """{"title":"\"status\":\"PUBLISHED\"","status":"SCHEDULED"}""",
+                ),
+            ),
+        )
+
+        val query = AnnouncementService.HistoryQuery(size = 2, keyword = "publication-history")
+        val pages = (0..2).map { page -> announcementService.historyForCustomer(null, query.copy(page = page)) }
+        val visible = listOf(expired, corrected, immediate, legacyExpired, legacyOffline).map(::id).toSet()
+        assertEquals(listOf(5L, 5L, 5L), pages.map { it.totalElements })
+        assertEquals(visible, pages.flatMap { it.content.map { item -> id(item.announcement) } }.toSet())
+        visible.forEach { assertNotNull(announcementService.getForCustomer(null, it)) }
+        listOf(cancelled, archivedSchedule, privateNotice).forEach {
+            assertNull(announcementService.getForCustomer(null, id(it)))
+        }
+    }
 
     @Test
     fun `auto show candidates use priority then preferred type weight`() {

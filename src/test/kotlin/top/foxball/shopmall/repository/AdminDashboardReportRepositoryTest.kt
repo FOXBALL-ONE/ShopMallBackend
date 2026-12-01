@@ -5,6 +5,7 @@ import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import java.math.BigDecimal
 import java.time.LocalDateTime
+import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.test.assertEquals
 
@@ -31,7 +32,7 @@ class AdminDashboardReportRepositoryTest {
         jdbcTemplate.execute(
             """
             CREATE TABLE users (
-                created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL,
                 role VARCHAR(20) NOT NULL,
                 status VARCHAR(20) NOT NULL
             )
@@ -41,15 +42,15 @@ class AdminDashboardReportRepositoryTest {
         val secondDay = LocalDateTime.parse("2026-08-02T09:00:00")
         jdbcTemplate.update(
             "INSERT INTO orders (created_at, paid_at, status, total_amount, currency) VALUES (?, ?, ?, ?, ?)",
-            firstDay,
-            firstDay.plusHours(1),
+            firstDay.atOffset(ZoneOffset.UTC),
+            firstDay.plusHours(1).atOffset(ZoneOffset.UTC),
             "PAID",
             BigDecimal("20.00"),
             "USD",
         )
         jdbcTemplate.update(
             "INSERT INTO orders (created_at, paid_at, status, total_amount, currency) VALUES (?, ?, ?, ?, ?)",
-            firstDay.plusHours(2),
+            firstDay.plusHours(2).atOffset(ZoneOffset.UTC),
             null,
             "PENDING_PAYMENT",
             BigDecimal("30.00"),
@@ -57,8 +58,8 @@ class AdminDashboardReportRepositoryTest {
         )
         jdbcTemplate.update(
             "INSERT INTO orders (created_at, paid_at, status, total_amount, currency) VALUES (?, ?, ?, ?, ?)",
-            secondDay,
-            secondDay.plusHours(1),
+            secondDay.atOffset(ZoneOffset.UTC),
+            secondDay.plusHours(1).atOffset(ZoneOffset.UTC),
             "DELETED",
             BigDecimal("99.00"),
             "USD",

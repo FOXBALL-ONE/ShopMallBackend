@@ -1,16 +1,21 @@
 package top.foxball.shopmall.service
 
+import org.mockito.Mockito.doThrow
+import org.mockito.Mockito.inOrder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import top.foxball.shopmall.entity.jdbc.HomeRecommendationCategory
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationGroup
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationItem
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationPlan
 import top.foxball.shopmall.entity.jdbc.HomeRecommendationSection
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductCategory
+import top.foxball.shopmall.entity.jdbc.Tag
 import top.foxball.shopmall.handler.HomeRecommendationScheduleConflictException
 import top.foxball.shopmall.handler.HomeRecommendationVersionConflictException
 import top.foxball.shopmall.handler.ParamErrorException
@@ -24,9 +29,14 @@ import java.time.Clock
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneOffset
+import java.util.Optional
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class AdminHomeRecommendationServiceImplTest {
     private val planRepository = mock(HomeRecommendationPlanRepository::class.java)
@@ -37,6 +47,7 @@ class AdminHomeRecommendationServiceImplTest {
     private val adminAccessService = mock(AdminAccessService::class.java)
     private val homeRecommendationService = mock(HomeRecommendationService::class.java)
     private val homeRecommendationCache = HomeRecommendationCache()
+    private val fileService = mock(FileService::class.java)
     private val currentTime = LocalDateTime.of(2026, 8, 12, 12, 0)
     private val service = AdminHomeRecommendationServiceImpl(
         planRepository,
@@ -49,10 +60,46 @@ class AdminHomeRecommendationServiceImplTest {
         homeRecommendationCache,
         Clock.fixed(Instant.parse("2026-08-12T12:00:00Z"), ZoneOffset.UTC),
         "UTC",
+        fileService,
     )
 
     @Test
+    fun `new bindings require an active tag and unchanged historical bindings can be edited or removed`() {
+        val retired = Tag(id = 102, name = "Retired", active = false)
+        `when`(tagRepository.findAllByIdForUpdate(setOf(102L))).thenReturn(listOf(retired))
+        `when`(planRepository.saveAndFlush(org.mockito.ArgumentMatchers.any(HomeRecommendationPlan::class.java)))
+            .thenAnswer { it.arguments[0] as HomeRecommendationPlan }
+        val binding = groupCommand().copy(tagId = 102)
+        val sections = listOf(sectionCommand(groups = listOf(binding)))
+        assertContains(
+            assertFailsWith<ParamErrorException> { service.create(99, createCommand(sections)) }.message.orEmpty(),
+            "已停用或不存在",
+        )
+
+        val plan = plan(id = 7).apply { this.sections.single().groups.single().tagId = 102 }
+        `when`(planRepository.findByIdForUpdate(7)).thenReturn(plan)
+        val editing = updateCommand(0).copy(name = "Renamed", sections = sections)
+        val retained = assertNotNull(service.update(99, 7, editing))
+        assertEquals("Renamed", retained.name)
+        assertEquals(102L, retained.sections.single().groups.single().tagId)
+        val movedBinding = sectionCommand(groups = listOf(binding.copy(code = "different")))
+        assertFailsWith<ParamErrorException> { service.update(99, 7, editing.copy(sections = listOf(movedBinding))) }
+        assertContains(
+            assertFailsWith<ParamErrorException> { service.copy(99, 7, 0) }.message.orEmpty(),
+            "已停用或不存在",
+        )
+        assertFailsWith<ParamErrorException> { service.publish(99, 7, 0) }
+        val cleared = assertNotNull(service.update(99, 7, updateCommand(0)))
+        assertNull(cleared.sections.single().groups.single().tagId)
+
+        retired.active = true
+        val created = service.create(99, createCommand(sections))
+        assertEquals(102L, created.sections.single().groups.single().tagId)
+    }
+
+    @Test
     fun `create stores ordered homepage categories with normalized image metadata`() {
+        val imageUrl = "http://localhost:8080/api/product-images/03270a20-2072-49e3-aa66-85fdb68dc50a?signature=test"
         val category = ProductCategory(id = 2, code = "swimwear", name = "Swimwear")
         `when`(productCategoryRepository.findAllById(setOf(2L))).thenReturn(listOf(category))
         `when`(planRepository.saveAndFlush(org.mockito.ArgumentMatchers.any(HomeRecommendationPlan::class.java)))
@@ -64,7 +111,7 @@ class AdminHomeRecommendationServiceImplTest {
                 categories = listOf(
                     AdminHomeRecommendationService.CategoryCommand(
                         categoryId = 2,
-                        imageUrl = " http://localhost:8080/api/product-images/file-id?signature=test ",
+                        imageUrl = " $imageUrl ",
                         altText = " Swimwear collection ",
                         sortOrder = 0,
                     ),
@@ -74,8 +121,75 @@ class AdminHomeRecommendationServiceImplTest {
         )
 
         assertEquals(listOf(2L), created.categories.map { it.categoryId })
-        assertEquals("http://localhost:8080/api/product-images/file-id?signature=test", created.categories.single().imageUrl)
+        assertEquals(imageUrl, created.categories.single().imageUrl)
         assertEquals("Swimwear collection", created.categories.single().altText)
+        val writes = inOrder(fileService, planRepository)
+        writes.verify(fileService).lockManagedImageReferences(listOf(imageUrl))
+        writes.verify(planRepository).saveAndFlush(created)
+    }
+
+    @Test
+    fun `update locks new or changed image URLs once before replacing category rows`() {
+        val unchanged = "/api/product-images/82d7fea3-c7df-46fd-9ef2-e2c8ceccc3e9"
+        val replacement = "/api/product-images/03270a20-2072-49e3-aa66-85fdb68dc50a"
+        val external = "https://example.com/category.jpg"
+        val plan = plan(id = 7).apply {
+            replaceCategories(
+                listOf(
+                    HomeRecommendationCategory(categoryId = 2, imageUrl = unchanged),
+                    HomeRecommendationCategory(categoryId = 3, imageUrl = "/images/previous.jpg", sortOrder = 1),
+                ),
+            )
+        }
+        `when`(planRepository.findByIdForUpdate(7)).thenReturn(plan)
+        `when`(planRepository.saveAndFlush(plan)).thenReturn(plan)
+        `when`(productCategoryRepository.findAllById(setOf(2L, 3L, 4L)))
+            .thenReturn((2L..4L).map { ProductCategory(id = it, code = "category-$it", name = "Category $it") })
+
+        val command = updateCommand(0).copy(
+            categories = listOf(
+                AdminHomeRecommendationService.CategoryCommand(2, unchanged, "New alt text", 0),
+                AdminHomeRecommendationService.CategoryCommand(3, replacement, null, 1),
+                AdminHomeRecommendationService.CategoryCommand(4, external, null, 2),
+            ),
+        )
+        val updated = assertNotNull(service.update(99, 7, command))
+
+        assertEquals(listOf(unchanged, replacement, external), updated.categories.map { it.imageUrl })
+        val writes = inOrder(fileService, planRepository)
+        writes.verify(fileService, times(1)).lockManagedImageReferences(listOf(replacement, external))
+        writes.verify(planRepository).flush()
+        writes.verify(planRepository).saveAndFlush(updated)
+        verify(fileService, never()).lockManagedImageReferences(listOf(unchanged))
+    }
+
+    @Test
+    fun `invalid managed image rejects updates and copied references before persistence`() {
+        val invalidImage = "/api/product-images/03270a20-2072-49e3-aa66-85fdb68dc50a"
+        val existingImage = "/images/feature.jpg"
+        val original = plan(id = 7).apply {
+            replaceCategories(listOf(HomeRecommendationCategory(categoryId = 2, imageUrl = existingImage)))
+        }
+        val source = plan(id = 8).apply {
+            replaceCategories(listOf(HomeRecommendationCategory(categoryId = 2, imageUrl = invalidImage)))
+        }
+        `when`(planRepository.findByIdForUpdate(7)).thenReturn(original)
+        `when`(planRepository.findByIdForUpdate(8)).thenReturn(source)
+        `when`(productCategoryRepository.findAllById(setOf(2L)))
+            .thenReturn(listOf(ProductCategory(id = 2, code = "featured", name = "Featured")))
+        doThrow(ParamErrorException("受管图片不存在")).`when`(fileService).lockManagedImageReferences(listOf(invalidImage))
+
+        val command = updateCommand(0).copy(
+            categories = listOf(AdminHomeRecommendationService.CategoryCommand(2, invalidImage, null, 0)),
+        )
+        assertFailsWith<ParamErrorException> { service.update(99, 7, command) }
+        assertFailsWith<ParamErrorException> { service.copy(99, 8, 0) }
+
+        assertEquals(existingImage, original.categories.single().imageUrl)
+        assertEquals(invalidImage, source.categories.single().imageUrl)
+        verify(fileService, times(2)).lockManagedImageReferences(listOf(invalidImage))
+        verify(planRepository, never()).flush()
+        verify(planRepository, never()).saveAndFlush(org.mockito.ArgumentMatchers.any(HomeRecommendationPlan::class.java))
     }
 
     @Test
@@ -359,6 +473,9 @@ class AdminHomeRecommendationServiceImplTest {
         assertEquals(HomeRecommendationPlan.Status.OFFLINE, previous.status)
         assertEquals(99, previous.updatedBy)
         assertEquals(currentTime, published?.publishedAt)
+        val writes = inOrder(planRepository)
+        writes.verify(planRepository).lockChannel(HomeRecommendationPlan.Channel.CUSTOMER_WEB)
+        writes.verify(planRepository).findByIdForUpdate(7)
     }
 
     @Test
@@ -432,6 +549,8 @@ class AdminHomeRecommendationServiceImplTest {
         ).thenReturn(emptyList())
         `when`(planRepository.findDueForPublication(HomeRecommendationPlan.Status.SCHEDULED, currentTime))
             .thenReturn(listOf(latest, older))
+        `when`(homeRecommendationService.resolve(latest, useDefaultFallback = false))
+            .thenReturn(resolvedPlan(emptyList()))
         `when`(
             planRepository.findActiveForUpdate(
                 HomeRecommendationPlan.Channel.CUSTOMER_WEB,
@@ -447,6 +566,63 @@ class AdminHomeRecommendationServiceImplTest {
         assertEquals(HomeRecommendationPlan.Status.PUBLISHED, latest.status)
         assertEquals(currentTime, latest.publishedAt)
         verify(planRepository, times(1)).flush()
+    }
+
+    @Test
+    fun `lifecycle takes the channel lock and keeps the published plan when a due hero has no eligible products`() {
+        val channel = HomeRecommendationPlan.Channel.CUSTOMER_WEB
+        val scheduled = plan(id = 7).apply {
+            status = HomeRecommendationPlan.Status.SCHEDULED
+            sections.single().code = HomeRecommendationSection.HERO_CAROUSEL_CODE
+        }
+        `when`(planRepository.findDueForPublication(HomeRecommendationPlan.Status.SCHEDULED, currentTime))
+            .thenReturn(listOf(scheduled))
+        `when`(homeRecommendationService.resolve(scheduled, useDefaultFallback = false))
+            .thenReturn(resolvedPlan(emptyList()))
+
+        assertEquals(1, service.synchronizeLifecycle())
+
+        assertEquals(HomeRecommendationPlan.Status.OFFLINE, scheduled.status)
+        assertNull(scheduled.publishedAt)
+        val order = inOrder(planRepository)
+        order.verify(planRepository).lockChannel(channel)
+        order.verify(planRepository).findDueForPublication(HomeRecommendationPlan.Status.SCHEDULED, currentTime)
+        verify(planRepository, never()).findActiveForUpdate(channel, listOf(HomeRecommendationPlan.Status.PUBLISHED))
+    }
+
+    @Test
+    fun `fallback preview retains the selected plan and its version`() {
+        val draft = plan(9, version = 3)
+        `when`(planRepository.findById(9)).thenReturn(Optional.of(draft))
+        `when`(homeRecommendationService.resolve(draft)).thenReturn(
+            resolvedPlan(emptyList()).copy(planId = null, fallback = true),
+        )
+
+        val result = assertNotNull(service.preview(99, 9))
+
+        assertEquals(9L, result.planId)
+        assertEquals(3L, result.planVersion)
+        assertTrue(result.fallback)
+    }
+
+    @Test
+    fun `overlength section and group codes are rejected before persistence`() {
+        val overlengthCode = "a".repeat(65)
+        val invalidSection = assertFailsWith<ParamErrorException> {
+            service.create(99, createCommand(sections = listOf(sectionCommand(code = overlengthCode))))
+        }
+        val invalidGroup = assertFailsWith<ParamErrorException> {
+            service.create(
+                99,
+                createCommand(sections = listOf(sectionCommand(groups = listOf(groupCommand(code = overlengthCode))))),
+            )
+        }
+
+        assertContains(invalidSection.message.orEmpty(), "第 1 个楼层")
+        assertContains(invalidSection.message.orEmpty(), "64")
+        assertContains(invalidGroup.message.orEmpty(), "第 1 个商品组")
+        assertContains(invalidGroup.message.orEmpty(), "64")
+        verifyNoInteractions(planRepository)
     }
 
     private fun plan(id: Long, version: Long = 0) = HomeRecommendationPlan(

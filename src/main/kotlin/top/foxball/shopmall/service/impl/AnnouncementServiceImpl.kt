@@ -24,9 +24,11 @@ import top.foxball.shopmall.service.AnnouncementService
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Clock
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.HexFormat
 
 @Service
 class AnnouncementServiceImpl(
@@ -171,7 +173,11 @@ class AnnouncementServiceImpl(
                 Announcement.Status.EXPIRED,
             )
         ) {
-            announcement.status = lifecycleStatus(announcement.effectiveFrom, announcement.effectiveUntil, now())
+            val status = lifecycleStatus(announcement.effectiveFrom, announcement.effectiveUntil, now())
+            if (status == Announcement.Status.EXPIRED && announcement.status != Announcement.Status.EXPIRED) {
+                throw ParamErrorException("失效时间已到，不能发布公告")
+            }
+            announcement.status = status
         }
         val saved = announcementRepository.saveAndFlush(announcement)
         appendAudit(saved, adminId, AnnouncementAuditLog.Action.UPDATED, before, snapshot(saved), null)
@@ -205,7 +211,9 @@ class AnnouncementServiceImpl(
         )
         val before = snapshot(announcement)
         val currentTime = now()
-        announcement.status = lifecycleStatus(announcement.effectiveFrom, announcement.effectiveUntil, currentTime)
+        val status = lifecycleStatus(announcement.effectiveFrom, announcement.effectiveUntil, currentTime)
+        if (status == Announcement.Status.EXPIRED) throw ParamErrorException("失效时间已到，不能发布公告")
+        announcement.status = status
         if (announcement.publishedAt == null) announcement.publishedAt = currentTime
         announcement.updatedBy = adminId
         val saved = announcementRepository.saveAndFlush(announcement)
@@ -262,12 +270,14 @@ class AnnouncementServiceImpl(
     @Transactional
     override fun delete(adminId: Long, announcementId: Long): Announcement? {
         adminAccessService.requireAdmin(adminId)
-        val announcement = announcementRepository.findById(announcementId).orElse(null) ?: return null
+        val announcement = announcementRepository.findByIdForUpdate(announcementId) ?: return null
         val before = snapshot(announcement)
         announcementUserStateRepository.deleteAllByAnnouncementIdIn(listOf(announcementId))
         announcementRepository.delete(announcement)
         announcementRepository.flush()
-        appendAudit(announcement, adminId, AnnouncementAuditLog.Action.DELETED, before, before, "管理员删除公告")
+        appendAudit(
+            announcement, adminId, AnnouncementAuditLog.Action.DELETED, before, before, AnnouncementAuditLog.DELETE_REASON,
+        )
         return announcement
     }
 
@@ -275,7 +285,8 @@ class AnnouncementServiceImpl(
     override fun deleteBatch(adminId: Long, announcementIds: Collection<Long>): List<Long>? {
         adminAccessService.requireAdmin(adminId)
         val ids = announcementIds.distinct().sorted()
-        val announcements = announcementRepository.findAllById(ids)
+        if (ids.isEmpty()) return emptyList()
+        val announcements = announcementRepository.findAllByIdForUpdate(ids)
         if (announcements.size != ids.size) return null
         val snapshots = announcements.associateBy({ requireNotNull(it.id) }, ::snapshot)
         announcementUserStateRepository.deleteAllByAnnouncementIdIn(ids)
@@ -289,7 +300,7 @@ class AnnouncementServiceImpl(
                 AnnouncementAuditLog.Action.DELETED,
                 snapshots.getValue(id),
                 snapshots.getValue(id),
-                "管理员批量删除公告",
+                AnnouncementAuditLog.BATCH_DELETE_REASON,
             )
         }
         return ids
@@ -324,7 +335,7 @@ class AnnouncementServiceImpl(
         return saved
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
     override fun auditLogs(
         adminId: Long,
         announcementId: Long,
@@ -332,11 +343,12 @@ class AnnouncementServiceImpl(
         size: Int,
     ): Page<AnnouncementAuditLog>? {
         adminAccessService.requireAdmin(adminId)
-        if (!announcementRepository.existsById(announcementId)) return null
-        return announcementAuditLogRepository.findAllByAnnouncementIdOrderByCreatedAtDescIdDesc(
+        val announcementExists = announcementRepository.existsById(announcementId)
+        val logs = announcementAuditLogRepository.findAllByAnnouncementIdOrderByCreatedAtDescIdDesc(
             announcementId,
             PageRequest.of(page.coerceAtLeast(0), size.coerceIn(1, 100)),
         )
+        return logs.takeIf { announcementExists || it.totalElements > 0 }
     }
 
     @Transactional
@@ -421,18 +433,31 @@ class AnnouncementServiceImpl(
         query: AnnouncementService.HistoryQuery,
     ): Page<AnnouncementService.AudienceItem> {
         synchronizeLifecycle()
-        val currentTime = now()
         val keyword = query.keyword?.trim()?.takeIf { it.isNotEmpty() }
-        val specification = Specification<Announcement> { root, _, criteriaBuilder ->
+        val specification = Specification<Announcement> { root, criteriaQuery, criteriaBuilder ->
             val predicates = mutableListOf<Predicate>()
             predicates += criteriaBuilder.isTrue(root.get("publicHistory"))
-            predicates += criteriaBuilder.isNotNull(root.get<LocalDateTime>("publishedAt"))
-            predicates += criteriaBuilder.or(
-                criteriaBuilder.equal(root.get<Announcement.Status>("status"), Announcement.Status.OFFLINE),
-                criteriaBuilder.equal(root.get<Announcement.Status>("status"), Announcement.Status.EXPIRED),
-                criteriaBuilder.equal(root.get<Announcement.Status>("status"), Announcement.Status.ARCHIVED),
-                criteriaBuilder.lessThanOrEqualTo(root.get("effectiveUntil"), currentTime),
+            val status = root.get<Announcement.Status>("status")
+            fun hasEvidence(evidence: Int): Predicate {
+                val publicationAudit = criteriaQuery.subquery(Long::class.java)
+                val audit = publicationAudit.from(AnnouncementAuditLog::class.java)
+                publicationAudit.select(criteriaBuilder.literal(1L))
+                publicationAudit.where(
+                    criteriaBuilder.equal(audit.get<Long>("announcementId"), root.get<Long>("id")),
+                    criteriaBuilder.equal(audit.get<Int>("publicationEvidence"), evidence),
+                )
+                return criteriaBuilder.exists(publicationAudit)
+            }
+            val legacyVisible = criteriaBuilder.and(
+                status.`in`(LEGACY_HISTORY_STATUSES),
+                criteriaBuilder.greaterThanOrEqualTo(
+                    root.get("publishedAt"),
+                    root.get<LocalDateTime>("effectiveFrom"),
+                ),
+                criteriaBuilder.not(hasEvidence(AnnouncementAuditLog.SCHEDULED_WITHOUT_PUBLICATION)),
             )
+            predicates += status.`in`(HISTORY_STATUSES)
+            predicates += criteriaBuilder.or(hasEvidence(AnnouncementAuditLog.ACTUAL_PUBLICATION), legacyVisible)
             query.type?.let { predicates += criteriaBuilder.equal(root.get<Announcement.Type>("type"), it) }
             query.year?.let { year ->
                 val start = LocalDateTime.of(year, 1, 1, 0, 0)
@@ -473,8 +498,8 @@ class AnnouncementServiceImpl(
         state: AnnouncementUserState.State,
     ): AnnouncementUserState? {
         synchronizeLifecycle()
+        val announcement = announcementRepository.findByIdForUpdate(announcementId) ?: return null
         userRepository.findByIdForUpdate(userId) ?: return null
-        val announcement = announcementRepository.findById(announcementId).orElse(null) ?: return null
         val currentTime = now()
         if (!isCustomerVisible(announcement, currentTime)) return null
         val existing = announcementUserStateRepository.findByAnnouncementIdAndUserId(announcementId, userId)
@@ -574,15 +599,19 @@ class AnnouncementServiceImpl(
         val current = announcement.status == Announcement.Status.PUBLISHED &&
             announcement.effectiveFrom <= currentTime &&
             (effectiveUntil == null || effectiveUntil > currentTime)
-        val history = announcement.publicHistory && announcement.publishedAt != null && !current &&
-            (
-                announcement.status in setOf(
-                    Announcement.Status.OFFLINE,
-                    Announcement.Status.EXPIRED,
-                    Announcement.Status.ARCHIVED,
-                ) || (effectiveUntil != null && effectiveUntil <= currentTime)
+        if (current) return true
+        if (!announcement.publicHistory || announcement.status !in HISTORY_STATUSES) return false
+        val id = requireNotNull(announcement.id)
+        if (announcementAuditLogRepository.existsByAnnouncementIdAndPublicationEvidence(id, AnnouncementAuditLog.ACTUAL_PUBLICATION)) {
+            return true
+        }
+        // Preserve visibility for legacy terminal rows without publication or scheduling evidence.
+        return announcement.status in LEGACY_HISTORY_STATUSES &&
+            announcement.publishedAt?.let { it >= announcement.effectiveFrom } == true &&
+            !announcementAuditLogRepository.existsByAnnouncementIdAndPublicationEvidence(
+                id,
+                AnnouncementAuditLog.SCHEDULED_WITHOUT_PUBLICATION,
             )
-        return current || history
     }
 
     private fun validateCommand(command: AnnouncementService.CreateCommand) {
@@ -658,10 +687,11 @@ class AnnouncementServiceImpl(
         effectiveUntil: LocalDateTime?,
         currentTime: LocalDateTime,
     ): Announcement.Status {
-        if (effectiveUntil != null && effectiveUntil <= currentTime) {
-            throw ParamErrorException("失效时间已到，不能发布公告")
+        return when {
+            effectiveUntil != null && effectiveUntil <= currentTime -> Announcement.Status.EXPIRED
+            effectiveFrom > currentTime -> Announcement.Status.SCHEDULED
+            else -> Announcement.Status.PUBLISHED
         }
-        return if (effectiveFrom > currentTime) Announcement.Status.SCHEDULED else Announcement.Status.PUBLISHED
     }
 
     private fun requireExpectedVersion(announcement: Announcement, expectedVersion: Long) {
@@ -719,6 +749,9 @@ class AnnouncementServiceImpl(
             "title" to announcement.title,
             "summary" to announcement.summary,
             "content_length" to announcement.content.length,
+            "content_sha256" to HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(announcement.content.toByteArray(Charsets.UTF_8)),
+            ),
             "type" to announcement.type.name,
             "priority" to announcement.priority,
             "status" to announcement.status.name,
@@ -738,5 +771,7 @@ class AnnouncementServiceImpl(
     private companion object {
         const val AUTO_SHOW_PAGE_SIZE = 50
         const val SYSTEM_OPERATOR_ID = 0L
+        val LEGACY_HISTORY_STATUSES = setOf(Announcement.Status.OFFLINE, Announcement.Status.EXPIRED)
+        val HISTORY_STATUSES = LEGACY_HISTORY_STATUSES + Announcement.Status.ARCHIVED
     }
 }

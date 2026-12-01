@@ -593,7 +593,7 @@ class AdminAnnouncementController(
                     id = requireNotNull(log.id),
                     announcementId = log.announcementId,
                     operatorId = log.operatorId,
-                    action = log.action.name,
+                    action = log.effectiveAction().name,
                     beforeSnapshot = log.beforeSnapshot,
                     afterSnapshot = log.afterSnapshot,
                     reason = log.reason,

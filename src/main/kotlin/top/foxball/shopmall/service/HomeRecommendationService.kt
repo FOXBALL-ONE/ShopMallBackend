@@ -121,6 +121,8 @@ interface HomeRecommendationService {
         val fallback: Boolean,
         /** 加载异常时的空响应只在进程内短暂合并重试，不允许 HTTP 缓存延长。 */
         val degraded: Boolean = false,
+        /** 排期切换或方案结束的时间，用于限制故障时快照复用。 */
+        val scheduleBoundary: LocalDateTime? = null,
     )
 
     fun current(sectionLimit: Int = 10, productLimitPerGroup: Int? = null): ResolvedPlan
@@ -131,6 +133,24 @@ interface HomeRecommendationService {
         productLimitPerGroup: Int? = null,
         useDefaultFallback: Boolean = true,
     ): ResolvedPlan
+}
+
+internal fun HomeRecommendationService.ResolvedPlan.publicationContentError(plan: HomeRecommendationPlan): String? {
+    if (!plan.fallbackEnabled && sections.none { section -> section.groups.any { it.products.isNotEmpty() } }) {
+        return "所有商品组解析后都为空，且方案未开启系统兜底"
+    }
+    val resolvedSections = sections.associateBy { it.code }
+    val heroCode = HomeRecommendationSection.HERO_CAROUSEL_CODE
+    if (plan.sections.any { it.code == heroCode } &&
+        resolvedSections[heroCode]?.groups.orEmpty().none { it.products.isNotEmpty() }
+    ) {
+        return "首页顶部轮播解析后没有可展示商品"
+    }
+    val invalidTabs = plan.sections.firstOrNull {
+        it.displayStyle == HomeRecommendationSection.DisplayStyle.TABS &&
+            resolvedSections[it.code]?.groups.orEmpty().count { group -> group.products.isNotEmpty() } < 2
+    }
+    return invalidTabs?.let { "TABS 楼层 ${it.code} 少于两个有效商品组" }
 }
 
 interface AdminHomeRecommendationService {
