@@ -5,12 +5,13 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as vue from 'vue'
+import { renderToString } from 'vue/server-renderer'
 
 const require = createRequire(import.meta.url)
 const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc')
 const apiBase = 'https://shop.example.test/api'
 
-function setup(storefront, file, exposed, fetch) {
+function setup(storefront, file, exposed, fetch, query = {}) {
   const directory = new URL(`../../${storefront}/`, import.meta.url)
   const requireFromApp = createRequire(new URL('package.json', directory))
   const { createFetch } = createRequire(requireFromApp.resolve('nuxt/package.json'))('ofetch')
@@ -45,8 +46,11 @@ function setup(storefront, file, exposed, fetch) {
     useCookie: () => vue.ref(null),
     useCustomerSession: () => session,
     useToast: () => ({ add() {} }),
-    useRoute: () => ({ query: {} }),
-    useRouter: () => ({ replace: async path => redirect.push(path) }),
+    useRoute: () => ({ query }),
+    useRouter: () => ({
+      replace: async path => redirect.push(path),
+      resolve: path => ({ matched: path === '/account/support-tickets' ? [{}] : [] }),
+    }),
     useRuntimeConfig: () => ({ public: { apiBase } }),
     useStorefrontApiBase: () => apiBase,
     createError: detail => Object.assign(new Error(detail.statusMessage), detail),
@@ -85,6 +89,63 @@ function setup(storefront, file, exposed, fetch) {
 }
 
 const response = data => Response.json({ status: 200, data })
+
+test('home help, contact and FAQ labels link to existing pages', () => {
+  const root = new URL('../app/pages/', import.meta.url)
+  const { descriptor } = parse(readFileSync(new URL('index.vue', root), 'utf8'))
+  const routes = new Map()
+  function visit(node) {
+    if (node.tag === 'NuxtLink') {
+      const label = node.children.find(child => child.type === 5)?.content.content
+      if (label) routes.set(label, node.props.find(prop => prop.name === 'to')?.value?.content)
+    }
+    for (const child of node.children ?? []) visit(child)
+  }
+  visit(descriptor.template.ast)
+  for (const [label, path] of [['header.help', '/faqs'], ['footer.contact', '/contact-us'], ['footer.faqs', '/faqs']]) {
+    assert.equal(routes.get(`t('${label}')`), path)
+    assert.ok(readFileSync(new URL(path.slice(1) + '.vue', root), 'utf8').includes('<template>'))
+  }
+})
+
+test('tracking selectors render exactly the backend carrier path values', async () => {
+  const enumSource = readFileSync(new URL('../../src/main/kotlin/top/foxball/shopmall/entity/jdbc/CarrierCode.kt', import.meta.url), 'utf8')
+  const expected = [...enumSource.matchAll(/^\s+[A-Z_0-9]+\("([^"]+)"\),/gm)].map(match => match[1])
+  assert.ok(expected.length)
+  for (const [app, file, model] of [['frontend', 'account/logistics', 'lookupForm'], ['back', 'account/logistics', 'lookupForm'], ['back', 'track-order', 'form']]) {
+    const source = readFileSync(new URL(`../../${app}/app/pages/${file}.vue`, import.meta.url), 'utf8')
+    const select = source.match(new RegExp(`<select v-model="${model}\\.carrier"[^>]*>[\\s\\S]*?</select>`))?.[0]
+    assert.ok(select, file)
+    const html = await renderToString(vue.createSSRApp({
+      setup: () => ({ [model]: vue.reactive({ carrier: '' }), t: key => key }),
+      render: vue.compile(select),
+    }))
+    assert.deepEqual([...html.matchAll(/<option\b[^>]*\bvalue="([^"]+)"/g)].map(match => match[1]), expected)
+  }
+})
+
+for (const storefront of ['frontend', 'back']) {
+  test(`${storefront} contact sign-in resumes in support tickets`, async t => {
+    const contact = readFileSync(new URL(`../../${storefront}/app/pages/contact-us.vue`, import.meta.url), 'utf8')
+    const app = vue.createSSRApp({
+      setup: () => ({ session: { isAuthenticated: vue.ref(false) }, t: key => key, form: {}, submitContact() {}, formError: '', submitted: false }),
+      render: vue.compile(parse(contact).descriptor.template.content),
+    })
+    app.component('HelpCenterShell', { setup: (_, { slots }) => () => slots.default() })
+    app.component('UIcon', { render: () => null })
+    let login
+    app.component('NuxtLink', { props: ['to'], setup: props => () => { login = props.to; return null } })
+    await renderToString(app)
+    assert.deepEqual(login, { path: '/login', query: { redirect: '/account/support-tickets' } })
+    const { page, redirect, stop } = setup(storefront, 'pages/login.vue', 'submitLogin, loginForm, formError',
+      async () => response({ user_id: 7, user_info: { first_name: 'A', username: 'tester' } }), login.query)
+    t.after(stop)
+    Object.assign(page.loginForm, { identifier: 'tester', password: 'test-password' })
+    await page.submitLogin()
+    assert.equal(page.formError.value, '')
+    assert.deepEqual(redirect, ['/account/support-tickets'])
+  })
+}
 
 for (const [file, formCount] of [['pages/login.vue', 2], ['pages/register.vue', 1]]) {
   test(`${file} enables credential submission only after mounting and has no native GET fallback`, t => {
@@ -140,9 +201,14 @@ for (const storefront of ['frontend', 'back']) {
       const request = new URL(url)
       if (request.pathname.endsWith('/delivery-addresses')) return response({ list: [] })
       if (options.method === 'GET') return response(stored)
-      updates.push(Object.fromEntries(request.searchParams))
+      const wire = new Request(url, options)
+      assert.equal(request.search, '')
+      assert.equal(wire.method, 'PUT')
+      assert.match(wire.headers.get('content-type'), /^application\/x-www-form-urlencoded\b/)
+      const form = await wire.formData()
+      updates.push(Object.fromEntries(form))
       for (const field of ['phone', 'avatar', 'birthday']) {
-        if (request.searchParams.has(field)) stored[field] = request.searchParams.get(field) || null
+        if (form.has(field)) stored[field] = form.get(field) || null
       }
       const { bust, ...profileUpdate } = stored
       return response(profileUpdate)
@@ -167,6 +233,35 @@ for (const storefront of ['frontend', 'back']) {
     await page.loadProfilePage()
     assert.deepEqual(['phone', 'avatar', 'birthday'].map(field => page.profileForm[field]), ['', '', ''])
     assert.deepEqual([page.profile.value.locale, page.profile.value.currency, page.profile.value.marketing_consent], [null, null, true])
+  })
+
+  test(`${storefront} address editor posts and puts form data with literal plus, blanks and false`, async t => {
+    const writes = []
+    const { page, stop } = setup(storefront, 'pages/account/profile.vue',
+      'saveAddress, addressForm, addressError, editingAddressId', async (url, options) => {
+        const wire = new Request(url, options)
+        if (wire.method === 'GET') return response({ list: [] })
+        assert.equal(new URL(wire.url).search, '')
+        assert.match(wire.headers.get('content-type'), /^application\/x-www-form-urlencoded\b/)
+        writes.push({ method: wire.method, path: new URL(wire.url).pathname, fields: Object.fromEntries(await wire.formData()) })
+        return response({ id: 'addr-1' })
+      })
+    t.after(stop)
+    for (const editing of [false, true]) {
+      page.editingAddressId.value = editing ? 'addr-1' : null
+      Object.assign(page.addressForm, {
+        name: 'A & B', phone, countryCode: 'US', city: 'Montréal', addressLine1: 'Unit + 2',
+        addressLine2: editing ? '' : 'Rear', company: editing ? '' : 'A=B', isDefault: !editing,
+      })
+      await page.saveAddress()
+      assert.equal(page.addressError.value, '')
+      const { method, path, fields } = writes.at(-1)
+      assert.equal(method, editing ? 'PUT' : 'POST')
+      assert.equal(path, '/api/users/me/delivery-addresses' + (editing ? '/addr-1' : ''))
+      assert.deepEqual([fields.name, fields.phone, fields.city, fields.address_line1], ['A & B', phone, 'Montréal', 'Unit + 2'])
+      assert.deepEqual([fields.company, fields.address_line2, fields.is_default], editing ? ['', '', 'false'] : ['A=B', 'Rear', 'true'])
+    }
+    assert.equal(writes.length, 2)
   })
 
   test(`${storefront} rejects at signs in registration usernames and signs in with the registered email`, async t => {

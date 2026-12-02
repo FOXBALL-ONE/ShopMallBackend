@@ -1011,6 +1011,103 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         verify(gateway, never()).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
     }
 
+    @Test
+    fun `separate external refund notices reconcile once across concurrent queries and preserve shipped stock`() {
+        val order = order()
+        val orderId = requireNotNull(order.id)
+        val variantId = stockFor(order)
+        val paid = notification(order)
+        `when`(gateway.verifyNotification(anyMap())).thenReturn(true)
+        assertTrue(payments.acceptWebhook(paid))
+        transactions.executeWithoutResult {
+            orders.lockById(orderId)!!.apply { status = OrderStatus.SHIPPED }
+        }
+        val first = paid + mapOf("notify_id" to "n1-$orderId", "out_biz_no" to "r1", "refund_fee" to "49.99")
+        val second = first + mapOf("notify_id" to "n2-$orderId", "out_biz_no" to "r2")
+        assertTrue(payments.acceptWebhook(first))
+        assertTrue(payments.acceptWebhook(second))
+        assertTrue(payments.acceptWebhook(first))
+        `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_SUCCESS"))
+        `when`(gateway.queryRefund(order.orderNo, "r1", tradeNo(order))).thenReturn(AlipayRefundQuery.Confirmed(BigDecimal("12.34")))
+        `when`(gateway.queryRefund(order.orderNo, "r2", tradeNo(order))).thenReturn(AlipayRefundQuery.Processing)
+        payments.queryPayment(orders.findById(orderId).orElseThrow(), true)
+        val partial = orders.findById(orderId).orElseThrow()
+        assertEquals(BigDecimal("12.34"), partial.refundedAmount)
+        assertEquals(OrderStatus.SHIPPED, partial.status)
+        assertEquals(OrderPaymentStatus.PARTIALLY_REFUNDED, partial.paymentStatus)
+        assertFalse(partial.refundInventoryApplied)
+        assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+        assertEquals(1L, variants.findById(variantId).orElseThrow().salesVolume)
+        val ready = CountDownLatch(2)
+        `when`(gateway.queryRefund(order.orderNo, "r2", tradeNo(order))).thenAnswer {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+            ready.countDown()
+            assertTrue(ready.await(10, TimeUnit.SECONDS))
+            AlipayRefundQuery.Confirmed(BigDecimal("37.66"))
+        }
+        Executors.newFixedThreadPool(2).use { pool ->
+            val futures = (1..2).map { pool.submit { payments.queryPayment(partial, true) } }
+            futures.forEach { it.get(15, TimeUnit.SECONDS) }
+        }
+        assertTrue(payments.acceptWebhook(second + ("notify_id" to "new-notify-$orderId")))
+        val final = orders.findById(orderId).orElseThrow()
+        assertEquals(OrderPaymentStatus.REFUNDED, final.paymentStatus)
+        assertEquals(order.totalAmount, final.refundedAmount)
+        assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
+        assertEquals(0L, variants.findById(variantId).orElseThrow().salesVolume)
+        assertEquals(2, outbox.findRefundConfirmationPayloads(orderId).size)
+        assertEquals(setOf("r1", "r2"), payments.queryRefund(final).refunds.map { it.providerRefundId }.toSet())
+    }
+
+    @Test
+    fun `legacy observed refund is recoverable and an unattributed prior balance stays in review`() {
+        val order = order().apply {
+            alipayTradeNo = tradeNo(this)
+            alipayObservedRefundNo = "legacy"
+            alipayRefundObservedAt = LocalDateTime.ofInstant(START, ZoneOffset.UTC)
+            status = OrderStatus.PAID
+            paymentStatus = OrderPaymentStatus.PAID
+        }.let(orders::saveAndFlush)
+        `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_SUCCESS"))
+        `when`(gateway.queryRefund(order.orderNo, "legacy", tradeNo(order))).thenReturn(AlipayRefundQuery.Confirmed(BigDecimal("10.00")))
+        payments.queryPayment(order, true)
+        val partial = orders.findById(order.id!!).orElseThrow()
+        assertEquals(BigDecimal("10.00"), partial.refundedAmount)
+        partial.refundedAmount = BigDecimal("20.00")
+        partial.alipayObservedRefundNo = "unattributed"
+        partial.alipayRefundObservedAt = LocalDateTime.ofInstant(START, ZoneOffset.UTC)
+        orders.saveAndFlush(partial)
+        `when`(gateway.queryRefund(order.orderNo, "unattributed", tradeNo(order))).thenReturn(AlipayRefundQuery.Confirmed(BigDecimal("10.00")))
+        payments.queryPayment(partial, true)
+        val review = orders.findById(order.id!!).orElseThrow()
+        assertEquals(BigDecimal("20.00"), review.refundedAmount)
+        assertEquals("ALIPAY_REFUND_REVIEW", review.paymentReconcileError)
+        assertEquals(1, outbox.findRefundConfirmationPayloads(order.id!!).size)
+    }
+
+    @Test
+    fun `recovery allocates a simultaneous channel refund before comparing the local remaining request`() {
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundAttemptKey = "merchant-local"
+            refundRequestedAt = LocalDateTime.ofInstant(START, ZoneOffset.UTC)
+            refundPreviousStatus = OrderStatus.PAID
+            alipayTradeNo = tradeNo(this)
+        }.let(orders::saveAndFlush)
+        val outside = notification(order) + mapOf("out_request_no" to "external-10", "refund_fee" to "50.00")
+        `when`(gateway.verifyNotification(outside)).thenReturn(true)
+        assertTrue(payments.acceptWebhook(outside))
+        `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_CLOSED"))
+        `when`(gateway.queryRefund(order.orderNo, "external-10", tradeNo(order))).thenReturn(AlipayRefundQuery.Confirmed(BigDecimal("10.00")))
+        `when`(gateway.queryRefund(order.orderNo, "merchant-local", tradeNo(order))).thenReturn(AlipayRefundQuery.Confirmed(BigDecimal("40.00")))
+        payments.reconcile(order.id!!)
+        val current = orders.findById(order.id!!).orElseThrow()
+        assertEquals(OrderPaymentStatus.REFUNDED, current.paymentStatus)
+        assertEquals(order.totalAmount, current.refundedAmount)
+        assertEquals(2, outbox.findRefundConfirmationPayloads(order.id!!).size)
+    }
+
     private fun adminId(): Long {
         val name = "alipay-${UUID.randomUUID().toString().take(16)}"
         return requireNotNull(users.saveAndFlush(

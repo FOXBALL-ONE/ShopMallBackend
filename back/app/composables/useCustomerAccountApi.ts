@@ -76,6 +76,19 @@ export function customerRequestMessage(error: unknown, fallback = 'Something wen
   return customerRequestDetails(error, fallback).message
 }
 
+const formOptions = {
+  payloadMode: 'json' as const,
+  headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+}
+
+function accountForm(input: CustomerProfileUpdateInput | CustomerAddressInput) {
+  const form = new URLSearchParams()
+  for (const [name, value] of Object.entries(input)) {
+    if (value != null) form.set(name, String(value))
+  }
+  return form
+}
+
 export function useCustomerAccountApi() {
   const http = useHttp()
 
@@ -85,7 +98,7 @@ export function useCustomerAccountApi() {
     },
 
     updateProfile(userId: number, input: CustomerProfileUpdateInput) {
-      return http.put<CustomerProfileUpdateResponse, CustomerProfileUpdateInput>(`/users/${userId}`, input)
+      return http.put<CustomerProfileUpdateResponse, URLSearchParams>(`/users/${userId}`, accountForm(input), formOptions)
     },
 
     getAddresses() {
@@ -93,13 +106,13 @@ export function useCustomerAccountApi() {
     },
 
     createAddress(input: CustomerAddressInput) {
-      return http.post<CustomerAddressMutationResponse, CustomerAddressInput>('/users/me/delivery-addresses', input)
+      return http.post<CustomerAddressMutationResponse, URLSearchParams>('/users/me/delivery-addresses', accountForm(input), formOptions)
     },
 
     updateAddress(addressId: string, input: CustomerAddressInput) {
-      return http.put<CustomerAddressMutationResponse, CustomerAddressInput>(
+      return http.put<CustomerAddressMutationResponse, URLSearchParams>(
         `/users/me/delivery-addresses/${encodeURIComponent(addressId)}`,
-        input
+        accountForm(input), formOptions
       )
     },
 

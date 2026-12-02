@@ -365,7 +365,7 @@ export default defineI18nLocale(() => ({
     lookupTitle: 'Есть номер отслеживания?',
     lookupCopy: 'Используйте код перевозчика и номер отслеживания из письма об отправке.',
     carrierCode: 'Код перевозчика',
-    carrierPlaceholder: 'ups, fedex, usps…',
+    carrierPlaceholder: 'Выберите перевозчика',
     trackingPlaceholder: 'Введите номер отслеживания',
     lookingUp: 'Ищем…',
     findShipment: 'Найти отправление',

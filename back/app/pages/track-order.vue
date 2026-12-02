@@ -63,6 +63,10 @@ async function submitTrackingLookup() {
     requestError.value = 'Enter both carrier code and tracking number.'
     return
   }
+  if (!isAuthenticated.value) {
+    await router.push({ path: '/login', query: { redirect: '/track-order' } })
+    return
+  }
   mode.value = 'tracking'
   isSubmitting.value = true
   try {
@@ -89,7 +93,7 @@ useHead(() => ({ title: 'Track your order | Pelissa', meta: [{ name: 'descriptio
 
 <template>
   <main class="store-page track-page" :aria-busy="isSubmitting">
-    <HelpCenterShell eyebrow="Order visibility" title="Follow your parcel" intro="Signed-in customers can trace an order directly; anonymous tracking uses carrier details from dispatch email." index="02">
+    <HelpCenterShell eyebrow="Order visibility" title="Follow your parcel" intro="Signed-in customers can trace an order directly; use the carrier and tracking number from your dispatch email after signing in." index="02">
       <div class="lookup-layout">
         <section class="lookup-panel">
           <p class="store-eyebrow">Order lookup</p>
@@ -97,7 +101,7 @@ useHead(() => ({ title: 'Track your order | Pelissa', meta: [{ name: 'descriptio
           <p class="lookup-copy">Order tracking opens every shipment attached to the order.</p>
           <form class="lookup-form" @submit.prevent="submitOrderLookup">
             <label for="lookup-order-number">Order number</label>
-            <div class="input-row"><input id="lookup-order-number" v-model="form.orderNo" type="text" autocomplete="off" :placeholder="isAuthenticated ? 'PEL-000123' : 'Sign in to continue'" :aria-invalid="Boolean(requestError)"><button class="store-button" type="submit"><UIcon name="i-lucide-arrow-right" /> Continue</button></div>
+            <div class="input-row"><input id="lookup-order-number" v-model="form.orderNo" type="text" autocomplete="off" :placeholder="isAuthenticated ? '261202143015000123AB12CD34' : 'Sign in to continue'" :aria-invalid="Boolean(requestError)"><button class="store-button" type="submit"><UIcon name="i-lucide-arrow-right" /> Continue</button></div>
             <p class="field-hint">4–40 letters, numbers or hyphens. Anonymous visitors are asked to sign in first.</p>
           </form>
         </section>
@@ -105,9 +109,9 @@ useHead(() => ({ title: 'Track your order | Pelissa', meta: [{ name: 'descriptio
       </div>
 
       <section class="anonymous-panel">
-        <div><p class="store-eyebrow">Anonymous tracking</p><h2>Find by tracking number</h2><p>Assumed anonymous contract: <code>GET /api/logistics/track/{carrier}/{tracking_no}</code>.</p></div>
+        <div><p class="store-eyebrow">Carrier tracking</p><h2>Find by tracking number</h2><p>Sign in to look up a shipment belonging to your account.</p></div>
         <form class="tracking-form" @submit.prevent="submitTrackingLookup">
-          <label><span>Carrier code</span><input v-model="form.carrier" type="text" autocomplete="off" placeholder="DHL"></label>
+          <label><span>Carrier code</span><select v-model="form.carrier" required><option disabled value="">Select a carrier</option><option v-for="code in ['manual', '4px', 'yunexpress', '17track']" :key="code" :value="code">{{ code }}</option></select></label>
           <label><span>Tracking number</span><input v-model="form.trackingNo" type="text" autocomplete="off" placeholder="Carrier reference"></label>
           <button class="store-button" type="submit"><UIcon :name="isSubmitting ? 'i-lucide-loader-circle' : 'i-lucide-package-search'" :class="{ 'is-spinning': isSubmitting }" />{{ isSubmitting ? 'Looking up…' : 'Find shipment' }}</button>
         </form>

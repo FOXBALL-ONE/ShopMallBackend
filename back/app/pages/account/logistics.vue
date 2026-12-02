@@ -297,9 +297,9 @@ onBeforeUnmount(() => {
       <section v-else class="empty-state"><div class="empty-art" aria-hidden="true"><span>05</span></div><div><p class="kicker">No journeys</p><h2>No dispatched pieces yet</h2><p>Once an order is shipped, its carrier timeline will appear here.</p><NuxtLink class="primary-action" to="/account/orders"><UIcon name="i-lucide-receipt-text" /> View orders</NuxtLink></div></section>
 
       <section class="lookup-panel">
-        <div><p class="kicker">Anonymous tracking</p><h2>Find by tracking number</h2><p>Use the carrier code and tracking number from your dispatch email.</p></div>
+        <div><p class="kicker">Carrier tracking</p><h2>Find by tracking number</h2><p>Use the carrier code and tracking number from your dispatch email.</p></div>
         <form class="lookup-form" @submit.prevent="lookupTracking">
-          <label><span>Carrier code</span><input v-model="lookupForm.carrier" type="text" autocomplete="off"></label>
+          <label><span>Carrier code</span><select v-model="lookupForm.carrier" required><option disabled value="">Select a carrier</option><option v-for="code in ['manual', '4px', 'yunexpress', '17track']" :key="code" :value="code">{{ code }}</option></select></label>
           <label><span>Tracking number</span><input v-model="lookupForm.trackingNo" type="text" autocomplete="off"></label>
           <button class="primary-action" type="submit" :disabled="lookupLoading"><UIcon :name="lookupLoading ? 'i-lucide-loader-circle' : 'i-lucide-search'" :class="{ spin: lookupLoading }" />{{ lookupLoading ? 'Looking up…' : 'Find shipment' }}</button>
           <div v-if="lookupError" class="inline-error" role="alert"><UIcon name="i-lucide-circle-alert" />{{ lookupError }}</div>

@@ -70,7 +70,7 @@ function closeEditor() {
 }
 
 function buildInput(): CustomerAddressInput {
-  const text = (value: string) => value.trim() || undefined
+  const text = (value: string) => value.trim()
   return {
     label: text(form.label), name: form.name.trim(), phone: form.phone.trim(), company: text(form.company),
     country_code: form.countryCode.trim().toUpperCase(), state_or_province: text(form.stateOrProvince),

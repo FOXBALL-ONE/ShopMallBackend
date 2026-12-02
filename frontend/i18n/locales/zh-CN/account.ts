@@ -365,7 +365,7 @@ export default defineI18nLocale(() => ({
     lookupTitle: '已经有追踪编号？',
     lookupCopy: '使用发货邮件中的承运商代码和追踪编号。',
     carrierCode: '承运商代码',
-    carrierPlaceholder: 'ups、fedex、usps…',
+    carrierPlaceholder: '选择承运商',
     trackingPlaceholder: '输入追踪编号',
     lookingUp: '正在查询…',
     findShipment: '查询包裹',

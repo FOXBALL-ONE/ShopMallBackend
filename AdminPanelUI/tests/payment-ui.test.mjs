@@ -1583,3 +1583,39 @@ test('mail audit uses task-specific pagination and retries the failed history pa
   assert.equal(page.history.value.items[0].outcome, null)
   assert.equal(page.history.value.items[0].reason, '[工单 S-42] 邮件模板已修复')
 })
+
+
+test('settlement pagination retains full-period totals and resolving the last difference refreshes closure', async t => {
+  const urls = []
+  const totals = [{ currency: 'USD', local_receipts: '255.50', fees: '3.40', net: '250.10' }]
+  let pending = 1
+  const page = load('pages/settlements.vue', {
+    expose: 'history, active, page, loadLines, resolveLine, reason, lines, outstanding, pages',
+    http: {
+      get: async (url, params) => {
+        urls.push([url, params])
+        if (url === '/settlements') {
+          return { batches: [{ id: 'batch', line_count: 51, difference_count: 1, totals }] }
+        }
+        return { lines: params.page === 1 ? [{ id: 71, difference: 'NET' }] : [], outstanding: pending }
+      },
+      post: async (url, body) => {
+        assert.equal(url, '/settlements/lines/71/resolve')
+        assert.equal(body.get('reason'), '已核实渠道手续费')
+        pending = 0
+      },
+    },
+  })
+  t.after(page.stop)
+  await page.history()
+  assert.equal(page.pages.value, 2)
+  page.page.value = 1
+  await page.loadLines()
+  assert.equal(page.lines.value.length, 1)
+  assert.equal(page.active.value.totals[0].fees, '3.40')
+  assert.equal(page.outstanding.value, 1)
+  page.reason.value = '已核实渠道手续费'
+  await page.resolveLine(page.lines.value[0])
+  assert.equal(page.outstanding.value, 0)
+  assert.equal(urls.at(-1)[1].page, 1)
+})

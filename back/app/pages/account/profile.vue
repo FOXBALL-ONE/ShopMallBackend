@@ -233,19 +233,19 @@ async function verifyEmail() {
 
 function buildAddressInput(): CustomerAddressInput {
   return {
-    label: addressForm.label.trim() || undefined,
+    label: addressForm.label.trim(),
     name: addressForm.name.trim(),
     phone: addressForm.phone.trim(),
-    company: addressForm.company.trim() || undefined,
+    company: addressForm.company.trim(),
     country_code: addressForm.countryCode.trim().toUpperCase(),
-    state_or_province: addressForm.stateOrProvince.trim() || undefined,
+    state_or_province: addressForm.stateOrProvince.trim(),
     city: addressForm.city.trim(),
-    district: addressForm.district.trim() || undefined,
-    postal_code: addressForm.postalCode.trim() || undefined,
+    district: addressForm.district.trim(),
+    postal_code: addressForm.postalCode.trim(),
     address_line1: addressForm.addressLine1.trim(),
-    address_line2: addressForm.addressLine2.trim() || undefined,
+    address_line2: addressForm.addressLine2.trim(),
     is_default: addressForm.isDefault,
-    delivery_instructions: addressForm.deliveryInstructions.trim() || undefined
+    delivery_instructions: addressForm.deliveryInstructions.trim()
   }
 }
 

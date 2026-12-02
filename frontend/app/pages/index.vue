@@ -226,7 +226,7 @@ onBeforeUnmount(() => {
             {{ announcementCenter.currentCount.value >= 50 ? '50+' : announcementCenter.currentCount.value }}
           </b>
         </NuxtLink>
-        <button class="utility-link utility-help" type="button">{{ t('header.help') }}</button>
+        <NuxtLink class="utility-link utility-help" to="/faqs">{{ t('header.help') }}</NuxtLink>
       </div>
 
       <div class="brand-row">
@@ -473,8 +473,8 @@ onBeforeUnmount(() => {
           <strong>{{ t('footer.help') }}</strong>
           <NuxtLink to="/shipping-returns">{{ t('footer.shippingReturns') }}</NuxtLink>
           <NuxtLink to="/account/logistics">{{ t('footer.trackOrder') }}</NuxtLink>
-          <NuxtLink to="/search?q=contact">{{ t('footer.contact') }}</NuxtLink>
-          <NuxtLink to="/search?q=faq">{{ t('footer.faqs') }}</NuxtLink>
+          <NuxtLink to="/contact-us">{{ t('footer.contact') }}</NuxtLink>
+          <NuxtLink to="/faqs">{{ t('footer.faqs') }}</NuxtLink>
         </div>
       </div>
       <div class="page-width footer-bottom">

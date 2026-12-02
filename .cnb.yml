@@ -2,9 +2,9 @@ master:
   push:
     - &build-release
       name: 构建、发布 latest 并部署 Debian
-      runner:
+      runner: &runner
         cpus: 8
-      docker:
+      docker: &build-environment
         build:
           dockerfile: .cnb/ci.Dockerfile
           by:
@@ -13,22 +13,30 @@ master:
             - .cnb/ci.Dockerfile
         volumes:
           - ./frontend/node_modules:copy-on-write
+          - ./back/node_modules:copy-on-write
           - ./AdminPanelUI/node_modules:copy-on-write
           - /root/.pnpm-store:copy-on-write
           - ./build:copy-on-write
           - ./.gradle:copy-on-write
           - /root/.gradle/caches:copy-on-write
           - /root/.gradle/wrapper:copy-on-write
-      services:
+      services: &services
         - docker
-      env:
+      env: &build-env
         GRADLE_USER_HOME: /root/.gradle
       lock:
         key: release-latest
         wait: true
         expires: 14400
       stages:
-        - name: 并行构建
+        - &verify-checkout
+          name: 校验构建提交并运行离线发布回归
+          script: |
+            set -eu
+            test "$(git rev-parse HEAD)" = "$CNB_COMMIT"
+            python3 docker/tests/release_test.py
+        - &verify-build
+          name: 同一提交并行测试并构建
           jobs:
             frontend:
               name: 构建客户前端
@@ -38,8 +46,10 @@ master:
                 NODE_OPTIONS: --max-old-space-size=4096
               script: |
                 set -eu
+                pnpm --dir back install --frozen-lockfile --store-dir /root/.pnpm-store --prefer-offline
                 cd frontend
                 pnpm install --frozen-lockfile --store-dir /root/.pnpm-store --prefer-offline
+                node --test tests/*.test.*
                 pnpm run build
                 test -s .output/server/index.mjs
                 mkdir -p ../release-assets
@@ -54,6 +64,7 @@ master:
                 set -eu
                 cd AdminPanelUI
                 pnpm install --frozen-lockfile --store-dir /root/.pnpm-store --prefer-offline
+                node --test tests/*.test.*
                 pnpm run build
                 test -s .output/server/index.mjs
                 mkdir -p ../release-assets
@@ -64,7 +75,7 @@ master:
               script: |
                 set -eu
                 rm -f build/libs/*.jar
-                bash ./gradlew bootJar --no-daemon --build-cache --max-workers=4 \
+                bash ./gradlew test --rerun bootJar --no-daemon --build-cache --max-workers=4 \
                   -Dorg.gradle.jvmargs=-Xmx3g -Pkotlin.daemon.jvmargs=-Xmx2g
                 set -- build/libs/*.jar
                 if [ "$#" -ne 1 ] || [ ! -s "$1" ]; then
@@ -168,4 +179,11 @@ main:
 
 dev:
   push:
-    - *build-release
+    - name: 测试并构建开发分支
+      runner: *runner
+      docker: *build-environment
+      services: *services
+      env: *build-env
+      stages:
+        - *verify-checkout
+        - *verify-build

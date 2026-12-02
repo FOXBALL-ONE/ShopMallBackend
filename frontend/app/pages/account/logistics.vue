@@ -541,7 +541,7 @@ onBeforeUnmount(() => {
           <p>{{ t('accountLogistics.lookupCopy') }}</p>
         </div>
         <form class="tracking-lookup-form" @submit.prevent="lookupTracking">
-          <label class="field-label"><span>{{ t('accountLogistics.carrierCode') }}</span><input v-model="lookupForm.carrier" type="text" :placeholder="t('accountLogistics.carrierPlaceholder')" autocomplete="off"></label>
+          <label class="field-label"><span>{{ t('accountLogistics.carrierCode') }}</span><select v-model="lookupForm.carrier" required><option disabled value="">{{ t('accountLogistics.carrierPlaceholder') }}</option><option v-for="code in ['manual', '4px', 'yunexpress', '17track']" :key="code" :value="code">{{ code }}</option></select></label>
           <label class="field-label"><span>{{ t('accountLogistics.trackingNumber') }}</span><input v-model="lookupForm.trackingNo" type="text" :placeholder="t('accountLogistics.trackingPlaceholder')" autocomplete="off"></label>
           <button class="store-button" type="submit" :disabled="lookupLoading">
             <UIcon :name="lookupLoading ? 'i-lucide-loader-circle' : 'i-lucide-search'" :class="{ 'is-spinning': lookupLoading }" />

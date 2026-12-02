@@ -19,6 +19,7 @@ const menuOptions: MenuOption[] = [
   { label: '商品管理', key: 'products', icon: renderMenuIcon(Package) },
   { label: '商品元数据', key: 'product-metadata', icon: renderMenuIcon(Boxes) },
   { label: '订单管理', key: 'orders', icon: renderMenuIcon(ClipboardList) },
+  { label: '账期日结', key: 'settlements', icon: renderMenuIcon(ScrollText) },
   { label: '支付任务', key: 'payment-tasks', icon: renderMenuIcon(RotateCcw) },
   { label: '物流管理', key: 'shipments', icon: renderMenuIcon(Truck) },
   { label: '工单支持', key: 'support-tickets', icon: renderMenuIcon(LifeBuoy) },
@@ -35,6 +36,7 @@ const activeMenuKey = computed(() => {
   if (route.path.startsWith('/product-metadata')) return 'product-metadata'
   if (route.path.startsWith('/products')) return 'products'
   if (route.path.startsWith('/orders')) return 'orders'
+  if (route.path.startsWith('/settlements')) return 'settlements'
   if (route.path.startsWith('/payment-tasks')) return 'payment-tasks'
   if (route.path.startsWith('/shipments')) return 'shipments'
   if (isSupportTicketPath(route.path)) return 'support-tickets'
@@ -58,6 +60,8 @@ function handleMenuSelect(key: string) {
     navigateTo('/product-metadata')
   } else if (key === 'orders') {
     navigateTo('/orders')
+  } else if (key === 'settlements') {
+    navigateTo('/settlements')
   } else if (key === 'payment-tasks') {
     navigateTo('/payment-tasks')
   } else if (key === 'shipments') {

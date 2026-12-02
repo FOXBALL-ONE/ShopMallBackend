@@ -65,7 +65,7 @@ function submitContact() {
         <div class="contact-detail"><UIcon name="i-lucide-clock-3" /><div><strong>{{ t('contact.hoursLabel') }}</strong><span>{{ t('contact.hoursValue') }}</span></div></div>
         <div class="contact-detail"><UIcon name="i-lucide-message-circle" /><div><strong>{{ t('contact.accountLabel') }}</strong><span>{{ t('contact.accountValue') }}</span></div></div>
         <NuxtLink v-if="session.isAuthenticated.value" class="contact-account-link" to="/account/support-tickets">{{ t('contact.openSupport') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
-        <NuxtLink v-else class="contact-account-link" to="/login">{{ t('contact.signInSupport') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
+        <NuxtLink v-else class="contact-account-link" :to="{ path: '/login', query: { redirect: '/account/support-tickets' } }">{{ t('contact.signInSupport') }} <UIcon name="i-lucide-arrow-up-right" /></NuxtLink>
       </aside>
     </div>
   </HelpCenterShell>

@@ -66,6 +66,8 @@ function createApp(t, { user = null, token = null, path = '/login', loginAuthEna
       const call = {
         url: `${defaults.baseURL}${url}`,
         method: options.method,
+        query: options.query ?? options.params,
+        credentials: options.credentials ?? defaults.credentials,
         token: options.headers?.get('Authorization'),
         key: options.headers?.get('Idempotency-Key'),
         retry: options.retry,
@@ -83,7 +85,7 @@ function createApp(t, { user = null, token = null, path = '/login', loginAuthEna
   const load = (relative, expose = '') => {
     const exports = {}
     const context = {
-      ...mockVue, exports, Headers, atob,
+      ...mockVue, exports, Headers, URLSearchParams, atob,
       useHttp: (...args) => httpModule.useHttp(...args),
       useCookie: key => cookies[key],
       useRuntimeConfig,
@@ -123,16 +125,25 @@ test('login persists the effective role and id, then opens the role home', async
   for (const [role, destination] of [['SUPPORT', '/support-tickets'], ['ADMIN', '/']]) {
     const token = accessToken(role)
     const { id, ...userInfo } = profile(role)
-    const app = createApp(t, { handleRequest: ({ url, method }) => {
+    const identifier = 'ops+shop@example.invalid'
+    const password = 'test &=+ 密码'
+    const app = createApp(t, { handleRequest: async ({ url, method, body, query, retry, credentials }) => {
       assert.equal(url, role === 'SUPPORT' ? `${supportSessionBase}/login` : '/api/auth/login')
       assert.equal(method, 'POST')
+      assert.equal(query, undefined)
+      assert.equal(retry, 0)
+      assert.equal(credentials, 'include')
+      assert.ok(body instanceof URLSearchParams)
+      const request = new Request(new URL(url, 'https://shop.example'), { method, body })
+      assert.match(request.headers.get('content-type'), /^application\/x-www-form-urlencoded\b/)
+      assert.deepEqual(Object.fromEntries(await request.formData()), { identifier, password })
       return ok({ access_token: token, user_id: id, user_info: userInfo })
     } })
     const login = app.login()
     assert.equal(login.loginRole.value, 'ADMIN')
     login.loginRole.value = role
-    login.model.identifier = userInfo.username
-    login.model.password = 'test-password'
+    login.model.identifier = identifier
+    login.model.password = password
     await login.handleSubmit()
     assert.equal(app.cookies.admin_auth_token.value, token)
     assert.equal(app.cookies.admin_user_info.value.role, role)
@@ -229,6 +240,13 @@ test('each role refreshes its own profile and logs out through its own cookie en
     assert.deepEqual(app.calls.map(call => call.url), [
       '/admin/api/session', `${sessionBase}/refresh`, '/admin/api/session', `${sessionBase}/logout`,
     ])
+    for (const call of [app.calls[1], app.calls[3]]) {
+      assert.equal(call.method, 'POST')
+      assert.equal(call.body, undefined)
+      assert.equal(call.query, undefined)
+      assert.equal(call.credentials, 'include')
+      assert.equal(call.retry, 0)
+    }
   }
 })
 

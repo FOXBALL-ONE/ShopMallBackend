@@ -223,17 +223,17 @@ export const useHttp = (baseURL?: string) => {
         },
     });
 
-    const postSession = <T>(role: AdminSessionRole, action: "login" | "refresh" | "logout", query?: QueryParams) => {
+    const postSession = <T>(role: AdminSessionRole, action: "login" | "refresh" | "logout", body?: URLSearchParams) => {
         if (role === "SUPPORT") {
-            return supportSessionHttp<ApiResult<T>>(`/session/${action}`, {method: "POST", query, retry: 0});
+            return supportSessionHttp<ApiResult<T>>(`/session/${action}`, {method: "POST", body, retry: 0});
         }
-        return authHttp<ApiResult<T>>(`/auth/${action}`, {method: "POST", query, retry: 0});
+        return authHttp<ApiResult<T>>(`/auth/${action}`, {method: "POST", body, retry: 0});
     };
 
     const login = async (role: AdminSessionRole, credentials: {identifier: string; password: string}) => {
         if (import.meta.client) await clientLogoutPromises.get(role)?.catch(() => undefined);
         try {
-            const response = await postSession<LoginResponse>(role, "login", credentials);
+            const response = await postSession<LoginResponse>(role, "login", new URLSearchParams(credentials));
             const status = getResponseStatus(response);
             if (status < 200 || status >= 300) {
                 throw toRequestError({status, message: getResponseMessage(response), data: response});

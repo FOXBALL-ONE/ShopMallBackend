@@ -128,11 +128,11 @@ Invoke-WebRequest http://localhost:8080/actuator/health
 
 ## CNB 容器产物
 
-`master` 或 `main` 的 `push` 会并行构建三个应用，再用应用产物并行构建三个 Docker 镜像。
+`dev` 的 `push` 只测试和构建。`master`、`main` 先比对 HEAD 和 CNB_COMMIT，运行离线发布回归，再对同一检出执行 Gradle test、两个发布前端的 Node 测试和三端构建。任一任务失败即阻断镜像、标签、Release、附件和 SSH 部署。
 仓库的 `releases/tag/latest` 同时提供应用包和可用 `docker load -i` 导入的镜像包。
 
 CNB 根据 `.cnb/ci.Dockerfile` 复用 Node.js 24、pnpm 11 和 JDK 25 工具镜像。两个前端分别缓存
-`node_modules`，共享 pnpm store，并按各自锁文件安装依赖。后端缓存 Gradle Wrapper、依赖、
+`node_modules`，共享 pnpm store，并按各自锁文件安装依赖。客户前端的跨入口测试还使用 `back/` 的依赖。后端缓存 Gradle Wrapper、依赖、
 项目 `.gradle` 和 `build`，构建前只删除旧 JAR。`copy-on-write` 缓存由成功的流水线更新，
 调度到其他节点时可能需要重新下载依赖。详见 [CNB 流水线缓存](https://docs.cnb.cool/zh/build/pipeline-cache.html)。
 
@@ -205,7 +205,7 @@ sudo systemctl enable --now shopmall-backend-update.timer
 #### 1. 准备 Debian 服务器
 
 服务器需要与 CNB 构建镜像相同的 CPU 架构，并安装 Docker、Compose v2.30 或更高版本、
-OpenSSH Server、`sudo`、`curl`、`jq` 和 `flock`。在服务器的仓库目录执行以下命令。
+OpenSSH Server、`sudo`、`curl`、Python 3 和 `flock`。在服务器的仓库目录执行以下命令。升级已有服务器时也需重新安装下方部署脚本。
 已有后端 Compose 项目时，保留服务器上的 `compose.backend.yml`、数据目录及自定义网络。
 部署账号可以执行部署脚本，Compose 配置和运行环境文件由服务器管理员维护。
 
@@ -276,10 +276,20 @@ SHOPMALL_SSH_KNOWN_HOSTS: |
 输出相同的提交号。默认端口下可以在 Debian 本机检查三个应用。
 
 ```sh
-curl -fsS http://127.0.0.1:8080/actuator/health
-curl -fsS -o /dev/null http://127.0.0.1:3000/
-curl -fsS -o /dev/null http://127.0.0.1:3001/
+set -eu
+probe=$(mktemp)
+trap 'rm -f "$probe"' EXIT
+test "$(curl -sS --max-time 3 -o "$probe" -w '%{http_code}' http://127.0.0.1:8080/actuator/health)" = 200
+python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["status"] != "UP")' < "$probe"
+for url in http://127.0.0.1:3000/ http://127.0.0.1:3001/login; do
+  test "$(curl -sS --max-time 3 -o "$probe" -w '%{http_code}' "$url")" = 200
+  grep -Fq 'id="__nuxt"' "$probe"
+done
 ```
+
+SSH 部署同时核对容器镜像 ID。失败后逐服务恢复原先的运行、停止或缺席状态及部署标签，对原运行服务再次探活。日志含 `Rollback failed` 且退出码为 2 表示恢复未通过验收。上次替换前的快照在 `BACKEND_STATE_DIR/previous-state.tsv`（默认目录为 `/var/lib/shopmall-backend-update`），依次记录服务、容器状态、容器镜像 ID 和部署标签原 ID。下一次发布会替换该快照，处理故障时先保存副本。
+
+部署方可按[隔离环境演练](docs/deployment-drills.md)验证恢复、支付及通知渠道和容量。
 
 官方文档见 [CNB 流水线语法](https://docs.cnb.cool/zh/build/grammar.html)、
 [Release 内置任务](https://docs.cnb.cool/zh/build/internal-steps/git/release.html)、

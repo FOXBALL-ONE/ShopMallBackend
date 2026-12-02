@@ -453,7 +453,7 @@ export default defineI18nLocale(() => ({
     lookupTitle: 'Have a tracking number?',
     lookupCopy: 'Use the carrier code and tracking number from your dispatch email.',
     carrierCode: 'Carrier code',
-    carrierPlaceholder: 'ups, fedex, usps…',
+    carrierPlaceholder: 'Select a carrier',
     trackingPlaceholder: 'Enter tracking number',
     lookingUp: 'Looking up…',
     findShipment: 'Find shipment',

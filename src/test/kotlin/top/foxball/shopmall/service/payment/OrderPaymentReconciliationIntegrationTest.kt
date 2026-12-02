@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
+import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
@@ -1244,6 +1246,85 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         assertEquals(BigDecimal("0.00"), unchanged.refundedAmount)
         assertInventory(variants, stock = 5, sales = 3)
         assertTrue(orderEvents(orderId).isEmpty())
+    }
+
+    @ParameterizedTest
+    @CsvSource("loss,true", "reversal,false", "reversal,true")
+    fun `settled order keeps its financial state when dispatched parcel is signed twice`(settlement: String, archive: Boolean) {
+        val order = createOrder("SIGN-$settlement-$archive", OrderStatus.SHIPPED, OrderPaymentStatus.PAID)
+        val orderId = requireNotNull(order.id)
+        val intentId = requireNotNull(order.paymentIntentId)
+        val variants = createInventory(order, sales = 2)
+        val shipmentNo = "SIGN-$orderId"
+        val shippedAt = clock.instant().minusSeconds(60)
+        val shipmentId = requireNotNull(transactions.execute {
+            val parcel = Shipment(
+                shipmentNo = shipmentNo, orderId = orderId, status = ShipmentStatus.IN_TRANSIT,
+                trackingNo = shipmentNo, trackingNoNormalized = shipmentNo, shippedAt = shippedAt,
+                shippingAddress = order.shippingAddress, createdBy = 99,
+            )
+            entityManager.persist(parcel)
+            itemRepository.findAllByOrder_IdOrderByVariantIdAsc(orderId).forEach {
+                entityManager.persist(ShipmentItem(shipment = parcel, orderItemId = requireNotNull(it.id), quantity = it.quantity))
+            }
+            requireNotNull(orderRepository.lockById(orderId)).shippedAt = shippedAt
+            requireNotNull(parcel.id)
+        })
+        if (settlement == "loss") {
+            val disputeId = "dp_sign_$orderId"
+            val resource = Dispute().apply { id = disputeId; paymentIntent = intentId }
+            `when`(stripeDisputeService.retrieve(disputeId, intentId)).thenReturn(
+                PaymentDisputeCase(disputeId, "lost", order.totalAmount, "USD", "fraudulent", null),
+            )
+            processWebhook(webhook("evt_sign_$orderId", "charge.dispute.closed", resource))
+        } else {
+            val refundId = "re_sign_$orderId"
+            for (status in listOf(PaymentRefundStatus.SUCCEEDED, PaymentRefundStatus.FAILED)) {
+                `when`(stripeService.listPaymentRefunds(intentId)).thenReturn(listOf(refundDetails(order, refundId, status)))
+                service.reconcilePayment(orderId)
+            }
+        }
+        val settledStatus = if (settlement == "loss") OrderStatus.CANCELLED else OrderStatus.REFUNDED
+        assertEquals(settledStatus, reload(orderId).status)
+        if (archive) transactions.executeWithoutResult {
+            requireNotNull(orderRepository.lockById(orderId)).apply {
+                deletedPreviousStatus = status
+                status = OrderStatus.DELETED
+            }
+        }
+        val before = reload(orderId)
+        assertEquals(if (settlement == "loss") OrderPaymentStatus.CANCELLED else OrderPaymentStatus.REFUND_FAILED, before.paymentStatus)
+        assertInventory(variants, stock = 5, sales = 1)
+        // H2 lacks the PostgreSQL tracking INSERT ON CONFLICT. A repeated insert here
+        // would hit the real unique constraint; idempotent command replay must skip it.
+        val fallbackEvent = mock(TrackingEvent::class.java)
+        doAnswer { invocation ->
+            val event = invocation.getArgument<TrackingEvent>(1)
+            entityManager.persist(ShipmentTrack(
+                shipment = entityManager.getReference(Shipment::class.java, shipmentId),
+                carrierEventId = event.carrierEventId, statusCode = event.statusCode,
+                normalizedStatus = event.normalizedStatus, source = TrackSource.MANUAL, occurredAt = event.occurredAt,
+            ))
+            true
+        }.`when`(shipmentTracks).insertOnConflictDoNothing(
+            eq(shipmentId), any(TrackingEvent::class.java) ?: fallbackEvent, eq(TrackSource.MANUAL) ?: TrackSource.MANUAL,
+        )
+        repeat(2) {
+            val receipt = shipments.markManualDelivered(shipmentNo, null, "received", 99, "sign-$orderId")
+            assertEquals(ShipmentStatus.DELIVERED, receipt.shipment.status)
+            assertEquals(NormalizedTrackingStatus.DELIVERED, receipt.tracks.single().normalizedStatus)
+        }
+        val after = reload(orderId)
+        assertEquals(if (archive) OrderStatus.DELETED else settledStatus, after.status)
+        assertEquals(settledStatus.takeIf { archive }, after.deletedPreviousStatus)
+        assertEquals(before.paymentStatus, after.paymentStatus)
+        assertEquals(before.cancelReason, after.cancelReason)
+        assertEquals(before.refundedAmount, after.refundedAmount)
+        assertEquals(before.refundInventoryApplied, after.refundInventoryApplied)
+        assertNull(after.deliveredAt)
+        assertTrue(orderEvents(orderId).none { it.eventType == "DELIVERED" })
+        assertEquals(1, outboxRepository.findAllByAggregateTypeAndAggregateIdAndEventType("SHIPMENT", shipmentId, "SHIPMENT_DELIVERED").size)
+        assertInventory(variants, stock = 5, sales = 1)
     }
 
     private fun createOrder(

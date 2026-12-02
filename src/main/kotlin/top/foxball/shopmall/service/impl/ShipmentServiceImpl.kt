@@ -817,6 +817,10 @@ class ShipmentServiceImpl(
 
     private fun ensureDispatchedLocked(order: OrderEntity, shipment: Shipment, occurredAt: Instant): Shipment {
         requireMutableShipment(shipment)
+        // 已发出的实物仍可签收。退款冲正和订单归档均不应重新推进订单履约状态。
+        if (shipment.status in dispatchedShipmentStatuses &&
+            (order.status == OrderStatus.DELETED || order.status == OrderStatus.REFUNDED)
+        ) return shipment
         dispatchFundingHoldReason(order)?.let {
             if (shipment.status in dispatchedShipmentStatuses) return shipment
             throw ShipmentStatusException(it)
