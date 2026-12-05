@@ -7,8 +7,8 @@ const checkout = useCustomerCheckout()
 const {
   paymentOptions, customerCart, t, formatMoney,
   addresses, selectedAddressId, clientMessage, pendingOrder, pendingSubmission, submissionState, hasOrderConflict,
-  selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview,
-  isLoading, preparationFailed, isSubmitting, requestError, hasOpenedPayment, cartItems, unavailableItems, changedQuantities,
+  selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview, removedAddress,
+  isLoading, preparationFailed, isSubmitting, requestError, cartItems, unavailableItems, changedQuantities,
   exceedsOrderLineLimit, changedQuotedItems, pricedOrder, currency, isOrderLocked, isExpired, retrySeconds, lines,
   canPay, payButtonLabel, deadlineLabel, addressLabel, optionAvailable, confirmQuoteSpecifications, refreshCartForQuote,
   loadCheckout, openPaymentCheckout
@@ -81,6 +81,7 @@ useHead({ title: 'Checkout' })
             <strong>No delivery address yet</strong>
             <NuxtLink class="editorial-button" to="/account/profile">Add address</NuxtLink>
           </div>
+          <p v-if="!isOrderLocked && removedAddress && !selectedAddressId" role="status">{{ t('customerPayment.addressRemoved') }}</p>
         </section>
 
         <section class="editorial-panel">
@@ -162,7 +163,7 @@ useHead({ title: 'Checkout' })
         <button class="editorial-button full" type="button" :disabled="!canPay" @click="openPaymentCheckout">
           {{ payButtonLabel }}
         </button>
-        <NuxtLink v-if="hasOpenedPayment && pendingOrder" class="payment-fallback"
+        <NuxtLink v-if="pendingOrder" class="payment-fallback"
                   :to="`/orders/${encodeURIComponent(pendingOrder.order_no)}/payment/result`">
           Check payment result
         </NuxtLink>

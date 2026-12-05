@@ -15,16 +15,24 @@ export function isMobilePaymentDevice() {
 }
 
 export function openCustomerPaymentTab() {
-  const tab = window.open('/checkout/redirecting', '_blank')
-  if (!tab) return null
-
+  let tab: Window | null = null
   try {
-    tab.opener = null
+    tab = window.open('/checkout/redirecting', '_blank')
+    if (tab) tab.opener = null
     return tab
   } catch {
-    tab.close()
+    tab?.close()
     return null
   }
+}
+
+export function redirectToCustomerPayment(target: string, tab: Window | null) {
+  if (tab && !tab.closed) {
+    tab.location.replace(target)
+    return true
+  }
+  window.location.assign(target)
+  return false
 }
 
 export function customerPaymentDeadline(value: string | null | undefined) {

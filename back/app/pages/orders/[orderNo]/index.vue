@@ -11,7 +11,7 @@ import {
   parseProductSnapshot
 } from '~/utils/customer-display'
 import { customerCanConfirmShipment, customerOrderFulfillmentStatus, customerOrderMayHaveShipments } from '~/utils/customer-order'
-import { customerPaymentDeadline, isMobilePaymentDevice, openCustomerPaymentTab, customerCheckoutTarget } from '~/utils/customer-payment'
+import { customerPaymentDeadline, isMobilePaymentDevice, openCustomerPaymentTab, customerCheckoutTarget, redirectToCustomerPayment } from '~/utils/customer-payment'
 
 definePageMeta({ middleware: ['customer-auth'], key: route => String(route.params.orderNo) })
 
@@ -122,17 +122,18 @@ async function loadOrder(showLoading = true) {
 }
 
 async function openPaymentCheckout() {
-  if (!order.value || !customerCanPayOrder(order.value) || isPaymentExpired.value || isOpeningPayment.value || import.meta.server) return
+  if (!order.value || !customerCanPayOrder(order.value) || isPaymentExpired.value || actionsBusy.value || import.meta.server) return
   const currentOrder = order.value
-  const paymentWindow = openCustomerPaymentTab()
-  if (!paymentWindow) {
-    toast.add({ title: 'Payment window blocked', description: 'Allow pop-ups and try again.', color: 'warning' })
-    return
-  }
+  const scope = orderScope
+  const userId = session.userId.value
+  const current = () => scope === orderScope && session.userId.value === userId
   isOpeningPayment.value = true
   requestError.value = ''
+  const paymentWindow = openCustomerPaymentTab()
+  let paymentOpened = false
   try {
-    const payment = await api.getOrderPayment(orderNo.value)
+    const payment = await api.getOrderPayment(currentOrder.order_no)
+    if (!current()) return
     currentOrder.status = payment.status
     currentOrder.payment_status = payment.payment_status
     currentOrder.expires_at = payment.expires_at
@@ -141,17 +142,18 @@ async function openPaymentCheckout() {
       await loadOrder(false)
       return
     }
-    const checkout = await api.openOrderCheckout(orderNo.value, isMobilePaymentDevice())
+    const checkout = await api.openOrderCheckout(currentOrder.order_no, isMobilePaymentDevice())
+    if (!current()) return
     const target = customerCheckoutTarget(checkout, currentOrder)
-    if (!target || paymentWindow.closed) throw new Error('Payment provider returned an invalid link.')
-    paymentWindow.location.replace(target)
-    toast.add({ title: 'Payment window opened', description: `Order ${orderNo.value} is waiting for payment.`, color: 'info' })
-    await loadOrder(false)
+    if (!target) throw new Error('Payment provider returned an invalid link.')
+    const openedInTab = redirectToCustomerPayment(target, paymentWindow)
+    paymentOpened = true
+    if (openedInTab) toast.add({ title: 'Payment window opened', description: `Order ${currentOrder.order_no} is waiting for payment.`, color: 'info' })
   } catch (error: unknown) {
-    requestError.value = customerRequestMessage(error, 'Payment could not be opened.')
+    if (current()) requestError.value = customerRequestMessage(error, 'Payment could not be opened.')
   } finally {
-    if (!paymentWindow.closed) paymentWindow.close()
-    isOpeningPayment.value = false
+    if (!paymentOpened && paymentWindow && !paymentWindow.closed) paymentWindow.close()
+    if (scope === orderScope) isOpeningPayment.value = false
   }
 }
 
@@ -222,6 +224,7 @@ watch(orderNo, () => {
   orderScope += 1
   order.value = null
   shipments.value = []
+  isOpeningPayment.value = false
   cancelFormOpen.value = false
   refundFormOpen.value = false
   void loadOrder()
@@ -273,7 +276,7 @@ onBeforeUnmount(() => {
           <strong v-else-if="isPaymentExpired">Payment window closed</strong>
           <strong v-else>Payment reserved for {{ deadlineLabel }}</strong>
           <span>{{ order.payment_cancellation_pending ? 'Refresh for the final state.' : 'Complete payment to secure your selection.' }}</span></div>
-        <button v-if="customerCanPayOrder(order) && !isPaymentExpired" type="button" :disabled="isOpeningPayment" @click="openPaymentCheckout">
+        <button v-if="customerCanPayOrder(order) && !isPaymentExpired" type="button" :disabled="actionsBusy" @click="openPaymentCheckout">
           {{ isOpeningPayment ? 'Opening payment…' : 'Continue payment' }}</button>
       </div>
 

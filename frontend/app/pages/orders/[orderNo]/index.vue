@@ -29,7 +29,7 @@ import {
   customerOrderRefundRecords
 } from '~/utils/customer-order'
 import { useStorefrontI18n } from '~/composables/useStorefrontI18n'
-import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, isMobilePaymentDevice, openCustomerPaymentTab } from '~/utils/customer-payment'
+import { customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, isMobilePaymentDevice, openCustomerPaymentTab, redirectToCustomerPayment } from '~/utils/customer-payment'
 
 definePageMeta({ middleware: ['customer-auth'] })
 
@@ -398,46 +398,35 @@ async function openPaymentCheckout() {
   const userId = session.userId.value
   const current = () => scope === orderScope && session.userId.value === userId
   const mobile = isMobilePaymentDevice()
-  const paymentWindow = openCustomerPaymentTab()
-  if (!paymentWindow) {
-    requestError.value = t('orderDetail.errors.popup')
-    return
-  }
-
   isOpeningPayment.value = true
   requestError.value = ''
+  const paymentWindow = openCustomerPaymentTab()
+  let paymentOpened = false
   try {
     const payment = await api.getOrderPayment(activeOrder.order_no)
-    if (!current()) {
-      if (!paymentWindow.closed) paymentWindow.close()
-      return
-    }
+    if (!current()) return
     activeOrder.status = payment.status
     activeOrder.payment_status = payment.payment_status
     activeOrder.expires_at = payment.expires_at
     activeOrder.payment_cancellation_pending = payment.payment_cancellation_pending
     if (!customerCanPayOrder(payment) || !(customerPaymentDeadline(payment.expires_at) > Date.now())) {
-      if (!paymentWindow.closed) paymentWindow.close()
       if (payment.status !== 'PENDING_PAYMENT' && !payment.payment_cancellation_pending) checkoutSession.clear(activeOrder.order_no)
       await navigateTo(`/orders/${encodeURIComponent(activeOrder.order_no)}/payment/result`)
       return
     }
     const checkout = await api.openOrderCheckout(activeOrder.order_no, mobile)
-    if (!current()) {
-      if (!paymentWindow.closed) paymentWindow.close()
-      return
-    }
+    if (!current()) return
     const target = customerCheckoutTarget(checkout, activeOrder)
     if (!target) throw new Error(t('orderDetail.errors.invalidLink'))
-    if (paymentWindow.closed) throw new Error(t('orderDetail.errors.popup'))
-    paymentWindow.location.replace(target)
+    const openedInTab = redirectToCustomerPayment(target, paymentWindow)
+    paymentOpened = true
+    if (!openedInTab) return
     toast.add({
       title: t('customerPayment.opened', { provider: providerName.value }),
       description: t('customerPayment.openedOrder', { orderNo: activeOrder.order_no }),
       color: 'info'
     })
   } catch (error: unknown) {
-    if (!paymentWindow.closed) paymentWindow.close()
     if (!current()) return
     const failure = customerRequestDetails(error, t('checkoutPage.errors.open'))
     try {
@@ -456,6 +445,7 @@ async function openPaymentCheckout() {
     toast.add({ title: t('orderDetail.errors.checkoutTitle'), description: failure.message, color: 'error' })
     await loadOrder(false)
   } finally {
+    if (!paymentOpened && paymentWindow && !paymentWindow.closed) paymentWindow.close()
     if (scope === orderScope) isOpeningPayment.value = false
   }
 }

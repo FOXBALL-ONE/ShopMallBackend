@@ -17,7 +17,7 @@ import {
   useCustomerAccountApi
 } from '~/composables/useCustomerAccountApi'
 import { customerCanPayOrder, customerCartItemVariant, customerPaymentResultState, parseProductSnapshot } from '~/utils/customer-display'
-import { classifyOrderSubmissionFailure, customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteItemHasOptions, customerQuoteMatches, isMobilePaymentDevice, openCustomerPaymentTab } from '~/utils/customer-payment'
+import { classifyOrderSubmissionFailure, customerCheckoutTarget, customerOrderPaymentProvider, customerPaymentDeadline, customerQuoteItemHasOptions, customerQuoteMatches, isMobilePaymentDevice, openCustomerPaymentTab, redirectToCustomerPayment } from '~/utils/customer-payment'
 
 type CheckoutLine = {
   key: string
@@ -58,6 +58,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
   const isQuoting = ref(false)
   const isRefreshingCart = ref(false)
   const cartRefreshRequired = ref(false)
+  const removedAddress = ref(false)
   const quoteError = ref('')
   const quoteNeedsReview = ref(false)
   const reviewedSpecifications = ref<Record<number, string | undefined>>({})
@@ -70,6 +71,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
   const now = ref(Date.now())
   let clockTimer: ReturnType<typeof setInterval> | null = null
   let quoteRequest = 0
+  let loadRequest = 0
   let accountRevision = 0
 
   const checkoutCustomerId = computed(() => session.isAuthenticated.value ? session.userId.value : null)
@@ -264,6 +266,15 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
     } catch (error: unknown) {
       if (request !== quoteRequest || key !== quoteInputKey.value) return
       const failure = customerRequestDetails(error, t('customerPayment.quoteUnavailable'))
+      // A rejected USD quote has no available_options in the current API.
+      if (input.currency === 'USD' && failure.status === 409 && failure.message === 'USD 结账金额超出允许范围') {
+        const alternate = { ...input, currency: 'CNY' } as const
+        const result = await api.quoteOrder(alternate).catch(() => null)
+        if (request !== quoteRequest || key !== quoteInputKey.value) return
+        availableOptions.value = result && customerQuoteMatches(result, alternate) ? result.available_options : []
+        quoteError.value = t('customerPayment.usdAmountUnavailable')
+        return
+      }
       if ([404, 409].includes(failure.status)) {
         try {
           await customerCart.refresh(true)
@@ -298,22 +309,30 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
   })
 
   async function refreshCartForQuote() {
+    if (isRefreshingCart.value || isLoading.value) return
     const revision = accountRevision
     isRefreshingCart.value = true
     cartRefreshRequired.value = true
+    quoteRequest += 1
     quote.value = null
+    quoteError.value = ''
     try {
-      if (!addresses.value.length) {
-        await loadCheckout()
-        return
+      const [cartResult, addressResult] = await Promise.allSettled([
+        customerCart.refresh(true),
+        api.getAddresses()
+      ])
+      if (revision !== accountRevision) return
+      if (cartResult.status === 'rejected') throw cartResult.reason
+      if (addressResult.status === 'rejected') throw addressResult.reason
+      addresses.value = addressResult.value.list
+      if (selectedAddressId.value && !selectedAddress.value) {
+        selectedAddressId.value = ''
+        removedAddress.value = true
       }
-      await customerCart.refresh(true)
-      if (revision === accountRevision) {
-        cartRefreshRequired.value = false
-        requestError.value = ''
-      }
+      cartRefreshRequired.value = false
+      requestError.value = ''
     } catch (error: unknown) {
-      if (revision === accountRevision) requestError.value = customerRequestMessage(error, t('cartPage.errors.load'))
+      if (revision === accountRevision) requestError.value = customerRequestMessage(error, t('customerPayment.checkoutRefreshFailed'))
     } finally {
       if (revision === accountRevision) isRefreshingCart.value = false
     }
@@ -334,6 +353,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
     quote.value = null
     isRefreshingCart.value = false
     cartRefreshRequired.value = false
+    removedAddress.value = false
     quoteNeedsReview.value = false
     reviewedSpecifications.value = {}
     retryAvailableAt.value = null
@@ -344,31 +364,29 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
 
   async function loadCheckout() {
     const revision = accountRevision
-    rememberCartSpecifications()
-    const userId = await session.requireSignIn()
-    if (revision !== accountRevision) return
-    requestError.value = ''
-    if (!userId) {
-      isLoading.value = false
-      return
-    }
-
+    const request = ++loadRequest
+    const isCurrentLoad = () => revision === accountRevision && request === loadRequest
     isLoading.value = true
-    preparationFailed.value = false
+    rememberCartSpecifications()
     try {
+      const userId = await session.requireSignIn()
+      if (!isCurrentLoad()) return
+      requestError.value = ''
+      preparationFailed.value = false
+      if (!userId) return
       let storedContext = checkoutSession.read()
       const orderNo = requestedOrderNo.value || storedContext?.orderNo
       if (requestedOrderNo.value && storedContext?.orderNo !== orderNo) storedContext = null
       if (orderNo) {
         const order = await api.getOrder(orderNo).catch((error: unknown) => {
-          if (revision !== accountRevision) return null
+          if (!isCurrentLoad()) return null
           const failure = customerRequestDetails(error)
           if (failure.status !== 404 || failure.transportFailure) throw error
           checkoutSession.clear(orderNo)
           storedContext = null
           return null
         })
-        if (revision !== accountRevision) return
+        if (!isCurrentLoad()) return
         if (order && order.order_no !== orderNo) throw new Error(t('checkoutPage.errors.sessionUnavailable'))
         pendingOrder.value = null
         if (!order && requestedOrderNo.value) {
@@ -378,12 +396,11 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
         // The confirmed order owns its shipping address and payment state. Cart
         // cleanup runs independently and keeps its receipt if the request fails.
         if (order && storedContext) void cleanUpConfirmedCart(storedContext, order.order_no)
-        if (order && (order.payment_cancellation_pending || order.status === 'PENDING_PAYMENT')) {
+        if (order && (order.payment_cancellation_pending || order.status === 'PENDING_PAYMENT' || order.payment_status === 'PROCESSING')) {
           pendingOrder.value = order
         } else if (order) {
           checkoutSession.clear(order.order_no)
-          if (requestedOrderNo.value
-            || (order.status !== 'CANCELLED' && order.status !== 'DELETED' && customerPaymentResultState(order) !== 'pending')) {
+          if (requestedOrderNo.value) {
             await navigateTo(`${routePrefix}/orders/${encodeURIComponent(order.order_no)}/payment/result`)
             return
           }
@@ -404,10 +421,10 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
           customerCart.refresh(true),
           api.getAddresses()
         ])
-        if (revision !== accountRevision) return
+        if (!isCurrentLoad()) return
         cartRefreshRequired.value = false
         addresses.value = addressResult.list
-        if (!addressResult.list.some(address => address.id === selectedAddressId.value)) {
+        if (!removedAddress.value && !selectedAddress.value) {
           selectedAddressId.value = addressResult.list.find(address => address.is_default)?.id || addressResult.list[0]?.id || ''
         }
       }
@@ -417,11 +434,11 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
         if (savedRetry > now.value) retryAvailableAt.value = savedRetry
       }
     } catch (error: unknown) {
-      if (revision !== accountRevision) return
+      if (!isCurrentLoad()) return
       preparationFailed.value = true
       requestError.value = customerRequestMessage(error, t('checkoutPage.errors.prepare'))
     } finally {
-      if (revision === accountRevision) isLoading.value = false
+      if (isCurrentLoad()) isLoading.value = false
     }
   }
 
@@ -457,16 +474,10 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
     if (!canPay.value || !checkoutCustomerId.value || import.meta.server) return
     const revision = accountRevision
 
-    const paymentWindow = openCustomerPaymentTab()
-    if (!paymentWindow) {
-      requestError.value = t('checkoutPage.errors.popup')
-      toast.add({ title: t('checkoutPage.errors.popupTitle'), description: requestError.value, color: 'warning' })
-      return
-    }
-
     isSubmitting.value = true
     requestError.value = ''
     hasOpenedPayment.value = false
+    const paymentWindow = openCustomerPaymentTab()
     let paymentOpened = false
     let checkoutSelection: ReturnType<typeof customerCart.beginCheckout> | null = null
 
@@ -522,7 +533,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
             const failure = customerRequestDetails(error)
             const state = classifyOrderSubmissionFailure(failure)
             const retryDelay = failure.retryAfterSeconds ?? 0
-            if (state === 'quote-invalid') isRefreshingCart.value = true
+            if (state === 'quote-invalid') cartRefreshRequired.value = true
 
             if (state === 'conflict' || state === 'quote-invalid' || state === 'key-invalid' || state === 'window-limit'
               || state === 'terminal-rejection' || (state === 'rejected' && !uncertain)) {
@@ -643,9 +654,9 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
       }
       const target = customerCheckoutTarget(checkout, order)
       if (!target) throw new Error(t('checkoutPage.errors.invalidLink'))
-      if (paymentWindow.closed) throw new Error(t('checkoutPage.errors.popup'))
-      paymentWindow.location.replace(target)
+      const openedInTab = redirectToCustomerPayment(target, paymentWindow)
       paymentOpened = true
+      if (!openedInTab) return
       hasOpenedPayment.value = true
       toast.add({
         title: t('customerPayment.opened', { provider: providerName.value }),
@@ -665,7 +676,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
         color: hasRetryDelay ? 'warning' : 'error'
       })
     } finally {
-      if (!paymentOpened && !paymentWindow.closed) paymentWindow.close()
+      if (!paymentOpened && paymentWindow && !paymentWindow.closed) paymentWindow.close()
       if (checkoutSelection) customerCart.endCheckout(checkoutSelection)
       if (revision === accountRevision) isSubmitting.value = false
     }
@@ -685,7 +696,7 @@ export function useCustomerCheckout(routePrefix: '' | '/other' = '') {
   return {
     paymentOptions, customerCart, t, formatMoney, currentQuote,
     addresses, selectedAddressId, clientMessage, pendingOrder, pendingSubmission, submissionState, hasOrderConflict,
-    selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview,
+    selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview, removedAddress,
     isLoading, preparationFailed, isSubmitting, requestError, hasOpenedPayment, cartItems, unavailableItems, changedQuantities,
     exceedsOrderLineLimit, changedQuotedItems, pricedOrder, quotedDelivery, currency, isOrderLocked, isExpired, retrySeconds, lines,
     canPay, payButtonLabel, deadlineLabel, addressLabel, optionAvailable, confirmQuoteSpecifications, refreshCartForQuote,

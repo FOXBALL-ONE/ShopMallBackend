@@ -144,16 +144,24 @@ function harness(api, mobile = false, appDirectory = app) {
   const cart = factory.useCustomerCart()
   const notices = []
   const redirects = []
+  const navigations = []
+  const sameTabRedirects = []
   const openedTabs = []
+  const paymentTabs = []
   const browserWindow = {
+    popupBlocked: false,
+    location: { assign: target => sameTabRedirects.push(target) },
     open(url, target) {
       openedTabs.push([url, target])
-      return { closed: false, close() { this.closed = true }, location: { replace: target => redirects.push(target) } }
+      if (this.popupBlocked) return null
+      const tab = { closed: false, close() { this.closed = true }, location: { replace: target => redirects.push(target) } }
+      paymentTabs.push(tab)
+      return tab
     },
   }
   const browserPayment = execute('utils/customer-payment.ts', { URL, window: browserWindow })
   return {
-    cart, session, notices, redirects, openedTabs,
+    cart, session, notices, redirects, navigations, openedTabs, browserWindow, paymentTabs, sameTabRedirects,
     checkoutSession, storage,
     setCheckoutContext: checkoutSession.write,
     anotherCart(otherSession = session) {
@@ -209,7 +217,7 @@ function harness(api, mobile = false, appDirectory = app) {
         useRoute: () => ({ query: { order: orderNo } }),
         useOrderCheckoutSession: () => checkoutSession,
         useToast: () => ({ add: notice => notices.push(notice) }),
-        navigateTo: async () => {},
+        navigateTo: async target => { navigations.push(target) },
         window: browserWindow,
         URL,
       }
@@ -279,19 +287,20 @@ function harness(api, mobile = false, appDirectory = app) {
     orderDetail(orderNo) {
       const route = vue.reactive({ params: { orderNo } })
       const scope = vue.effectScope()
-      const page = scope.run(() => execute('pages/orders/[orderNo]/index.vue', {
+      const page = scope.run(() => executeStorefront('pages/orders/[orderNo]/index.vue', {
         ...globals,
         definePageMeta() {}, useHead() {},
         useRoute: () => route,
         useOrderCheckoutSession: () => checkoutSession,
         useToast: () => ({ add: notice => notices.push(notice) }),
+        navigateTo: async () => {},
       }, {
         '~/composables/useCustomerAccountApi': { ...accountApi, useCustomerAccountApi: () => api },
         '~/composables/useStorefrontI18n': { useStorefrontI18n: () => i18n },
         '~/utils/customer-display': display,
         '~/utils/customer-order': customerOrder,
-        '~/utils/customer-payment': browserPayment,
-      }, '\nexport const probe = { loadOrder, order, shipments };').probe)
+        '~/utils/customer-payment': { ...browserPayment, isMobilePaymentDevice: () => mobile },
+      }, '\nexport const probe = { loadOrder, order, shipments, openPaymentCheckout };').probe)
       return { ...page, route, stop: () => scope.stop() }
     },
   }
@@ -304,6 +313,249 @@ const payableOrder = orderNo => ({
   currency: 'USD', payment_provider: 'stripe', items: [],
   expires_at: new Date(Date.now() + 300_000).toISOString(),
 })
+
+for (const [name, storefront] of [['frontend', app], ['back', backApp]]) {
+  test(`${name}: stale quote refreshes both snapshots and awaits a new confirmation`, async () => {
+    const refreshedCart = deferred()
+    const refreshedAddresses = deferred()
+    const requests = []
+    const submissions = []
+    let stale = false
+    let keys = 0
+    const h = harness({
+      getCart: async () => {
+        requests.push('cart')
+        return stale ? refreshedCart.promise : cartData(1, [11])
+      },
+      getAddresses: async () => {
+        requests.push('addresses')
+        return stale ? refreshedAddresses.promise : { list: [{ id: 'address', address1: 'Old street', is_default: true }] }
+      },
+      quoteOrder: async input => quoteFor(input, stale ? 'refreshed' : 'original'),
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: `key-${++keys}` }),
+      placeOrder: async (input, key) => {
+        submissions.push([input.address_id, input.quote_id, key])
+        if (submissions.length === 1) {
+          stale = true
+          throw orderError(409, 'Quote changed', { error: 'CHECKOUT_QUOTE_INVALID' })
+        }
+        throw orderError(400, 'Captured new confirmation')
+      },
+    }, false, storefront)
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    const placing = checkout.openPaymentCheckout()
+    await tick()
+    assert.equal(requests.filter(request => request === 'cart').length, 2)
+    assert.equal(requests.filter(request => request === 'addresses').length, 2)
+    assert.equal(checkout.canPay.value, false)
+    const updatedCart = cartData(1, [11])
+    updatedCart.items[0].name = 'Updated product'
+    refreshedAddresses.resolve({ list: [{ id: 'address', address1: 'New street', is_default: true }] })
+    await tick()
+    assert.equal(checkout.currentQuote.value, null)
+    assert.equal(checkout.canPay.value, false)
+    refreshedCart.resolve(updatedCart)
+    await placing
+    await tick()
+    assert.equal(checkout.addresses.value[0].address1, 'New street')
+    assert.equal(checkout.lines.value[0].name, 'Updated product')
+    assert.equal(checkout.quoteNeedsReview.value, true)
+    assert.equal(checkout.currentQuote.value.quote_id, 'refreshed')
+    assert.deepEqual(submissions, [['address', 'original', 'key-1']])
+    await checkout.openPaymentCheckout()
+    assert.deepEqual(submissions, [['address', 'original', 'key-1'], ['address', 'refreshed', 'key-2']])
+  })
+
+  test(`${name}: failed address refresh stays blocked and a deleted address requires a new selection`, async () => {
+    const quoteAddresses = []
+    let addressReads = 0
+    let submits = 0
+    const h = harness({
+      getCart: async () => cartData(1, [11]),
+      getAddresses: async () => {
+        if (++addressReads === 1) return defaultAddresses()
+        if (addressReads === 2) throw new Error('Address book unavailable')
+        return { list: [{ id: 'alternate', is_default: true }] }
+      },
+      quoteOrder: async input => {
+        quoteAddresses.push(input.address_id)
+        return quoteFor(input)
+      },
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: 'key' }),
+      placeOrder: async () => {
+        submits += 1
+        throw orderError(409, 'Quote changed', { error: 'CHECKOUT_QUOTE_INVALID' })
+      },
+    }, false, storefront)
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    await checkout.openPaymentCheckout()
+    assert.equal(checkout.requestError.value, 'Address book unavailable')
+    assert.equal(checkout.cartRefreshRequired.value, true)
+    await checkout.openPaymentCheckout()
+    assert.equal(submits, 1)
+    await checkout.refreshCartForQuote()
+    await tick()
+    assert.equal(checkout.removedAddress.value, true)
+    assert.equal(checkout.selectedAddressId.value, '')
+    assert.equal(checkout.canPay.value, false)
+    assert.deepEqual(quoteAddresses, ['address'])
+    checkout.selectedAddressId.value = 'alternate'
+    await tick()
+    assert.equal(checkout.canPay.value, true)
+    assert.deepEqual(quoteAddresses, ['address', 'alternate'])
+    assert.equal(submits, 1)
+  })
+
+  test(`${name}: old address refresh cannot overwrite a new account's checkout`, async () => {
+    const oldAddresses = deferred()
+    let addressReads = 0
+    const h = harness({
+      getCart: async () => cartData(h.session.userId.value, [11]),
+      getAddresses: async () => {
+        if (++addressReads === 2) return oldAddresses.promise
+        return { list: [{ id: `address-${h.session.userId.value}`, is_default: true }] }
+      },
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: 'key' }),
+      placeOrder: async () => { throw orderError(409, 'Quote changed', { error: 'CHECKOUT_QUOTE_INVALID' }) },
+    }, false, storefront)
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    const placing = checkout.openPaymentCheckout()
+    await tick()
+    assert.equal(checkout.isRefreshingCart.value, true)
+    h.session.userId.value = 2
+    await tick()
+    assert.equal(checkout.selectedAddressId.value, 'address-2')
+    oldAddresses.resolve({ list: [{ id: 'late-address-1', is_default: true }] })
+    await placing
+    assert.equal(checkout.addresses.value[0].id, 'address-2')
+    assert.equal(checkout.selectedAddressId.value, 'address-2')
+    assert.equal(checkout.canPay.value, true)
+  })
+
+  test(`${name}: blocked popup creates one order and retries payment in the current tab`, async () => {
+    const placing = deferred()
+    const order = payableOrder('created-order')
+    const target = 'https://checkout.stripe.com/c/pay/created-order'
+    let placeCalls = 0
+    let issued = 0
+    const launches = []
+    const h = harness({
+      getCart: async () => cartData(1, [11]),
+      getAddresses: defaultAddresses,
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: `key-${++issued}` }),
+      placeOrder: async () => { placeCalls += 1; return placing.promise },
+      getOrderPayment: async () => ({ ...order }),
+      openOrderCheckout: async orderNo => {
+        launches.push(orderNo)
+        if (launches.length === 1) throw orderError(409, 'Cashier temporarily unavailable')
+        return { ...order, checkout_url: target }
+      },
+      removeCartItem: async () => cartData(1, []),
+    }, false, storefront)
+    h.browserWindow.popupBlocked = true
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    const opening = checkout.openPaymentCheckout()
+    await checkout.openPaymentCheckout()
+    assert.equal(issued, 1)
+    placing.resolve({ ...order })
+    await opening
+    assert.equal(checkout.pendingOrder.value.order_no, order.order_no)
+    assert.equal(h.checkoutSession.read().orderNo, order.order_no)
+    assert.deepEqual(h.sameTabRedirects, [])
+    await checkout.openPaymentCheckout()
+    assert.deepEqual(h.sameTabRedirects, [target])
+    assert.deepEqual(launches, [order.order_no, order.order_no])
+    assert.equal(placeCalls, 1)
+    assert.equal(issued, 1)
+  })
+
+  test(`${name}: pending order detail preserves its cashier tab and supports popup blocking`, async () => {
+    const order = payableOrder('existing-order')
+    const target = 'https://checkout.stripe.com/c/pay/existing-order'
+    const h = harness({
+      getOrder: async () => ({ ...order }),
+      getOrderPayment: async () => ({ ...order }),
+      openOrderCheckout: async orderNo => ({ ...order, order_no: orderNo, checkout_url: target }),
+    }, false, storefront)
+    const page = h.orderDetail(order.order_no)
+    await page.loadOrder()
+    await page.openPaymentCheckout()
+    assert.deepEqual(h.redirects, [target])
+    assert.equal(h.paymentTabs[0].closed, false)
+    h.browserWindow.popupBlocked = true
+    await page.openPaymentCheckout()
+    assert.deepEqual(h.sameTabRedirects, [target])
+    assert.equal(h.paymentTabs[0].closed, false)
+    page.stop()
+  })
+
+  test(`${name}: an out-of-range USD quote still exposes a valid CNY option for customer selection`, async () => {
+    const requests = []
+    let submits = 0
+    const alipay = { currency: 'CNY', payment_provider: 'alipay' }
+    const h = harness({
+      getCart: async () => cartData(1, [11]),
+      getAddresses: defaultAddresses,
+      quoteOrder: async input => {
+        requests.push(input.currency)
+        if (input.currency === 'USD') throw orderError(409, 'USD 结账金额超出允许范围')
+        return { ...quoteFor(input, `cny-${requests.length}`), available_options: [alipay] }
+      },
+      issueOrderIdempotencyKey: async () => ({ idempotency_key: 'cny-key' }),
+      placeOrder: async input => {
+        submits += 1
+        assert.equal(input.currency, 'CNY')
+        assert.equal(input.quote_id, 'cny-3')
+        throw orderError(400, 'Captured CNY confirmation')
+      },
+    }, false, storefront)
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    assert.deepEqual(requests, ['USD', 'CNY'])
+    assert.equal(checkout.optionAvailable(alipay), true)
+    assert.equal(checkout.selectedCurrency.value, 'USD')
+    assert.equal(checkout.canPay.value, false)
+    assert.equal(checkout.currentQuote.value, null)
+    checkout.selectedCurrency.value = 'CNY'
+    await tick()
+    assert.equal(checkout.currentQuote.value.quote_id, 'cny-3')
+    assert.equal(checkout.canPay.value, true)
+    assert.equal(submits, 0)
+    await checkout.openPaymentCheckout()
+    assert.equal(submits, 1)
+  })
+
+  test(`${name}: confirmed paid checkout storage does not displace a fresh same-tab cart`, async () => {
+    const previousOrder = { ...payableOrder('old-order'), status: 'PAID', payment_status: 'PAID' }
+    const h = harness({
+      getCart: async () => cartData(1, [22]),
+      getAddresses: defaultAddresses,
+      getOrder: async () => ({ ...previousOrder }),
+    }, false, storefront)
+    h.setCheckoutContext({ customerId: 1, idempotencyKey: 'old-key', orderNo: previousOrder.order_no, startedAt: new Date().toISOString() })
+    const checkout = h.checkout()
+    await checkout.loadCheckout()
+    await tick()
+    assert.equal(h.checkoutSession.read(), null)
+    assert.equal(checkout.pendingOrder.value, null)
+    assert.equal(checkout.currentQuote.value.items[0].variant_id, 22)
+    assert.equal(checkout.canPay.value, true)
+    assert.deepEqual(h.navigations, [])
+
+    const resume = h.checkout(previousOrder.order_no)
+    await resume.loadCheckout()
+    assert.deepEqual(h.navigations, ['/orders/old-order/payment/result'])
+  })
+}
 
 test('back cart navigation leaves checkout able to quote, create and pay for the selected items', async () => {
   const order = payableOrder('cart-entry-order')

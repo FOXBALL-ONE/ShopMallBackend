@@ -7,7 +7,7 @@ const checkout = useCustomerCheckout()
 const {
   paymentOptions, customerCart, t, formatMoney,
   addresses, selectedAddressId, clientMessage, pendingOrder, pendingSubmission, submissionState, hasOrderConflict,
-  selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview,
+  selectedCurrency, availableOptions, isQuoting, isRefreshingCart, cartRefreshRequired, quoteError, quoteNeedsReview, removedAddress,
   isLoading, preparationFailed, isSubmitting, requestError, hasOpenedPayment, cartItems, unavailableItems, changedQuantities,
   exceedsOrderLineLimit, changedQuotedItems, pricedOrder, quotedDelivery, currency, isOrderLocked, isExpired, retrySeconds, lines,
   canPay, payButtonLabel, deadlineLabel, addressLabel, optionAvailable, confirmQuoteSpecifications, refreshCartForQuote,
@@ -144,6 +144,7 @@ useHead(() => ({
             <div><strong>{{ t('checkoutPage.addAddressTitle') }}</strong><p>{{ t('checkoutPage.addAddressCopy') }}</p></div>
             <NuxtLink class="outline-action" to="/account/profile#addresses"><UIcon name="i-lucide-plus" /> {{ t('checkoutPage.addAddress') }}</NuxtLink>
           </div>
+          <p v-if="!isOrderLocked && removedAddress && !selectedAddressId" role="status">{{ t('customerPayment.addressRemoved') }}</p>
         </section>
 
         <section class="checkout-section">
@@ -287,8 +288,8 @@ useHead(() => ({
           {{ payButtonLabel }}
           <UIcon v-if="!isSubmitting" name="i-lucide-arrow-up-right" />
         </button>
-        <NuxtLink v-if="hasOpenedPayment && pendingOrder" class="payment-fallback" :to="`/orders/${encodeURIComponent(pendingOrder.order_no)}/payment/result`">
-          {{ t('customerPayment.awaitingConfirmation') }} · {{ t('paymentPage.result.checkAgain') }} <UIcon name="i-lucide-arrow-right" />
+        <NuxtLink v-if="pendingOrder && (hasOpenedPayment || isExpired)" class="payment-fallback" :to="`/orders/${encodeURIComponent(pendingOrder.order_no)}/payment/result`">
+          <span v-if="hasOpenedPayment">{{ t('customerPayment.awaitingConfirmation') }} · </span>{{ t('paymentPage.result.checkAgain') }} <UIcon name="i-lucide-arrow-right" />
         </NuxtLink>
 
         <div class="payment-trust">
