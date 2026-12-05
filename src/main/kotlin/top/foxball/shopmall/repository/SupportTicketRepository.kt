@@ -19,6 +19,12 @@ interface SupportTicketRepository : JpaRepository<SupportTicket, Long> {
     @Query("select t.id from SupportTicket t where t.order.id in :orderIds order by t.id")
     fun findIdsByOrderIdIn(@Param("orderIds") orderIds: Collection<Long>): List<Long>
 
+    fun existsByOrder_IdAndServiceTypeAndStatusIn(
+        orderId: Long,
+        serviceType: SupportServiceType,
+        statuses: Collection<SupportTicketStatus>,
+    ): Boolean
+
     @Modifying(flushAutomatically = true)
     @Query("update SupportTicket t set t.handledBy = null, t.version = t.version + 1 where t.handledBy in :userIds")
     fun clearHandledByIn(@Param("userIds") userIds: Collection<Long>): Int

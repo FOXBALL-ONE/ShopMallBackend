@@ -93,13 +93,20 @@ class SupportTicketServiceImpl(
                 try {
                     requestProtection.requireCreateRateAllowed(customerId)
                     val order = orderNo?.let {
-                        orderRepository.findByOrderNoAndCustomerId(it, customerId)
-                            ?: orderRepository.findByOrderNo(it)?.also { order ->
-                                if (order.customerId != customerId) {
-                                    throw ForbiddenException("只能关联自己的订单")
-                                }
+                        val linkedOrder = if (command.serviceType == SupportServiceType.AFTER_SALES) {
+                            // Archived orders are still eligible for their owner's after-sales tickets.
+                            orderRepository.lockByOrderNoAndCustomerId(it, customerId)
+                        } else {
+                            orderRepository.findByOrderNoAndCustomerId(it, customerId)
+                        }
+                        linkedOrder ?: orderRepository.findByOrderNo(it)?.let { existing ->
+                            if (existing.customerId != customerId) throw ForbiddenException("只能关联自己的订单")
+                            if (command.serviceType == SupportServiceType.AFTER_SALES) {
+                                orderRepository.lockByOrderNoAndCustomerId(it, customerId)
+                            } else {
+                                existing
                             }
-                            ?: throw OrderNotFoundException("订单不存在")
+                        } ?: throw OrderNotFoundException("订单不存在")
                     }
                     val ticket = supportTicketRepository.saveAndFlush(
                         SupportTicket(
@@ -291,6 +298,11 @@ class SupportTicketServiceImpl(
                     ) {
                         throw SupportTicketStatusException("已关闭的工单不能重新打开")
                     }
+                    if (ticket.status == SupportTicketStatus.RESOLVED &&
+                        command.status in setOf(SupportTicketStatus.OPEN, SupportTicketStatus.IN_PROGRESS)
+                    ) {
+                        lockAfterSalesOrder(ticket)
+                    }
                     if (reply != null) {
                         requireOpenForMessage(ticket)
                         requestProtection.requireMessageRateAllowed(
@@ -395,6 +407,12 @@ class SupportTicketServiceImpl(
     }
 
     private fun SupportTicket.isClaimable(): Boolean = handledBy == null && status != SupportTicketStatus.CLOSED
+
+    private fun lockAfterSalesOrder(ticket: SupportTicket) {
+        if (ticket.serviceType != SupportServiceType.AFTER_SALES) return
+        val orderId = ticket.order?.id ?: return
+        orderRepository.lockById(orderId) ?: throw OrderNotFoundException("订单不存在")
+    }
 
     private fun requireVersion(ticket: SupportTicket, version: Long) {
         if (ticket.version != version) {
@@ -537,6 +555,9 @@ class SupportTicketServiceImpl(
                     requireOpenForMessage(ticket)
                     requestProtection.requireMessageRateAllowed(senderId, senderType, ticketId)
                     requestProtection.requireAttachmentQuota(senderId, senderType, ticketId, command.files)
+                    if (senderType == SupportTicketMessageSender.CUSTOMER && ticket.status == SupportTicketStatus.RESOLVED) {
+                        lockAfterSalesOrder(ticket)
+                    }
                     val previous = ticket.state()
                     val saved = persistMessage(ticket, senderId, senderType, content, command.files)
                     supportTicketRepository.saveAndFlush(ticket)

@@ -109,6 +109,17 @@ const isPaymentProcessing = computed(() => order.value?.payment_status === 'PROC
 const isPaymentExpired = computed(() => customerCanPayOrder(order.value) && remainingSeconds.value !== null && remainingSeconds.value <= 0)
 const canCancel = computed(() => customerCanPayOrder(order.value))
 const canComplete = computed(() => order.value?.status === 'DELIVERED' && order.value.payment_status !== 'REFUNDING')
+const autoReceiptMessage = computed(() => {
+  const currentOrder = order.value
+  if (!currentOrder?.auto_receipt_earliest_at) return ''
+  const earliestAt = new Date(`${currentOrder.auto_receipt_earliest_at}Z`)
+  if (Number.isNaN(earliestAt.getTime())) return ''
+  if (currentOrder.auto_receipt_waiting_reason === 'AFTER_SALES') return t('orderDetail.autoReceiptWaitingAfterSales')
+  if (currentOrder.auto_receipt_waiting_reason === 'DELIVERY' && earliestAt.getTime() <= now.value) {
+    return t('orderDetail.autoReceiptWaitingDelivery')
+  }
+  return t('orderDetail.autoReceiptEarliest', { date: formatDate(earliestAt, 'long') })
+})
 const canRequestRefund = computed(() => customerCanRefundOrder(order.value) && fulfillmentStatus.value === 'PAID'
   && (refundStatus.value?.remaining_refundable_amount == null || Number(refundStatus.value.remaining_refundable_amount) > 0))
 const isRefunding = computed(() => order.value?.payment_status === 'REFUNDING')
@@ -663,6 +674,7 @@ onBeforeUnmount(() => {
             <div><dt>{{ t('orderDetail.tax') }}</dt><dd>{{ formatMoney(order.tax_amount, order.currency) }}</dd></div>
           </dl>
           <div class="summary-total"><span>{{ t('orderDetail.total') }}</span><strong>{{ formatMoney(order.total_amount, order.currency) }}</strong></div>
+          <p v-if="autoReceiptMessage" class="auto-receipt-message">{{ autoReceiptMessage }}</p>
           <div v-if="canComplete" class="order-completion-action">
             <button class="primary-button" type="button" :disabled="actionsBusy" @click="completeOrder"><UIcon :name="isCompleting ? 'i-lucide-loader-circle' : 'i-lucide-circle-check'" :class="{ spinning: isCompleting }" /> {{ isCompleting ? t('orderCompletion.completing') : t('orderCompletion.complete') }}</button>
           </div>
@@ -898,6 +910,7 @@ onBeforeUnmount(() => {
 .summary-total { display: flex; align-items: baseline; justify-content: space-between; gap: 15px; margin-top: 8px; padding: 17px 0; border-top: 1px solid var(--store-ink); border-bottom: 1px solid var(--store-line); }
 .summary-total span { font-family: 'DM Mono', monospace; font-size: 11px; text-transform: uppercase; }
 .summary-total strong { color: var(--store-wine); font-family: 'Playfair Display', Georgia, serif; font-size: 30px; font-weight: 500; }
+.auto-receipt-message { margin: 14px 0 0; color: var(--store-muted); font-size: 13px; line-height: 1.5; }
 .order-completion-action { padding: 17px 0 4px; }
 .order-completion-action .primary-button { width: 100%; min-height: 48px; font-size: 11px; }
 .summary-dates { padding: 15px 0; border-bottom: 1px solid var(--store-line); }

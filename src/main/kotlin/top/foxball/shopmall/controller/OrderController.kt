@@ -26,6 +26,7 @@ import top.foxball.shopmall.service.OrderPageQuery
 import top.foxball.shopmall.service.OrderService
 import top.foxball.shopmall.service.PlaceOrderCommand
 import top.foxball.shopmall.service.QuoteOrderCommand
+import top.foxball.shopmall.service.orderreceipt.OrderAutoReceiptScheduleService
 import top.foxball.shopmall.shared.OrderIdempotencyKeyService
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
@@ -44,6 +45,7 @@ class OrderController(
     private val orderService: OrderService,
     private val orderCheckoutService: OrderCheckoutService,
     private val orderIdempotencyKeyService: OrderIdempotencyKeyService,
+    private val autoReceiptScheduleService: OrderAutoReceiptScheduleService,
     private val builder: ResponseBuilder,
 ) {
     /**
@@ -632,6 +634,10 @@ class OrderController(
             val shippedAt: Instant?,
             @param:JsonProperty("delivered_at")
             val deliveredAt: Instant?,
+            @param:JsonProperty("auto_receipt_earliest_at")
+            val autoReceiptEarliestAt: String?,
+            @param:JsonProperty("auto_receipt_waiting_reason")
+            val autoReceiptWaitingReason: String?,
             @param:JsonProperty("cancel_reason")
             val cancelReason: String?,
             @param:JsonProperty("refund_reason")
@@ -650,6 +656,7 @@ class OrderController(
         val view = orderService.getCustomer(userId, orderNo)
         val order = view.order
         val address = order.shippingAddress
+        val autoReceiptSchedule = autoReceiptScheduleService.scheduleFor(order)
         val rs = Response(
             id = requireNotNull(order.id),
             orderNo = order.orderNo,
@@ -685,6 +692,8 @@ class OrderController(
             cancelledAt = order.cancelledAt,
             shippedAt = order.shippedAt,
             deliveredAt = order.deliveredAt,
+            autoReceiptEarliestAt = autoReceiptSchedule?.earliestAt?.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME),
+            autoReceiptWaitingReason = autoReceiptSchedule?.waitingReason?.name,
             cancelReason = order.cancelReason,
             refundReason = order.refundReason,
             refundReasonDetail = order.refundReasonDetail,

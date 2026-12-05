@@ -131,7 +131,7 @@ class SupportTicketServiceImplTest {
     @Test
     fun `after sales ticket links an order owned by current customer`() {
         val order = OrderEntity(id = 10, orderNo = "ORD-10", customerId = 7)
-        `when`(orderRepository.findByOrderNoAndCustomerId("ORD-10", 7)).thenReturn(order)
+        `when`(orderRepository.lockByOrderNoAndCustomerId("ORD-10", 7)).thenReturn(order)
         `when`(supportTicketRepository.saveAndFlush(any(SupportTicket::class.java))).thenAnswer { invocation ->
             invocation.getArgument<SupportTicket>(0).apply {
                 id = 2
@@ -153,12 +153,16 @@ class SupportTicketServiceImplTest {
 
         assertEquals("ORD-10", result.orderNo)
         assertEquals(SupportTicketPriority.HIGH, result.priority)
-        verify(orderRepository).findByOrderNoAndCustomerId("ORD-10", 7)
+        inOrder(adminAccessService, orderRepository, supportTicketRepository).apply {
+            verify(adminAccessService).requireCustomerForWrite(7)
+            verify(orderRepository).lockByOrderNoAndCustomerId("ORD-10", 7)
+            verify(supportTicketRepository).saveAndFlush(any(SupportTicket::class.java))
+        }
     }
 
     @Test
     fun `after sales ticket rejects a missing order`() {
-        `when`(orderRepository.findByOrderNoAndCustomerId("ORD-99", 7)).thenReturn(null)
+        `when`(orderRepository.lockByOrderNoAndCustomerId("ORD-99", 7)).thenReturn(null)
 
         assertFailsWith<OrderNotFoundException> {
             service.create(
@@ -179,7 +183,6 @@ class SupportTicketServiceImplTest {
     @Test
     fun `after sales ticket rejects another customers order`() {
         val foreignOrder = OrderEntity(id = 11, orderNo = "ORD-11", customerId = 8)
-        `when`(orderRepository.findByOrderNoAndCustomerId("ORD-11", 7)).thenReturn(null)
         `when`(orderRepository.findByOrderNo("ORD-11")).thenReturn(foreignOrder)
 
         assertFailsWith<ForbiddenException> {
@@ -196,6 +199,8 @@ class SupportTicketServiceImplTest {
         }
 
         verify(supportTicketRepository, never()).saveAndFlush(any(SupportTicket::class.java))
+        verify(orderRepository).lockByOrderNoAndCustomerId("ORD-11", 7)
+        verify(orderRepository, never()).lockByOrderNo("ORD-11")
     }
 
     @Test
@@ -521,27 +526,39 @@ class SupportTicketServiceImplTest {
     @Test
     fun `customer follow up reopens a resolved ticket`() {
         val ticket = ticket(status = SupportTicketStatus.RESOLVED).apply { resolvedAt = now.minusSeconds(60) }
+        val files = listOf(MockMultipartFile("files", "evidence.txt", "text/plain", "evidence".toByteArray()))
         `when`(supportTicketRepository.findByIdAndCustomerId(3, 7)).thenReturn(ticket)
+        `when`(orderRepository.lockById(10)).thenReturn(ticket.order)
+        `when`(fileService.uploadTicketAttachments(7, files))
+            .thenReturn(listOf(StoredFile(originalFilename = "evidence.txt")))
         `when`(supportTicketMessageRepository.saveAndFlush(any(SupportTicketMessage::class.java))).thenAnswer {
             it.getArgument<SupportTicketMessage>(0).apply {
                 id = 19
                 createdAt = now
+                attachments.single().id = 25
             }
         }
         `when`(supportTicketRepository.saveAndFlush(ticket)).thenReturn(ticket)
 
-        service.sendCustomerMessage(
+        val result = service.sendCustomerMessage(
             customerId = 7,
             ticketId = 3,
             command = SendSupportTicketMessageCommand(
                 content = "The problem is still present.",
+                files = files,
                 idempotencyKey = IDEMPOTENCY_KEY,
             ),
         )
 
         assertEquals(SupportTicketStatus.OPEN, ticket.status)
         assertNull(ticket.resolvedAt)
-        verify(adminAccessService).requireCustomerForWrite(7)
+        assertEquals(25L, result?.attachments?.single()?.id)
+        inOrder(adminAccessService, orderRepository, fileService, supportTicketMessageRepository).apply {
+            verify(adminAccessService).requireCustomerForWrite(7)
+            verify(orderRepository).lockById(10)
+            verify(fileService).uploadTicketAttachments(7, files)
+            verify(supportTicketMessageRepository).saveAndFlush(any(SupportTicketMessage::class.java))
+        }
     }
 
     @Test

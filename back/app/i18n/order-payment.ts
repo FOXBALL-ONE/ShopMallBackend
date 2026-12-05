@@ -47,6 +47,9 @@ export const orderPaymentMessages = {
     },
     orderDetail: {
       requestRemainingRefund: 'Refund remaining amount',
+      autoReceiptEarliest: 'Earliest automatic receipt confirmation: {date}',
+      autoReceiptWaitingDelivery: 'Receipt will be confirmed automatically once all packages are delivered.',
+      autoReceiptWaitingAfterSales: 'Automatic receipt confirmation is paused while your after-sales request is being handled.',
     },
     paymentPage: {
       result: {
@@ -112,6 +115,9 @@ export const orderPaymentMessages = {
     },
     orderDetail: {
       requestRemainingRefund: '申请退还剩余款项',
+      autoReceiptEarliest: '最早自动确认收货时间：{date}',
+      autoReceiptWaitingDelivery: '全部包裹送达后自动确认',
+      autoReceiptWaitingAfterSales: '售后处理中，自动确认收货已暂停。',
     },
     paymentPage: {
       result: {
@@ -177,6 +183,9 @@ export const orderPaymentMessages = {
     },
     orderDetail: {
       requestRemainingRefund: 'Вернуть оставшуюся сумму',
+      autoReceiptEarliest: 'Самое раннее время автоматического подтверждения получения: {date}',
+      autoReceiptWaitingDelivery: 'Получение подтвердится автоматически после доставки всех посылок.',
+      autoReceiptWaitingAfterSales: 'Автоматическое подтверждение получения приостановлено на время рассмотрения обращения.',
     },
     paymentPage: {
       result: {

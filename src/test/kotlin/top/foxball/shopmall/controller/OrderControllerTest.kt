@@ -3,10 +3,14 @@ package top.foxball.shopmall.controller
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.NullSource
 import org.mockito.ArgumentMatchers.anyList
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.springframework.data.domain.PageImpl
 import org.springframework.data.domain.PageRequest
@@ -52,6 +56,9 @@ import top.foxball.shopmall.service.OrderView
 import top.foxball.shopmall.service.PlaceOrderCommand
 import top.foxball.shopmall.service.QuoteOrderCommand
 import top.foxball.shopmall.service.UserService
+import top.foxball.shopmall.service.orderreceipt.OrderAutoReceiptSchedule
+import top.foxball.shopmall.service.orderreceipt.OrderAutoReceiptScheduleService
+import top.foxball.shopmall.service.orderreceipt.OrderAutoReceiptWaitingReason
 import top.foxball.shopmall.shared.IssuedKey
 import top.foxball.shopmall.shared.OrderIdempotencyKeyService
 import top.foxball.shopmall.shared.ResponseBuilder
@@ -67,6 +74,7 @@ class OrderControllerTest {
     private lateinit var orderCheckoutService: OrderCheckoutService
     private lateinit var orderPaymentService: OrderPaymentService
     private lateinit var orderIdempotencyKeyService: OrderIdempotencyKeyService
+    private lateinit var autoReceiptScheduleService: OrderAutoReceiptScheduleService
     private lateinit var userService: UserService
     private lateinit var mockMvc: MockMvc
 
@@ -76,13 +84,20 @@ class OrderControllerTest {
         orderCheckoutService = mock(OrderCheckoutService::class.java)
         orderPaymentService = mock(OrderPaymentService::class.java)
         orderIdempotencyKeyService = mock(OrderIdempotencyKeyService::class.java)
+        autoReceiptScheduleService = mock(OrderAutoReceiptScheduleService::class.java)
         userService = mock(UserService::class.java)
         val customer = User(id = 7, username = "customer")
         `when`(userService.getUsernameById(7)).thenReturn("customer")
         `when`(userService.getUserByUsername("customer")).thenReturn(customer)
         `when`(userService.getUsernamesByIds(anyList())).thenReturn(mapOf(7L to "customer"))
         mockMvc = MockMvcBuilders.standaloneSetup(
-            OrderController(orderService, orderCheckoutService, orderIdempotencyKeyService, ResponseBuilder()),
+            OrderController(
+                orderService,
+                orderCheckoutService,
+                orderIdempotencyKeyService,
+                autoReceiptScheduleService,
+                ResponseBuilder(),
+            ),
             AdminOrderController(orderService, orderPaymentService, userService, ResponseBuilder()),
         )
             .setControllerAdvice(GlobalExceptionHandler())
@@ -295,6 +310,8 @@ class OrderControllerTest {
         mockMvc.perform(get("/api/orders/ORD-HIDDEN"))
             .andExpect(status().isNotFound)
             .andExpect(jsonPath("$.message").value("订单不存在"))
+
+        verifyNoInteractions(autoReceiptScheduleService)
     }
 
     @Test
@@ -322,6 +339,33 @@ class OrderControllerTest {
             .andExpect(jsonPath("$.data.pagination.count").value(2))
         mockMvc.perform(get("/api/orders")).andExpect(status().isOk)
         mockMvc.perform(get("/api/orders").param("status", "PAID,unknown")).andExpect(status().isBadRequest)
+
+        verifyNoInteractions(autoReceiptScheduleService)
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @EnumSource(OrderAutoReceiptWaitingReason::class)
+    fun `customer detail exposes earliest auto receipt and any waiting reason`(reason: OrderAutoReceiptWaitingReason?) {
+        authenticate(7L)
+        val view = orderView().also {
+            it.order.status = OrderStatus.SHIPPED
+            it.order.paymentStatus = OrderPaymentStatus.PAID
+        }
+        val earliestAt = LocalDateTime.parse("2026-12-19T13:14:15.123456")
+        `when`(orderService.getCustomer(7L, view.order.orderNo)).thenReturn(view)
+        `when`(autoReceiptScheduleService.scheduleFor(view.order)).thenReturn(
+            OrderAutoReceiptSchedule(earliestAt = earliestAt, waitingReason = reason),
+        )
+
+        val result = mockMvc.perform(get("/api/orders/${view.order.orderNo}"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.auto_receipt_earliest_at").value("2026-12-19T13:14:15.123456"))
+        if (reason == null) {
+            result.andExpect(jsonPath("$.data.auto_receipt_waiting_reason").doesNotExist())
+        } else {
+            result.andExpect(jsonPath("$.data.auto_receipt_waiting_reason").value(reason.name))
+        }
     }
 
     @Test
@@ -337,6 +381,8 @@ class OrderControllerTest {
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.data.status").value("DELIVERED"))
             .andExpect(jsonPath("$.data.has_refund_history").value(false))
+            .andExpect(jsonPath("$.data.auto_receipt_earliest_at").doesNotExist())
+            .andExpect(jsonPath("$.data.auto_receipt_waiting_reason").doesNotExist())
     }
 
     @Test

@@ -64,6 +64,7 @@ import top.foxball.shopmall.service.OrderRefundView
 import top.foxball.shopmall.service.OrderService
 import top.foxball.shopmall.service.OrderStockMovementKind
 import top.foxball.shopmall.service.OrderView
+import top.foxball.shopmall.service.orderreceipt.completeDeliveredOrder
 import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.PlaceOrderCommand
@@ -669,19 +670,12 @@ class OrderServiceImpl(
             publishOrderEvent(orderId, "COMPLETED")
             return order
         }
-        if (
-            orderRepository.transitionStatus(
-                orderId,
-                OrderStatus.DELIVERED,
-                OrderStatus.COMPLETED,
-            ) == 0
-        ) {
+        if (!orderRepository.completeDeliveredOrder(orderId, eventPublisher)) {
             if (orderRepository.findStatusById(orderId) == OrderStatus.COMPLETED) {
                 return reload(orderId)
             }
             throw OrderStatusException("只有已送达的订单可以确认完成")
         }
-        publishOrderEvent(orderId, "COMPLETED")
         return reload(orderId)
     }
 

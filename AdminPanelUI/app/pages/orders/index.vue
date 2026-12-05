@@ -1026,6 +1026,7 @@ onMounted(async () => {
           <NText depth="3">查询订单状态与金额，并处理已收到付款订单的退款。</NText>
         </div>
         <NSpace>
+          <NButton @click="navigateTo('/orders/settings')">订单设置</NButton>
           <NButton @click="openPaymentTasks()">支付任务</NButton>
           <NButton :disabled="loading || orders.length === 0" @click="exportCurrentPage">
             导出本页

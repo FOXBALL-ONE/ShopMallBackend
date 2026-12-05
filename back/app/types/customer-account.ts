@@ -217,6 +217,8 @@ export interface CustomerOrder {
   cancelled_at: string | null
   shipped_at: string | null
   delivered_at: string | null
+  auto_receipt_earliest_at?: string | null
+  auto_receipt_waiting_reason?: 'DELIVERY' | 'AFTER_SALES' | null
   cancel_reason: string | null
   refund_reason: string | null
   refund_reason_detail: string | null

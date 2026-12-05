@@ -11,6 +11,7 @@ import * as backCustomerDisplay from '../../back/app/utils/customer-display.ts'
 import * as customerPayment from '../app/utils/customer-payment.ts'
 import * as backCustomerOrder from '../../back/app/utils/customer-order.ts'
 import { customerRequestDetails, customerRequestMessage } from '../app/composables/useCustomerAccountApi.ts'
+import { orderPaymentMessages } from '../app/i18n/order-payment.ts'
 
 const require = createRequire(import.meta.url)
 const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc')
@@ -53,7 +54,7 @@ function setup(file, expose, api, globals = {}, props = {}) {
     '~/utils/customer-display': customerDisplay,
     '~/utils/customer-order': customerOrder,
     '~/utils/customer-payment': customerPayment,
-    '~/composables/useStorefrontI18n': { useStorefrontI18n: () => i18n },
+    '~/composables/useStorefrontI18n': { useStorefrontI18n: globals.useStorefrontI18n ?? (() => i18n) },
     '~/composables/useCustomerAccountApi': {
       useCustomerAccountApi: () => api, customerRequestDetails, customerRequestMessage,
     },
@@ -232,6 +233,68 @@ test('order detail retains refund access after failure and refreshes fulfillment
   assert.deepEqual(page.refundRecords.value, records)
   assert.equal(page.refundStatus.value.refunded_amount, '15.50')
   assert.equal(page.refundStatus.value.remaining_refundable_amount, '84.50')
+})
+
+test('order detail displays the UTC receipt schedule and clears the hint on closed orders', async t => {
+  const messages = orderPaymentMessages['zh-CN'].orderDetail
+  const translations = {
+    ...i18n,
+    t: (key, params) => messages[key.split('.').at(-1)]?.replace('{date}', params?.date) ?? key,
+    formatDate(date, style) {
+      assert.equal(style, 'long')
+      assert.equal(date.toISOString(), '2099-01-25T19:45:00.123Z')
+      return '2099年1月26日 03:45'
+    },
+  }
+  let detail = order('ORD-RECEIPT', {
+    status: 'DELIVERED',
+    payment_status: 'PAID',
+    auto_receipt_earliest_at: '2099-01-25T19:45:00.123456',
+    auto_receipt_waiting_reason: null,
+  })
+  const { page, stop } = setup(orderDetail, 'loadOrder, autoReceiptMessage, canComplete', {
+    getOrder: async orderNo => {
+      assert.equal(orderNo, 'ORD-RECEIPT')
+      return detail
+    },
+    getShipments: async () => ({ list: [] }),
+  }, {
+    useRoute: () => ({ params: { orderNo: 'ORD-RECEIPT' } }),
+    useStorefrontI18n: () => translations,
+  })
+  t.after(stop)
+
+  await page.loadOrder()
+  assert.equal(page.autoReceiptMessage.value, '最早自动确认收货时间：2099年1月26日 03:45')
+  assert.equal(page.canComplete.value, true)
+
+  detail = { ...detail, status: 'SHIPPED', auto_receipt_waiting_reason: 'DELIVERY' }
+  await page.loadOrder(false)
+  assert.equal(page.autoReceiptMessage.value, '最早自动确认收货时间：2099年1月26日 03:45')
+
+  detail = { ...detail, status: 'DELIVERED', auto_receipt_waiting_reason: 'AFTER_SALES' }
+  await page.loadOrder(false)
+  assert.equal(page.autoReceiptMessage.value, '售后处理中，自动确认收货已暂停。')
+  assert.equal(page.canComplete.value, true)
+
+  detail = {
+    ...detail,
+    status: 'SHIPPED',
+    auto_receipt_earliest_at: '2020-01-25T19:45:00',
+    auto_receipt_waiting_reason: 'DELIVERY',
+  }
+  await page.loadOrder(false)
+  assert.equal(page.autoReceiptMessage.value, '全部包裹送达后自动确认')
+  assert.equal(page.canComplete.value, false)
+
+  detail = { ...detail, status: 'COMPLETED', auto_receipt_earliest_at: null, auto_receipt_waiting_reason: null }
+  await page.loadOrder(false)
+  assert.equal(page.autoReceiptMessage.value, '')
+
+  detail = order('ORD-RECEIPT', { status: 'DELIVERED', payment_status: 'PAID' })
+  await page.loadOrder(false)
+  assert.equal(page.autoReceiptMessage.value, '')
+  assert.equal(page.canComplete.value, true)
 })
 
 test('compiled rebuy only adds missing confirmed quantities and reports stock, delisting and unknown results', async t => {

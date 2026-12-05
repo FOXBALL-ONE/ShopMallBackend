@@ -95,6 +95,13 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
     @Query("select o from OrderEntity o where o.orderNo = :orderNo")
     fun lockByOrderNo(@Param("orderNo") orderNo: String): OrderEntity?
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select o from OrderEntity o where o.orderNo = :orderNo and o.customerId = :customerId")
+    fun lockByOrderNoAndCustomerId(
+        @Param("orderNo") orderNo: String,
+        @Param("customerId") customerId: Long,
+    ): OrderEntity?
+
     fun findByOrderNo(orderNo: String): OrderEntity?
 
     @Query(
@@ -189,6 +196,22 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
     // 按 id 游标推进分页扫描,避免固定 offset 漏扫超出首页的订单
     @Query("select o.id from OrderEntity o where o.status = :status and o.id > :after order by o.id")
     fun findIdsByStatusAfter(@Param("status") status: OrderStatus, @Param("after") after: Long, pageable: Pageable): List<Long>
+
+    @Query("select max(o.id) from OrderEntity o")
+    fun findAutoReceiptScanUpperId(): Long?
+
+    @Query(
+        "select o.id from OrderEntity o where o.id > :afterId and o.id <= :upperId " +
+            "and o.status = 'DELIVERED' and o.paymentStatus in ('PAID', 'PARTIALLY_REFUNDED') " +
+            "and o.paidAt is not null and o.createdAt between :firstEligible and :latestEligible order by o.id",
+    )
+    fun findAutoReceiptCandidateIds(
+        @Param("afterId") afterId: Long,
+        @Param("upperId") upperId: Long,
+        @Param("firstEligible") firstEligible: Instant,
+        @Param("latestEligible") latestEligible: Instant,
+        pageable: Pageable,
+    ): List<Long>
 
     @Query(
         "select o.id from OrderEntity o where o.status = :status " +

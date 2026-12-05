@@ -19,7 +19,7 @@ const route = useRoute()
 const api = useCustomerAccountApi()
 const session = useCustomerSession()
 const toast = useToast()
-const { formatDate, formatMoney, orderStatusLabel } = useStorefrontI18n()
+const { t, formatDate, formatMoney, orderStatusLabel } = useStorefrontI18n()
 
 useHead(() => ({
   title: `Order detail · ${String(route.params.orderNo || '')}`,
@@ -64,6 +64,17 @@ const deadlineLabel = computed(() => {
 const isPaymentExpired = computed(() => customerCanPayOrder(order.value) && remainingSeconds.value !== null && remainingSeconds.value <= 0)
 const canCancel = computed(() => customerCanPayOrder(order.value))
 const canComplete = computed(() => order.value?.status === 'DELIVERED')
+const autoReceiptMessage = computed(() => {
+  const currentOrder = order.value
+  if (!currentOrder?.auto_receipt_earliest_at) return ''
+  const earliestAt = new Date(`${currentOrder.auto_receipt_earliest_at}Z`)
+  if (Number.isNaN(earliestAt.getTime())) return ''
+  if (currentOrder.auto_receipt_waiting_reason === 'AFTER_SALES') return t('orderDetail.autoReceiptWaitingAfterSales')
+  if (currentOrder.auto_receipt_waiting_reason === 'DELIVERY' && earliestAt.getTime() <= now.value) {
+    return t('orderDetail.autoReceiptWaitingDelivery')
+  }
+  return t('orderDetail.autoReceiptEarliest', { date: formatDate(earliestAt, 'long') })
+})
 const canRequestRefund = computed(() => customerCanRefundOrder(order.value) && !order.value?.shipped_at
   && !shipments.value.some(shipment => shipment.shipped_at || shipment.delivered_at))
 const actionsBusy = computed(() => isLoading.value || isRefreshing.value || isCancelling.value || isCompleting.value
@@ -326,6 +337,7 @@ onBeforeUnmount(() => {
             <div><dt>Placed</dt><dd>{{ formatDate(order.created_at, 'long') }}</dd></div>
             <div v-if="order.paid_at"><dt>Paid</dt><dd>{{ formatDate(order.paid_at, 'long') }}</dd></div>
             <div v-if="order.cancelled_at"><dt>Cancelled</dt><dd>{{ formatDate(order.cancelled_at, 'long') }}</dd></div></dl>
+          <p v-if="autoReceiptMessage" class="auto-receipt-message">{{ autoReceiptMessage }}</p>
           <div class="summary-actions">
             <NuxtLink v-if="customerCanPayOrder(order)" class="editorial-button" to="/checkout">Checkout</NuxtLink>
             <button v-if="canCancel" class="outline-button" type="button" @click="cancelFormOpen = !cancelFormOpen">Cancel order</button>
@@ -405,6 +417,7 @@ onBeforeUnmount(() => {
 .summary-panel dd { margin: 0; font-weight: 600; }
 .summary-panel .total { border-top: 1px solid #6b1721; padding-top: 12px; font-size: 17px; }
 .summary-panel .dates { color: #6d6459; font-size: 13px; }
+.summary-panel .auto-receipt-message { margin: 0 0 16px; color: #6d6459; font-size: 13px; line-height: 1.5; }
 .summary-actions { display: grid; gap: 10px; }
 .editorial-button, .outline-button, .danger-button { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 18px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; text-decoration: none; }
 .editorial-button { border: 0; background: #6b1721; color: #f7f1e7; }

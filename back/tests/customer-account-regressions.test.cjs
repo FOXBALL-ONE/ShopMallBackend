@@ -24,7 +24,7 @@ function testApp(storage, http, globals = {}) {
           id: file, inlineTemplate: true, templateOptions: { compilerOptions: { hoistStatic: false } }
         }).content
       : source
-    const { outputText } = ts.transpileModule(script.replaceAll('import.meta.client', 'true'), {
+    const { outputText } = ts.transpileModule(script.replaceAll('import.meta.client', 'true').replaceAll('import.meta.server', 'false'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
     })
     const exports = {}
@@ -124,6 +124,88 @@ function text(node) {
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
 const button = (root, label) => find(root, node => node.tag === 'button' && text(node) === label)
+
+test('order detail renders localized auto receipt hints and still submits manual confirmation', async t => {
+  const baseOrder = {
+    order_no: 'ORD-RECEIPT',
+    payment_status: 'PAID',
+    items: [],
+    shipping_address: { name: 'Test customer', country: 'US' },
+  }
+  let detail = {
+    ...baseOrder,
+    status: 'SHIPPED',
+    auto_receipt_earliest_at: '2099-01-25T19:45:00.123456',
+    auto_receipt_waiting_reason: 'DELIVERY',
+  }
+  const posted = []
+  const app = testApp(null, {
+    async get(url) {
+      if (url === '/orders/ORD-RECEIPT/shipments') return { list: [] }
+      assert.equal(url, '/orders/ORD-RECEIPT')
+      return detail
+    },
+    async post(url) {
+      posted.push(url)
+      detail = { ...baseOrder, status: 'COMPLETED', auto_receipt_earliest_at: null, auto_receipt_waiting_reason: null }
+      return detail
+    },
+  }, {
+    setInterval,
+    clearInterval,
+    useRoute: () => ({ params: { orderNo: baseOrder.order_no } }),
+    useCustomerSession: () => ({ requireSignIn: async () => 7 }),
+    useStorefrontI18n: () => ({
+      t: (key, params) => messages[key.split('.').at(-1)].replace('{date}', params?.date),
+      orderStatusLabel: value => value,
+      formatMoney: String,
+      formatDate(date, style) {
+        if (!date) return ''
+        assert.equal(style, 'long')
+        assert.equal(date.toISOString(), '2099-01-25T19:45:00.123Z')
+        return '2099年1月26日 03:45'
+      },
+    }),
+  })
+  const messages = app.load('i18n/order-payment.ts').orderPaymentMessages['zh-CN'].orderDetail
+  const mounted = app.mount(app.load('pages/orders/[orderNo]/index.vue').default)
+  t.after(mounted.unmount)
+  const hint = () => {
+    const node = find(mounted.root, node => node.props.class === 'auto-receipt-message')
+    return node && text(node)
+  }
+  const refresh = async () => {
+    find(mounted.root, node => node.tag === 'button' && text(node).trim() === 'Refresh').props.onClick()
+    await flush()
+  }
+
+  await flush()
+  assert.equal(hint(), '最早自动确认收货时间：2099年1月26日 03:45')
+
+  detail = {
+    ...detail,
+    status: 'SHIPPED',
+    auto_receipt_earliest_at: '2020-01-25T19:45:00',
+    auto_receipt_waiting_reason: 'DELIVERY',
+  }
+  await refresh()
+  assert.equal(hint(), '全部包裹送达后自动确认')
+
+  detail = { ...detail, status: 'DELIVERED', auto_receipt_waiting_reason: 'AFTER_SALES' }
+  await refresh()
+  assert.equal(hint(), '售后处理中，自动确认收货已暂停。')
+  button(mounted.root, 'Complete order').props.onClick()
+  await flush()
+  assert.deepEqual(posted, ['/orders/ORD-RECEIPT/complete'])
+  assert.equal(hint(), undefined)
+  assert.equal(button(mounted.root, 'Complete order'), undefined)
+
+  detail = { ...baseOrder, status: 'DELIVERED' }
+  await refresh()
+  assert.equal(hint(), undefined)
+  assert.ok(button(mounted.root, 'Complete order'))
+})
+
 const rawProduct = {
   id: 42, name: 'Lace set', status: 'ACTIVE', product_type: 'LINGERIE',
   images: [{ url: '/lace-set.jpg', is_primary: true }],
