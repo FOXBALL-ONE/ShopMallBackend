@@ -11,6 +11,7 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.data.redis.listener.RedisMessageListenerContainer
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.bean.override.mockito.MockitoBean
+import org.springframework.test.context.transaction.TestTransaction
 import org.springframework.transaction.annotation.Transactional
 import jakarta.persistence.EntityManager
 import top.foxball.shopmall.entity.jdbc.AllocationStatus
@@ -27,9 +28,11 @@ import top.foxball.shopmall.entity.jdbc.ShipmentItem
 import top.foxball.shopmall.entity.jdbc.ShipmentStatus
 import top.foxball.shopmall.entity.jdbc.SupportServiceType
 import top.foxball.shopmall.entity.jdbc.SupportTicket
+import top.foxball.shopmall.entity.jdbc.SupportTicketPriority
 import top.foxball.shopmall.entity.jdbc.User
 import top.foxball.shopmall.entity.jdbc.customerFacingStatus
 import top.foxball.shopmall.entity.jdbc.hasRefundHistory
+import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.logging.LogRetentionService
@@ -85,6 +88,15 @@ import kotlin.test.assertTrue
 class OrderDeletionIntegrationTest {
     @Autowired
     private lateinit var orderService: OrderService
+
+    @Autowired
+    private lateinit var payments: OrderPaymentService
+
+    @Autowired
+    private lateinit var supportTickets: SupportTicketService
+
+    @MockitoBean
+    private lateinit var supportProtection: SupportTicketRequestProtection
 
     @MockitoBean
     private lateinit var checkoutGuard: top.foxball.shopmall.service.impl.CheckoutCancellationGuard
@@ -245,6 +257,119 @@ class OrderDeletionIntegrationTest {
         assertTrue(archived.orderNo in defaultNumbers)
         assertFalse(hidden.orderNo in defaultNumbers)
         assertEquals(5, defaultNumbers.size)
+    }
+
+    @ParameterizedTest
+    @CsvSource("archive-first", "refund-first", "legacy-completed", "legacy-delivery-only")
+    @Transactional
+    fun `full refund archives retain owner order shipment refund and support history`(history: String) {
+        val suffix = history.takeLast(12)
+        val adminId = saveAdmin("archive-refund-$suffix")
+        val owner = userRepository.saveAndFlush(User(
+            username = "archive-owner-$suffix", email = "archive-owner-$suffix@example.invalid",
+            password = "fixture", role = Role.CUSTOMER,
+        )).id!!
+        val other = userRepository.saveAndFlush(User(
+            username = "archive-other-$suffix", email = "archive-other-$suffix@example.invalid",
+            password = "fixture", role = Role.CUSTOMER,
+        )).id!!
+        val intent = "pi_archive_refund_$suffix"
+        val order = saveOrder("ARCHIVE-FULL-REFUND-$suffix", OrderStatus.COMPLETED, customerId = owner).apply {
+            paymentIntentId = intent
+            deliveredAt = Instant.parse("2026-11-01T00:00:00Z")
+        }
+        val shipment = saveShipment(order, saveItem(order), "ARCHIVE-PARCEL-$suffix", ShipmentStatus.DELIVERED, shipped = true)
+        val hidden = saveOrder("ARCHIVE-UNFULFILLED-$suffix", OrderStatus.DELETED, OrderStatus.REFUNDED, customerId = owner)
+        hidden.paymentStatus = OrderPaymentStatus.REFUNDED
+        val refund = PaymentRefund("re_archive_refund_$suffix", intent, PaymentAmount(order.totalAmount, "USD"), PaymentRefundStatus.SUCCEEDED)
+        `when`(stripeService.listPaymentRefunds(intent)).thenReturn(listOf(StripeRefundDetails(refund, null)))
+        val id = requireNotNull(order.id)
+        val legacy = history.startsWith("legacy")
+        if (legacy) {
+            order.status = OrderStatus.DELETED
+            order.deletedPreviousStatus = OrderStatus.REFUNDED
+            order.refundPreviousStatus = OrderStatus.COMPLETED.takeIf { history == "legacy-completed" }
+            order.paymentStatus = OrderPaymentStatus.REFUNDED
+            order.refundedAmount = order.totalAmount
+        }
+        // The payment entry points suspend the caller's transaction before querying Stripe.
+        TestTransaction.flagForCommit()
+        TestTransaction.end()
+
+        try {
+            if (!legacy) {
+                if (history == "archive-first") orderService.delete(adminId, order.orderNo)
+                payments.reconcilePayment(id)
+                val reconciled = orderRepository.findById(id).orElseThrow()
+                assertEquals(OrderPaymentStatus.REFUNDED, reconciled.paymentStatus)
+                assertEquals(refund.providerRefundId, reconciled.stripeRefundId)
+                assertEquals(order.totalAmount, reconciled.refundedAmount)
+                if (history == "refund-first") {
+                    assertEquals(OrderStatus.REFUNDED, reconciled.status)
+                    assertEquals(OrderStatus.COMPLETED, reconciled.refundPreviousStatus)
+                    orderService.delete(adminId, order.orderNo)
+                }
+            }
+
+            val expected = if (history == "legacy-delivery-only") OrderStatus.REFUNDED else OrderStatus.COMPLETED
+            assertEquals(OrderStatus.DELETED, orderRepository.findById(id).orElseThrow().status)
+            assertEquals(expected, orderService.getCustomer(owner, order.orderNo).order.customerFacingStatus)
+            assertEquals(expected, orderService.getPayment(owner, order.orderNo).status)
+            assertEquals(id, orderService.listCustomer(owner, OrderPageQuery(size = 1, statuses = setOf(expected))).content.single().order.id)
+            assertTrue(orderService.listCustomer(owner, OrderPageQuery(statuses = setOf(OrderStatus.DELETED))).isEmpty)
+            assertTrue(orderService.listCustomer(other, OrderPageQuery()).isEmpty)
+            assertEquals(shipment.shipmentNo, shipmentService.listCustomer(order.orderNo, owner).single().shipment.shipmentNo)
+            assertEquals(shipment.shipmentNo, shipmentService.getCustomer(order.orderNo, shipment.shipmentNo, owner).shipment.shipmentNo)
+            val status = orderService.queryCustomerRefund(owner, order.orderNo)
+            assertEquals(expected, status.orderStatus)
+            assertEquals(refund.providerRefundId, status.refunds.single().stripeRefundId)
+            assertEquals(OrderPaymentStatus.REFUNDED, status.paymentStatus)
+            assertFalse(orderService.getAdmin(adminId, order.orderNo).capabilities.canPermanentlyDelete)
+            assertTrue(orderService.getAdmin(adminId, hidden.orderNo).capabilities.canPermanentlyDelete)
+            assertFailsWith<OrderStatusException> { orderService.permanentlyDelete(adminId, order.orderNo) }
+            assertFailsWith<OrderNotFoundException> { shipmentService.listCustomer(order.orderNo, other) }
+            assertFailsWith<OrderNotFoundException> { shipmentService.getCustomer(order.orderNo, shipment.shipmentNo, other) }
+            assertFailsWith<OrderNotFoundException> { orderService.getCustomer(other, order.orderNo) }
+            assertFailsWith<OrderNotFoundException> { orderService.queryCustomerRefund(other, order.orderNo) }
+            assertFailsWith<OrderNotFoundException> { orderService.getCustomer(owner, hidden.orderNo) }
+            assertFailsWith<OrderNotFoundException> { shipmentService.listCustomer(hidden.orderNo, owner) }
+            assertFailsWith<OrderNotFoundException> { orderService.queryCustomerRefund(owner, hidden.orderNo) }
+
+            for ((actor, orderNo) in listOf(owner to order.orderNo, other to order.orderNo, owner to hidden.orderNo)) {
+                val command = CreateSupportTicketCommand(
+                    SupportServiceType.AFTER_SALES, orderNo = orderNo, subject = "Archived order help",
+                    content = "Please check the order history", idempotencyKey = "archive-$actor-$orderNo",
+                )
+                val key = command.idempotencyKey
+                `when`(supportProtection.normalizeIdempotencyKey(key)).thenReturn(key)
+                `when`(supportProtection.fingerprint(
+                    listOf(SupportServiceType.AFTER_SALES.name, SupportTicketPriority.LOW.name, orderNo, command.subject, command.content),
+                )).thenReturn(key)
+                `when`(supportProtection.acquire("create", actor, key, key, false)).thenReturn(
+                    SupportTicketRequestProtection.Acquisition.Acquired(SupportTicketRequestProtection.Token("create", actor, key, key)),
+                )
+                if (actor == owner) {
+                    assertEquals(orderNo, supportTickets.create(actor, command).orderNo)
+                } else {
+                    assertFailsWith<ForbiddenException> { supportTickets.create(actor, command) }
+                }
+            }
+            assertFalse(orderService.getAdmin(adminId, hidden.orderNo).capabilities.canPermanentlyDelete)
+        } finally {
+            TestTransaction.start()
+            val orderIds = listOf(id, requireNotNull(hidden.id))
+            val ticketIds = supportTicketRepository.findIdsByOrderIdIn(orderIds)
+            if (ticketIds.isNotEmpty()) supportTicketRepository.deleteAllByIdIn(ticketIds)
+            val shipmentId = requireNotNull(shipment.id)
+            shipmentItemRepository.deleteAllByShipmentId(shipmentId)
+            shipmentRepository.deleteAllByIdIn(listOf(shipmentId))
+            orderItemRepository.deleteAllByOrderIdIn(orderIds)
+            outboxEventRepository.deleteAllByAggregateTypeAndAggregateIdIn("ORDER", orderIds)
+            orderRepository.deleteAllByIdIn(orderIds)
+            userRepository.deleteAllById(listOf(adminId, owner, other))
+            TestTransaction.flagForCommit()
+            TestTransaction.end()
+        }
     }
 
     @Test

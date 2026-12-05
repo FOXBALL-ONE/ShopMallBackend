@@ -33,11 +33,16 @@ private const val PENDING_FULFILLMENT =
         "and $PHYSICAL_SHIPMENT" +
         "), 0))"
 
+private const val ARCHIVED_FULFILLMENT_HISTORY = "o.deletedPreviousStatus in ('COMPLETED', 'DELIVERED')"
+private const val REFUNDED_COMPLETION_HISTORY = "o.refundPreviousStatus = 'COMPLETED'"
+private const val REFUNDED_DELIVERY_HISTORY = "(o.refundPreviousStatus = 'DELIVERED' or o.deliveredAt is not null)"
 private const val CUSTOMER_HISTORY_FILTER =
     "o.customerId = :customerId and (" +
         "(o.status <> 'DELETED' and o.status in :statuses) or " +
-        "(o.status = 'DELETED' and o.deletedPreviousStatus in ('COMPLETED', 'DELIVERED') " +
-        "and o.deletedPreviousStatus in :statuses))"
+        "(o.status = 'DELETED' and (($ARCHIVED_FULFILLMENT_HISTORY and o.deletedPreviousStatus in :statuses) or " +
+        "(o.deletedPreviousStatus = 'REFUNDED' and (($REFUNDED_COMPLETION_HISTORY and o.refundPreviousStatus in :statuses) " +
+        "or ($REFUNDED_DELIVERY_HISTORY and (o.refundPreviousStatus is null or not ($REFUNDED_COMPLETION_HISTORY)) " +
+        "and o.deletedPreviousStatus in :statuses))))))"
 
 private const val ADMIN_ORDER_FILTER =
     "(:status is null or o.status = :status) and " +
@@ -94,7 +99,8 @@ interface OrderRepository : JpaRepository<OrderEntity, Long> {
 
     @Query(
         "select o from OrderEntity o where o.orderNo = :orderNo and o.customerId = :customerId " +
-            "and (o.status <> 'DELETED' or o.deletedPreviousStatus in ('COMPLETED', 'DELIVERED'))",
+            "and (o.status <> 'DELETED' or $ARCHIVED_FULFILLMENT_HISTORY or " +
+            "(o.deletedPreviousStatus = 'REFUNDED' and ($REFUNDED_COMPLETION_HISTORY or $REFUNDED_DELIVERY_HISTORY)))",
     )
     fun findByOrderNoAndCustomerId(
         @Param("orderNo") orderNo: String,
