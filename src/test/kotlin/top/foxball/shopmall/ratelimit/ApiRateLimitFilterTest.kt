@@ -6,6 +6,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import jakarta.servlet.FilterChain
+import org.mockito.ArgumentMatchers.any
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
@@ -13,6 +15,7 @@ import org.mockito.Mockito.`when`
 import org.slf4j.LoggerFactory
 import org.springframework.dao.QueryTimeoutException
 import org.springframework.data.redis.RedisConnectionFailureException
+import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
@@ -65,6 +68,72 @@ class ApiRateLimitFilterTest {
         assertEquals("10", response.getHeader("X-RateLimit-Limit"))
         assertEquals("9", response.getHeader("X-RateLimit-Remaining"))
         verify(chain).doFilter(request, response)
+    }
+
+    @Test
+    fun `checkout after a full global window uses separate authenticated Redis keys`() {
+        stubSettings()
+        val redis = mock(StringRedisTemplate::class.java)
+        val service = ApiRateLimitService(redis, RateLimitProperties(identityHashSecret = "a".repeat(32)), metrics)
+        val transactionFilter = ApiRateLimitFilter(settingsService, service, clientIpResolver, JsonMapper(), metrics)
+        SecurityContextHolder.getContext().authentication =
+            UsernamePasswordAuthenticationToken.authenticated(42L, null, emptyList())
+        val global = "rate-limit:v1:user:{42}"
+        fun stubBucket(key: String, limit: String, first: String, vararg rest: String) {
+            `when`(redis.execute<String>(any(), eq(listOf(key)), eq("60000"), eq(limit), any()))
+                .thenReturn(first, *rest)
+        }
+        stubBucket(global, "10", "1:10:9:0", *(8 downTo 0).map { "1:10:$it:0" }.toTypedArray(), "0:10:0:35")
+        stubBucket("$global:checkout:quote", "20", "1:20:19:0")
+        stubBucket("$global:checkout:order-write", "8", "1:8:7:0", "1:8:6:0")
+        stubBucket("$global:checkout:cashier", "6", "1:6:5:0", "0:6:0:40")
+        stubBucket("$global:checkout:payment-read", "24", "1:24:23:0", "1:24:22:0", "1:24:21:0")
+
+        fun send(method: String, path: String, successStatus: Int = 200): MockHttpServletResponse {
+            val response = MockHttpServletResponse()
+            transactionFilter.doFilter(MockHttpServletRequest(method, path), response) { _, _ ->
+                response.status = successStatus
+            }
+            return response
+        }
+
+        repeat(9) { assertEquals(200, send("GET", "/api/products").status) }
+        assertEquals("0", send("GET", "/api/cart").getHeader("X-RateLimit-Remaining"))
+        assertEquals(429, send("GET", "/api/products").status)
+        assertEquals("20", send("POST", "/api/orders/quote").getHeader("X-RateLimit-Limit"))
+        assertEquals("7", send("POST", "/api/orders/idempotency-keys").getHeader("X-RateLimit-Remaining"))
+        assertEquals(201, send("POST", "/api/orders", successStatus = 201).status)
+        val order = "/api/orders/order-1"
+        assertEquals("5", send("POST", "$order/checkout").getHeader("X-RateLimit-Remaining"))
+        assertEquals("23", send("GET", order).getHeader("X-RateLimit-Remaining"))
+        assertEquals("22", send("GET", "$order/payment").getHeader("X-RateLimit-Remaining"))
+        assertEquals("21", send("GET", "$order/payment").getHeader("X-RateLimit-Remaining"))
+        val blocked = send("POST", "/api/orders/order-2/checkout")
+        assertEquals(429, blocked.status)
+        assertEquals("40", blocked.getHeader("Retry-After"))
+        assertEquals(429, send("POST", "$order/cancel").status)
+    }
+
+    @Test
+    fun `explicit exclusion and disabled settings take precedence on checkout routes`() {
+        SecurityContextHolder.getContext().authentication =
+            UsernamePasswordAuthenticationToken.authenticated(42L, null, emptyList())
+        val path = "/api/orders/order-1/checkout"
+        val request = MockHttpServletRequest("POST", path)
+        val excludedResponse = MockHttpServletResponse()
+        val disabledResponse = MockHttpServletResponse()
+        val chain = mock(FilterChain::class.java)
+        val settings = stubSettings(excludedPaths = listOf(path))
+        `when`(settingsService.matchesExcludedPath(settings, request)).thenReturn(true)
+        filter.doFilter(request, excludedResponse, chain)
+        `when`(settingsService.getSettings()).thenReturn(settings.copy(enabled = false, excludedPaths = emptyList(), excludedPathsRaw = ""))
+        filter.doFilter(request, disabledResponse, chain)
+
+        verify(chain).doFilter(request, excludedResponse)
+        verify(chain).doFilter(request, disabledResponse)
+        assertEquals(null, excludedResponse.getHeader("X-RateLimit-Limit"))
+        assertEquals(null, disabledResponse.getHeader("X-RateLimit-Limit"))
+        verifyNoInteractions(decisionService)
     }
 
     @Test

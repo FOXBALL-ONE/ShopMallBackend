@@ -105,14 +105,25 @@ class ApiRateLimitFilter(
             val principal = SecurityContextHolder.getContext().authentication
                 ?.takeIf { it.isAuthenticated }
                 ?.principal as? Long
-            val identity = if (principal != null) RateLimitIdentityType.AUTHENTICATED else RateLimitIdentityType.ANONYMOUS
-            val subject = principal?.toString() ?: clientIpResolver.resolve(request)
-            val limit = if (identity == RateLimitIdentityType.AUTHENTICATED) {
-                settings.authenticatedRequestsPerMinute
+            if (principal != null) {
+                val path = request.requestURI.removePrefix(request.contextPath)
+                val bucket = RateLimitPathRules.checkoutBucket(request.method, path)
+                if (bucket != null) {
+                    rateLimitService.decideCheckout(principal, bucket)
+                } else {
+                    rateLimitService.decide(
+                        RateLimitIdentityType.AUTHENTICATED,
+                        principal.toString(),
+                        settings.authenticatedRequestsPerMinute,
+                    )
+                }
             } else {
-                settings.anonymousRequestsPerMinute
+                rateLimitService.decide(
+                    RateLimitIdentityType.ANONYMOUS,
+                    clientIpResolver.resolve(request),
+                    settings.anonymousRequestsPerMinute,
+                )
             }
-            rateLimitService.decide(identity, subject, limit)
         } catch (exception: RuntimeException) {
             failClosed(response, exception, failedDecision, decisionOutage)
             return

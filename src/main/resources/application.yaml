@@ -197,6 +197,12 @@ shopmall:
     identity-hash-secret: "${RATE_LIMIT_IDENTITY_HASH_SECRET:}"
     default-excluded-paths: []
     trusted-proxy-cidrs: []
+    # 仅用于已认证的交易入口。运行时开关和管理员路径排除优先。
+    checkout:
+      quotes-per-minute: "${RATE_LIMIT_CHECKOUT_QUOTES_PER_MINUTE:20}"
+      order-writes-per-minute: "${RATE_LIMIT_CHECKOUT_ORDER_WRITES_PER_MINUTE:8}"
+      cashier-requests-per-minute: "${RATE_LIMIT_CHECKOUT_CASHIER_REQUESTS_PER_MINUTE:6}"
+      payment-reads-per-minute: "${RATE_LIMIT_CHECKOUT_PAYMENT_READS_PER_MINUTE:24}"
   logging:
     storage-path: "${LOG_STORAGE_PATH:./logs}"
     time-zone: "${LOG_TIME_ZONE:Asia/Shanghai}"

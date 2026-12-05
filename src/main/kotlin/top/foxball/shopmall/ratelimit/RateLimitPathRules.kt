@@ -2,6 +2,13 @@ package top.foxball.shopmall.ratelimit
 
 import top.foxball.shopmall.handler.ParamErrorException
 
+internal enum class CheckoutRateLimitBucket(val keySuffix: String) {
+    QUOTE("quote"),
+    ORDER_WRITE("order-write"),
+    CASHIER("cashier"),
+    PAYMENT_READ("payment-read"),
+}
+
 /** Validates the deliberately narrow syntax accepted for dynamic rate-limit exclusions. */
 object RateLimitPathRules {
     const val MAX_PATHS = 20
@@ -52,6 +59,20 @@ object RateLimitPathRules {
             !path.contains('\\') &&
             path.none { it.isWhitespace() || it.isISOControl() }
 
+    internal fun checkoutBucket(method: String, path: String): CheckoutRateLimitBucket? {
+        if (!isCanonicalRequestPath(path)) return null
+        return when (method) {
+            "POST" -> when {
+                path == "/api/orders/quote" -> CheckoutRateLimitBucket.QUOTE
+                path == "/api/orders" || path == "/api/orders/idempotency-keys" -> CheckoutRateLimitBucket.ORDER_WRITE
+                CHECKOUT_PATH.matches(path) -> CheckoutRateLimitBucket.CASHIER
+                else -> null
+            }
+            "GET" -> CheckoutRateLimitBucket.PAYMENT_READ.takeIf { PAYMENT_READ_PATH.matches(path) }
+            else -> null
+        }
+    }
+
     private fun validateOne(value: String): String {
         if (value.isEmpty() || value.length > MAX_PATH_LENGTH) {
             throw ParamErrorException("免限速路径长度必须为 1 到 $MAX_PATH_LENGTH 个字符")
@@ -94,4 +115,6 @@ object RateLimitPathRules {
         path == prefix || path.startsWith("$prefix/")
 
     private val SAFE_EXCLUSION_PATH = Regex("^/api/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]+(?:/\\*\\*)?$")
+    private val CHECKOUT_PATH = Regex("/api/orders/[A-Za-z0-9_-]{1,64}/checkout")
+    private val PAYMENT_READ_PATH = Regex("/api/orders/[A-Za-z0-9_-]{1,64}(?:/payment)?")
 }

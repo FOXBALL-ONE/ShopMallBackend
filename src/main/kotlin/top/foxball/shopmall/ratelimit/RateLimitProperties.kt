@@ -15,6 +15,7 @@ data class RateLimitProperties(
     val identityHashSecret: String = "",
     val defaultExcludedPaths: List<String> = emptyList(),
     val trustedProxyCidrs: List<String> = emptyList(),
+    val checkout: Checkout = Checkout(),
 ) {
     init {
         require(windowSeconds == WINDOW_SECONDS) {
@@ -34,6 +35,22 @@ data class RateLimitProperties(
         }
         RateLimitPathRules.normalize(defaultExcludedPaths)
         trustedProxyCidrs.forEach(TrustedProxyCidr::parse)
+    }
+
+    data class Checkout(
+        val quotesPerMinute: Int = 20,
+        val orderWritesPerMinute: Int = 8,
+        val cashierRequestsPerMinute: Int = 6,
+        val paymentReadsPerMinute: Int = 24,
+    ) {
+        init {
+            require(
+                listOf(quotesPerMinute, orderWritesPerMinute, cashierRequestsPerMinute, paymentReadsPerMinute)
+                    .all { it in MIN_REQUESTS_PER_MINUTE..MAX_REQUESTS_PER_MINUTE },
+            ) {
+                "shopmall.rate-limit.checkout quotas must be between $MIN_REQUESTS_PER_MINUTE and $MAX_REQUESTS_PER_MINUTE"
+            }
+        }
     }
 
     companion object {

@@ -302,10 +302,10 @@ onMounted(() => {
           <NTag v-if="settings && !loadError" :type="settings.source === 'REDIS' ? 'success' : 'warning'" size="small">{{ sourceLabel }}</NTag>
         </div>
         <NForm ref="formRef" :model="form" :rules="formRules" label-placement="top" class="quota-form">
-          <NFormItem label="已登录用户每分钟请求次数" path="authenticatedRequestsPerMinute">
+          <NFormItem label="已登录用户每分钟通用请求额度" path="authenticatedRequestsPerMinute">
             <div class="quota-field">
               <NInputNumber v-model:value="form.authenticatedRequestsPerMinute" :min="1" :max="1000" :precision="0" :show-button="false" :disabled="busy || !canEdit" />
-              <NText depth="3">1 到 1000 的整数</NText>
+              <NText depth="3">1 到 1000 的整数。报价、建单、收银台和订单详情等结算请求使用部署配置中的独立额度。</NText>
             </div>
           </NFormItem>
           <NFormItem label="未登录用户每分钟请求次数" path="anonymousRequestsPerMinute">

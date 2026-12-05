@@ -20,6 +20,23 @@ class ApiRateLimitService(
         identity: RateLimitIdentityType,
         subject: String,
         limit: Int,
+    ): RateLimitDecision = decide(identity, subject, limit, null)
+
+    internal fun decideCheckout(customerId: Long, bucket: CheckoutRateLimitBucket): RateLimitDecision {
+        val limit = when (bucket) {
+            CheckoutRateLimitBucket.QUOTE -> properties.checkout.quotesPerMinute
+            CheckoutRateLimitBucket.ORDER_WRITE -> properties.checkout.orderWritesPerMinute
+            CheckoutRateLimitBucket.CASHIER -> properties.checkout.cashierRequestsPerMinute
+            CheckoutRateLimitBucket.PAYMENT_READ -> properties.checkout.paymentReadsPerMinute
+        }
+        return decide(RateLimitIdentityType.AUTHENTICATED, customerId.toString(), limit, bucket)
+    }
+
+    private fun decide(
+        identity: RateLimitIdentityType,
+        subject: String,
+        limit: Int,
+        bucket: CheckoutRateLimitBucket?,
     ): RateLimitDecision {
         if (limit !in RateLimitProperties.MIN_REQUESTS_PER_MINUTE..RateLimitProperties.MAX_REQUESTS_PER_MINUTE) {
             throw RateLimitUnavailableException("Invalid API rate-limit quota")
@@ -28,7 +45,8 @@ class ApiRateLimitService(
             RateLimitIdentityType.AUTHENTICATED -> {
                 val userId = subject.toLongOrNull()?.takeIf { it > 0 }
                     ?: throw RateLimitUnavailableException("Invalid authenticated rate-limit subject")
-                "$KEY_PREFIX:user:{$userId}"
+                val globalKey = "$KEY_PREFIX:user:{$userId}"
+                if (bucket == null) globalKey else "$globalKey:checkout:${bucket.keySuffix}"
             }
 
             RateLimitIdentityType.ANONYMOUS -> {

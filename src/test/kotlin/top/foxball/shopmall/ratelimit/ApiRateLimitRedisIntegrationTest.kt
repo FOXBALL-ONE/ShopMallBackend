@@ -8,10 +8,14 @@ import org.junit.jupiter.api.parallel.ExecutionMode
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.mock.web.MockHttpServletRequest
+import org.springframework.mock.web.MockHttpServletResponse
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
+import org.springframework.security.core.context.SecurityContextHolder
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import top.foxball.shopmall.service.AdminAccessService
+import tools.jackson.databind.json.JsonMapper
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import kotlin.test.assertEquals
@@ -27,6 +31,7 @@ class ApiRateLimitRedisIntegrationTest {
     private lateinit var redis: StringRedisTemplate
     private lateinit var service: ApiRateLimitService
     private lateinit var settingsService: RateLimitSettingsService
+    private lateinit var filter: ApiRateLimitFilter
 
     @BeforeEach
     fun setUp() {
@@ -48,6 +53,73 @@ class ApiRateLimitRedisIntegrationTest {
             adminAccessService = org.mockito.Mockito.mock(AdminAccessService::class.java),
             metrics = metrics,
         )
+        filter = ApiRateLimitFilter(settingsService, service, ClientIpResolver(properties), JsonMapper(), metrics)
+    }
+
+    @Test
+    fun `existing Redis settings allow order creation and cashier polling after the browsing limit`() {
+        val settingsId = "ac48aacf-61a6-4549-859b-769ca235be53"
+        val existingSettings = mapOf(
+            "enabled" to "true",
+            "authenticated_requests_per_minute" to "10",
+            "anonymous_requests_per_minute" to "5",
+            "excluded_paths" to "",
+            "settings_id" to settingsId,
+            "version" to "3",
+            "updated_at" to "2026-12-02T15:00:00",
+            "updated_by" to "42",
+        )
+        val settingsHash = redis.opsForHash<String, String>()
+        settingsHash.putAll(SETTINGS_KEY, existingSettings)
+        val order = "/api/orders/261202150000000001ABCDEFGH"
+        SecurityContextHolder.getContext().authentication =
+            UsernamePasswordAuthenticationToken.authenticated(42L, null, emptyList())
+        try {
+            repeat(9) { assertEquals(200, request("GET", "/api/products").status) }
+            assertEquals(200, request("GET", "/api/cart").status)
+            assertEquals(429, request("GET", "/api/products").status)
+            assertEquals(200, request("POST", "/api/orders/quote").status)
+            assertEquals(200, request("POST", "/api/orders/idempotency-keys").status)
+            assertEquals(201, request("POST", "/api/orders", successStatus = 201).status)
+            assertEquals(200, request("POST", "$order/checkout").status)
+            assertEquals(200, request("GET", order).status)
+            repeat(15) { assertEquals(200, request("GET", "$order/payment").status) }
+            assertEquals(existingSettings, settingsHash.entries(SETTINGS_KEY))
+
+            repeat(5) { assertEquals(200, request("POST", "$order/checkout").status) }
+            val cashierBlocked = request("POST", "/api/orders/different-order/checkout")
+            assertEquals(429, cashierBlocked.status)
+            assertEquals("6", cashierBlocked.getHeader("X-RateLimit-Limit"))
+            assertTrue(cashierBlocked.getHeader("Retry-After")!!.toLong() > 0)
+            repeat(6) { assertEquals(201, request("POST", "/api/orders", successStatus = 201).status) }
+            assertEquals(429, request("POST", "/api/orders/idempotency-keys").status)
+            repeat(8) { assertEquals(200, request("GET", "$order/payment").status) }
+            assertEquals(429, request("GET", "/api/orders/different-order/payment").status)
+            assertEquals(429, request("POST", "$order/cancel").status)
+            assertEquals(429, request("GET", "/api/orders").status)
+
+            val command = UpdateRateLimitSettingsCommand(1, 5, listOf("$order/checkout"), 3, settingsId)
+            val configured = assertIs<RateLimitSettingsUpdateResult.Updated>(
+                settingsService.updateSettings(42, command),
+            ).settings
+            assertEquals(null, request("POST", "$order/checkout").getHeader("X-RateLimit-Limit"))
+            assertEquals(200, request("POST", "$order/checkout").status)
+            assertEquals(429, request("POST", "/api/orders/different-order/checkout").status)
+            assertEquals("1", request("GET", "/api/products").getHeader("X-RateLimit-Limit"))
+            assertIs<RateLimitSettingsUpdateResult.Updated>(
+                settingsService.updateEnabled(42, false, configured.version, configured.settingsId),
+            )
+            assertEquals(200, request("GET", "$order/payment").status)
+            assertEquals(null, request("GET", "/api/products").getHeader("X-RateLimit-Limit"))
+        } finally {
+            SecurityContextHolder.clearContext()
+        }
+    }
+
+    private fun request(method: String, path: String, successStatus: Int = 200): MockHttpServletResponse {
+        val response = MockHttpServletResponse()
+        filter.doFilter(MockHttpServletRequest(method, path), response) { _, _ -> response.status = successStatus }
+        return response
     }
 
     @Test
