@@ -4,6 +4,8 @@ import com.alipay.api.AlipayClient
 import com.alipay.api.internal.util.AlipaySignature
 import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.mockito.ArgumentMatchers.anyMap
 import org.mockito.Mockito.doThrow
 import org.mockito.Mockito.mock
@@ -31,6 +33,7 @@ import top.foxball.shopmall.entity.jdbc.OrderItem
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderShippingAddress
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.entity.jdbc.Product
 import top.foxball.shopmall.entity.jdbc.ProductType
 import top.foxball.shopmall.entity.jdbc.ProductVariant
@@ -44,14 +47,21 @@ import top.foxball.shopmall.repository.AlipayWebhookEventRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OrderRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
+import top.foxball.shopmall.repository.PaymentTaskReplayAuditRepository
 import top.foxball.shopmall.repository.ProductVariantRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.DomainEventPublisher
 import top.foxball.shopmall.service.OrderStockMovement
+import top.foxball.shopmall.service.PaymentTaskScope
+import top.foxball.shopmall.service.PaymentTaskService
+import top.foxball.shopmall.service.PaymentSettlementEvidence
+import top.foxball.shopmall.service.SettlementService
 import top.foxball.shopmall.service.impl.AlipayOrderPaymentService
 import top.foxball.shopmall.service.impl.AlipayOrderPaymentService.UnpaidChannelResult
 import top.foxball.shopmall.service.impl.PaymentInventoryService
+import top.foxball.shopmall.service.impl.PaymentTaskServiceImpl
+import top.foxball.shopmall.service.impl.hasAlipayShipmentFundingHold
 import top.foxball.shopmall.service.payMent.alipay.AlipayGateway
 import top.foxball.shopmall.service.payMent.alipay.AlipayGatewayException
 import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
@@ -86,6 +96,8 @@ import tools.jackson.databind.json.JsonMapper
     AlipayOrderPaymentService::class,
     AdminAccessService::class,
     PaymentInventoryService::class,
+    PaymentTaskServiceImpl::class,
+    SettlementService::class,
     DomainEventPublisher::class,
     AlipayOrderPaymentIntegrationTest.Configuration::class,
 )
@@ -98,6 +110,9 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
     private val items: OrderItemRepository,
     private val users: UserRepository,
     private val entityManager: EntityManager,
+    private val paymentTasks: PaymentTaskService,
+    private val audits: PaymentTaskReplayAuditRepository,
+    private val settlement: SettlementService,
     transactionManager: PlatformTransactionManager,
 ) {
     @MockitoBean
@@ -272,8 +287,9 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertEquals(5, variants.findById(variantId).orElseThrow().warehouseVolume)
     }
 
-    @Test
-    fun `refund notification and older success do not create a collection before full refund is confirmed`() {
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `first full refund preserves inventory and reports a verified or undated Alipay receipt`(hasPaidAt: Boolean) {
         val order = order()
         val orderId = requireNotNull(order.id)
         val variantId = stockFor(order)
@@ -289,7 +305,8 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertTrue(payments.acceptWebhook(refundNotice))
         assertTrue(payments.acceptWebhook(paymentNotice))
         assertEquals(OrderStatus.PENDING_PAYMENT, orders.findStatusById(orderId))
-        `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_CLOSED"))
+        val paidAt = LocalDateTime.ofInstant(START.minus(Duration.ofDays(1)), ZoneOffset.UTC)
+        `when`(gateway.query(order.orderNo)).thenReturn(trade(order, "TRADE_CLOSED").copy(paidAt = paidAt.takeIf { hasPaidAt }))
         `when`(gateway.queryRefund(order.orderNo, "merchant-refund", tradeNo(order)))
             .thenReturn(AlipayRefundQuery.Confirmed(order.totalAmount))
 
@@ -301,6 +318,22 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertEquals(0L, variants.findById(variantId).orElseThrow().salesVolume)
         assertTrue(outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "PAID").isEmpty())
         assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUND_CONFIRMED").size)
+        assertNull(orders.findById(orderId).orElseThrow().paidAt)
+        val receiptType = if (hasPaidAt) PaymentSettlementEvidence.RECEIPT else PaymentSettlementEvidence.UNDATED_RECEIPT
+        assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, receiptType).size)
+        val day = if (hasPaidAt) paidAt.toLocalDate() else START.atOffset(ZoneOffset.UTC).toLocalDate()
+        val csv = SettlementService.HEADER + "\n$day,PAYMENT,${tradeNo(order)},,CNY,50,0,50"
+        val batch = settlement.importStatement(adminId(), "alipay", day, csv)
+        val receipt = settlement.lines(batch, 0, false).single { it.orderNo == order.orderNo && it.kind == "PAYMENT" }
+        assertEquals("CNY", receipt.localCurrency)
+        if (hasPaidAt) {
+            assertEquals(order.totalAmount, receipt.localGross)
+            assertEquals("", receipt.difference)
+        } else {
+            assertNull(receipt.localGross)
+            assertTrue("LOCAL_UNVERIFIED" in receipt.difference)
+            assertTrue(settlement.lines(batch, 0, true).any { it.paymentRef == tradeNo(order) && it.difference == "CHANNEL_ONLY" })
+        }
     }
 
     @Test
@@ -533,6 +566,106 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertEquals(6, variants.findById(variantId).orElseThrow().warehouseVolume)
         assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUND_CONFIRMED").size)
         verify(gateway).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["verified", "legacy", "network", "processing", "success", "unknown", "currency", "amount", "funds", "closed", "association", "race"])
+    fun `only verified rejected refund may release its original shipment funding hold`(outcome: String) {
+        val admin = adminId()
+        val order = order().apply {
+            status = OrderStatus.REFUNDING
+            paymentStatus = OrderPaymentStatus.REFUNDING
+            refundPreviousStatus = OrderStatus.PAID
+            refundPreviousPaymentStatus = OrderPaymentStatus.PAID
+            refundRequestedAt = LocalDateTime.ofInstant(START.minusSeconds(30), ZoneOffset.UTC)
+            paidAt = START.minusSeconds(120)
+            refundAttemptKey = "restore-rejection-$id"
+            alipayTradeNo = tradeNo(this)
+        }.let(orders::saveAndFlush)
+        val orderId = order.id!!
+        val attempt = order.refundAttemptKey!!
+        val tradeNo = order.alipayTradeNo!!
+        val variant = stockFor(order)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo)).thenReturn(null)
+        doThrow(AlipayRefundRejectedException("ACQ.TRADE_NOT_ALLOW_REFUND"))
+            .`when`(gateway).refund(order.orderNo, attempt, order.totalAmount, tradeNo)
+        payments.reconcileRefund(orderId, attempt)
+        val task = paymentTasks.list(admin, 0, 20, null, orderId).content.single()
+        val taskId = task.id!!
+        assertEquals(PaymentTaskScope.ALIPAY_REFUND_REJECTED, task.eventType)
+        assertEquals("ACQ.TRADE_NOT_ALLOW_REFUND", PaymentTaskScope.alipayRejection(task)?.channelCode)
+        assertTrue(orders.findById(orderId).orElseThrow().hasAlipayShipmentFundingHold())
+        assertFailsWith<top.foxball.shopmall.handler.BusinessException> { paymentTasks.retry(admin, taskId, "禁止重提原单") }
+
+        if (outcome == "legacy") {
+            task.status = OutboxEvent.Status.ACKNOWLEDGED
+            task.lastErrorCode = null
+            task.acknowledgedAt = START.minusSeconds(300)
+            outbox.saveAndFlush(task)
+            assertEquals(taskId, paymentTasks.list(admin, 0, 20, OutboxEvent.Status.NEEDS_REPLAY, orderId).content.single().id)
+            assertTrue(paymentTasks.list(admin, 0, 20, OutboxEvent.Status.ACKNOWLEDGED, orderId).isEmpty)
+        }
+        if (outcome == "association") transactions.executeWithoutResult {
+            requireNotNull(orders.lockById(orderId)).alipayObservedRefundNo = "independent-refund"
+        }
+        val validTrade = trade(order, "TRADE_SUCCESS").copy(receiptAmount = order.totalAmount)
+        `when`(gateway.queryRefund(order.orderNo, attempt, tradeNo, requireExistingTrade = true)).thenAnswer {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+            when (outcome) {
+                "network" -> throw AlipayGatewayException("fixture failed query")
+                "processing" -> AlipayRefundQuery.Processing
+                "success" -> AlipayRefundQuery.Confirmed(order.totalAmount)
+                "unknown" -> AlipayRefundQuery.Unconfirmed
+                else -> null
+            }
+        }
+        `when`(gateway.query(order.orderNo)).thenAnswer {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive())
+            when (outcome) {
+                "currency" -> validTrade.copy(currency = "USD")
+                "amount" -> validTrade.copy(receiptAmount = BigDecimal.ONE)
+                "funds" -> validTrade.copy(additionalStatus = "SELLER_NOT_RECEIVED")
+                "closed" -> validTrade.copy(status = "TRADE_CLOSED")
+                "race" -> {
+                    transactions.executeWithoutResult {
+                        requireNotNull(orders.lockById(orderId)).paymentRevision += 1
+                    }
+                    validTrade
+                }
+                else -> validTrade
+            }
+        }
+        val reason = "已核对原交易及退款编号"
+        if (outcome in setOf("verified", "legacy")) {
+            repeat(2) {
+                val restored = payments.restoreFulfillmentAfterRefundRejection(admin, taskId, reason)
+                assertEquals(OutboxEvent.Status.ACKNOWLEDGED, restored.status)
+                assertEquals(admin, restored.lastReplayedBy)
+                assertNotNull(restored.lastReplayedAt)
+            }
+            val updated = orders.findById(orderId).orElseThrow()
+            assertEquals(OrderStatus.PAID, updated.status)
+            assertEquals(OrderPaymentStatus.PAID, updated.paymentStatus)
+            assertFalse(updated.hasAlipayShipmentFundingHold())
+            assertEquals(attempt, updated.refundAttemptKey)
+            assertEquals("FAILED", payments.queryRefund(updated).providerRefundStatus)
+            val audit = audits.findByTaskIdOrderByReplayedAtDescIdDesc(taskId, PageRequest.of(0, 10)).content.single()
+            assertEquals(admin, audit.operatorId)
+            assertEquals(reason, audit.reason)
+            assertEquals(reason, PaymentTaskScope.alipayRejection(outbox.findById(taskId).orElseThrow())?.resolutionReason)
+        } else {
+            if (outcome == "network") {
+                assertFailsWith<AlipayGatewayException> { payments.restoreFulfillmentAfterRefundRejection(admin, taskId, reason) }
+            } else {
+                assertFailsWith<OrderStatusException> { payments.restoreFulfillmentAfterRefundRejection(admin, taskId, reason) }
+            }
+            assertTrue(orders.findById(orderId).orElseThrow().hasAlipayShipmentFundingHold())
+            assertEquals(OrderPaymentStatus.REFUND_FAILED, orders.findById(orderId).orElseThrow().paymentStatus)
+            assertTrue(audits.findByTaskIdOrderByReplayedAtDescIdDesc(taskId, PageRequest.of(0, 10)).isEmpty)
+        }
+        assertEquals(5, variants.findById(variant).orElseThrow().warehouseVolume)
+        assertEquals(0L, variants.findById(variant).orElseThrow().salesVolume)
+        verify(gateway).refund(order.orderNo, attempt, order.totalAmount, tradeNo)
     }
 
     @Test
@@ -847,6 +980,11 @@ class AlipayOrderPaymentIntegrationTest @Autowired constructor(
         assertEquals(OrderPaymentStatus.REFUNDED, confirmed.paymentStatus)
         assertEquals(order.totalAmount, confirmed.refundedAmount)
         assertEquals(1, outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", orderId, "REFUND_CONFIRMED").size)
+        val task = outbox.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+            "ORDER", orderId, PaymentTaskScope.ALIPAY_REFUND_REJECTED,
+        )!!
+        assertEquals(OutboxEvent.Status.ACKNOWLEDGED, task.status)
+        assertEquals(PaymentTaskScope.ALIPAY_REFUND_LATER_CONFIRMED, task.lastErrorCode)
         verify(gateway).refund(order.orderNo, attempt, order.totalAmount, tradeNo(order))
     }
 

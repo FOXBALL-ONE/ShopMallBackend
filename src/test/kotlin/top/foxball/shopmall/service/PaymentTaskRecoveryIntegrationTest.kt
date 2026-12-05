@@ -4,6 +4,7 @@ import jakarta.persistence.EntityManager
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import org.mockito.Mockito.mock
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest
 import org.springframework.boot.test.context.TestConfiguration
@@ -38,6 +39,7 @@ import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.PaymentTaskReplayAuditRepository
 import top.foxball.shopmall.repository.UserRepository
 import top.foxball.shopmall.service.impl.PaymentTaskServiceImpl
+import top.foxball.shopmall.service.impl.AlipayOrderPaymentService
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.time.Clock
 import java.time.Instant
@@ -481,7 +483,9 @@ class PaymentTaskAuthorizationIntegrationTest @Autowired constructor(
                 status = OutboxEvent.Status.NEEDS_REPLAY, attempts = 5, lastErrorCode = OutboxMailReview.PREPARATION_ERROR,
             ),
         ).id)
-        val mvc = MockMvcBuilders.standaloneSetup(AdminPaymentTaskController(service, ResponseBuilder(), Clock.systemUTC()))
+        val mvc = MockMvcBuilders.standaloneSetup(
+            AdminPaymentTaskController(service, ResponseBuilder(), Clock.systemUTC(), mock(AlipayOrderPaymentService::class.java)),
+        )
             .setControllerAdvice(GlobalExceptionHandler())
             .setCustomArgumentResolvers(AuthenticationPrincipalArgumentResolver())
             .build()

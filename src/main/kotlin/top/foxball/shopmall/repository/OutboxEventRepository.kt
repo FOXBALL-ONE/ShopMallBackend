@@ -10,6 +10,7 @@ import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
 import top.foxball.shopmall.entity.jdbc.OutboxEvent
 import top.foxball.shopmall.service.OutboxMailReview
+import top.foxball.shopmall.service.PaymentSettlementEvidence
 import java.time.Instant
 
 internal const val PAYMENT_TASK_QUERY_SCOPE = "((e.aggregateType = 'ORDER' and e.eventType in :orderEventTypes) " +
@@ -171,7 +172,10 @@ interface OutboxEventRepository : JpaRepository<OutboxEvent, Long> {
         """
         delete from OutboxEvent e
         where e.status = :status
-          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'REFUND_CONFIRMED', 'REFUND_REQUESTED_NOTICE', 'STOCK_ADJUSTMENT_COMMITTED', 'ORDER_STOCK_MOVEMENT')
+          and e.eventType not in ('PAYMENT_DISPUTE', 'PAYMENT_INVENTORY_REVIEW', 'ALIPAY_REFUND_REJECTED',
+              '${PaymentSettlementEvidence.RECEIPT}', '${PaymentSettlementEvidence.UNDATED_RECEIPT}',
+              '${PaymentSettlementEvidence.REFUND_REVERSAL}',
+              'REFUND_CONFIRMED', 'REFUND_REQUESTED_NOTICE', 'STOCK_ADJUSTMENT_COMMITTED', 'ORDER_STOCK_MOVEMENT')
           and not (e.aggregateType = 'SUPPORT_TICKET' and e.eventType = 'SUPPORT_TICKET_REQUEST_COMMITTED')
           and (e.lastErrorCode is null or e.lastErrorCode <> '${OutboxMailReview.CLOSED_ERROR}')
           and e.acknowledgedAt is not null and e.acknowledgedAt < :before

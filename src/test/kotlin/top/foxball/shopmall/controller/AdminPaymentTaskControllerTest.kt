@@ -28,8 +28,10 @@ import top.foxball.shopmall.handler.GlobalExceptionHandler
 import top.foxball.shopmall.service.MailReviewOutcome
 import top.foxball.shopmall.service.OutboxMailReview
 import top.foxball.shopmall.service.PaymentInventoryReview
+import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.PaymentTaskService
 import top.foxball.shopmall.service.PaymentTaskSummary
+import top.foxball.shopmall.service.impl.AlipayOrderPaymentService
 import top.foxball.shopmall.shared.ResponseBuilder
 import java.time.Clock
 import java.time.Instant
@@ -38,12 +40,13 @@ import java.time.ZoneId
 
 class AdminPaymentTaskControllerTest {
     private val service = mock(PaymentTaskService::class.java)
+    private val alipay = mock(AlipayOrderPaymentService::class.java)
     private val clock = Clock.fixed(Instant.parse("2026-11-21T08:09:10Z"), ZoneId.of("Asia/Shanghai"))
     private lateinit var mvc: MockMvc
 
     @BeforeEach
     fun setup() {
-        mvc = MockMvcBuilders.standaloneSetup(AdminPaymentTaskController(service, ResponseBuilder(), clock))
+        mvc = MockMvcBuilders.standaloneSetup(AdminPaymentTaskController(service, ResponseBuilder(), clock, alipay))
             .setControllerAdvice(GlobalExceptionHandler())
             .setCustomArgumentResolvers(AuthenticationPrincipalArgumentResolver())
             .build()
@@ -53,6 +56,32 @@ class AdminPaymentTaskControllerTest {
     @AfterEach
     fun cleanup() {
         SecurityContextHolder.clearContext()
+    }
+
+    @Test
+    fun `Alipay refusal exposes the original channel reason and records a separate disposition`() {
+        val event = OutboxEvent(
+            id = 17, aggregateType = "ORDER", aggregateId = 33,
+            eventType = PaymentTaskScope.ALIPAY_REFUND_REJECTED, status = OutboxEvent.Status.NEEDS_REPLAY,
+            lastErrorCode = "ALIPAY_REFUND_NOT_ALLOWED",
+            payload = """{"refundAttemptKey":"attempt-33","channelCode":"ACQ.TRADE_NOT_ALLOW_REFUND","errorCode":"ALIPAY_REFUND_NOT_ALLOWED"}""",
+        )
+        `when`(service.list(99, 0, 20, null)).thenReturn(PageImpl(listOf(event)))
+        mvc.perform(get("/admin/api/payment-tasks"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.items[0].alipay_refund_rejection.refund_attempt_key").value("attempt-33"))
+            .andExpect(jsonPath("$.data.items[0].alipay_refund_rejection.channel_code").value("ACQ.TRADE_NOT_ALLOW_REFUND"))
+            .andExpect(jsonPath("$.data.items[0].alipay_refund_rejection.can_restore_fulfillment").value(true))
+
+        val reviewedAt = LocalDateTime.now(clock)
+        `when`(alipay.restoreFulfillmentAfterRefundRejection(99, 17, "已核对原实收")).thenReturn(
+            OutboxEvent(id = 17, status = OutboxEvent.Status.ACKNOWLEDGED, lastReplayedAt = reviewedAt, lastReplayedBy = 99),
+        )
+        mvc.perform(post("/admin/api/payment-tasks/17/restore-alipay-fulfillment").param("reason", "已核对原实收"))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.data.status").value("ACKNOWLEDGED"))
+            .andExpect(jsonPath("$.data.resolved_by").value(99))
+            .andExpect(jsonPath("$.data.resolved_at").value("2026-11-21T16:09:10"))
     }
 
     @Test

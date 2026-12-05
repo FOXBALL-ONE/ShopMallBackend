@@ -150,7 +150,7 @@ onMounted(() => operate(() => history()))
           <textarea v-model="statement" :placeholder="header" rows="5" maxlength="1000000" />
         </label>
         <small>表头须为 <code>{{ header }}</code>。无交易的账日只填表头。</small>
-        <small>每行按表头顺序填写。收款用 PAYMENT、退款用 REFUND。payment_ref 填 {{ provider === 'stripe' ? 'PaymentIntent ID' : '支付宝交易号 trade_no' }}，退款行另填 {{ provider === 'stripe' ? '退款 ID' : '商户退款号 out_request_no' }}。编号限 1–128 位字母、数字、下划线或连字符。</small>
+        <small>每行按表头顺序填写 UTC 账日。收款用 PAYMENT（正数），退款用 REFUND（负数），渠道确认的退款冲正用 REVERSAL（正数）。payment_ref 填 {{ provider === 'stripe' ? 'PaymentIntent ID' : '支付宝交易号 trade_no' }}，退款和冲正行另填原{{ provider === 'stripe' ? '退款 ID' : '商户退款号 out_request_no' }}。编号限 1–128 位字母、数字、下划线或连字符。</small>
         <small>日期用 YYYY-MM-DD，币种用三位大写字母。金额以主币单位填写，最多两位小数。收款为正，退款为负，扣费为正，退费为负，净额为总额减手续费。手续费取自渠道账单。</small>
         <button type="button" @click="importStatement">生成日结结果</button>
       </fieldset>

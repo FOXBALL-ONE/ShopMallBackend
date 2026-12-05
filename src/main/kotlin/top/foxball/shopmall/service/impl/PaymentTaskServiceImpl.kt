@@ -48,7 +48,7 @@ class PaymentTaskServiceImpl(
             return repository.findPaymentTasks(PaymentTaskScope.orderEventTypes, statuses, pageable, orderId, taskId)
         }
 
-        val legacy = PaymentTaskScope.LEGACY_INVENTORY_ACK
+        val legacy = "(${PaymentTaskScope.LEGACY_INVENTORY_ACK} or ${PaymentTaskScope.LEGACY_ALIPAY_REJECTION_ACK})"
         // 管理端将只有投递确认的库存核查归入待人工处理，数据库中的投递状态继续保留。
         val statusFilter = if (status == OutboxEvent.Status.ACKNOWLEDGED) {
             "e.status in :statuses and not $legacy"
@@ -100,7 +100,11 @@ class PaymentTaskServiceImpl(
             "select count(e) from OutboxEvent e where ${PaymentTaskScope.LEGACY_INVENTORY_ACK}",
             Long::class.javaObjectType,
         ).singleResult
-        val needsReplay = (counts[OutboxEvent.Status.NEEDS_REPLAY] ?: 0) + legacyInventoryReviews
+        val legacyAlipayRejections = entityManager.createQuery(
+            "select count(e) from OutboxEvent e where ${PaymentTaskScope.LEGACY_ALIPAY_REJECTION_ACK}",
+            Long::class.javaObjectType,
+        ).singleResult
+        val needsReplay = (counts[OutboxEvent.Status.NEEDS_REPLAY] ?: 0) + legacyInventoryReviews + legacyAlipayRejections
         val dead = counts[OutboxEvent.Status.DEAD] ?: 0
         return PaymentTaskSummary(
             pending = counts[OutboxEvent.Status.PENDING] ?: 0,
@@ -119,6 +123,7 @@ class PaymentTaskServiceImpl(
         when (event.eventType) {
             PaymentInventoryReview.EVENT_TYPE -> throw BusinessException(HttpStatus.CONFLICT, "库存差异需核对后人工结案")
             PaymentTaskScope.DISPUTE_EVENT_TYPE -> throw BusinessException(HttpStatus.CONFLICT, "争议请在 Stripe 后台处理")
+            PaymentTaskScope.ALIPAY_REFUND_REJECTED -> throw BusinessException(HttpStatus.CONFLICT, "支付宝已明确拒绝退款，请走资金核查处置")
         }
         if (OutboxMailReview.isResolved(event)) {
             throw BusinessException(HttpStatus.CONFLICT, "邮件通知已人工结案")

@@ -1085,6 +1085,51 @@ test('legacy inventory review opens from the table and posts a closure form, the
   assert.equal(status.render(review).children.default(), '库存核查已结案')
 })
 
+test('Alipay rejection submits the funding check with its audit reason and preserves the draft on conflict', async t => {
+  const calls = []
+  let closed = false
+  const task = {
+    id: 73, event_type: 'ALIPAY_REFUND_REJECTED', status: 'NEEDS_REPLAY',
+    alipay_refund_rejection: {
+      refund_attempt_key: 'refund-73', channel_code: 'ACQ.TRADE_NOT_ALLOW_REFUND',
+      can_restore_fulfillment: true, resolution_reason: null,
+    },
+  }
+  const { exports } = load('composables/usePaymentTaskApi.ts', {
+    http: {
+      get: async path => path.endsWith('/summary') ? { failed: closed ? 0 : 1 }
+        : { items: closed ? [] : [task], total: closed ? 0 : 1, page: 0, size: 20 },
+      post: async (path, body) => {
+        calls.push([path, body.get('reason')])
+        if (calls.length === 1) throw new Error('订单资金状态已变化')
+        closed = true
+        return { id: 73, status: 'ACKNOWLEDGED', resolved_at: '2026-11-21T16:09:10', resolved_by: 99 }
+      },
+    },
+  })
+  const page = load('pages/payment-tasks/index.vue', {
+    api: exports.usePaymentTaskApi(),
+    expose: 'columns, loadTasks, tasks, canRetryTask, retryOpen, retryForm, retryError, submitRetry',
+  })
+  t.after(page.stop)
+  await page.loadTasks()
+  assert.equal(page.canRetryTask(task), false)
+  const action = page.columns.find(column => column.key === 'actions').render(page.tasks.value[0])
+  assert.equal(action.children.default(), '处理退款拒绝')
+  action.props.onClick()
+  page.retryForm.reason = '  已核对原交易和退款编号  '
+  await page.submitRetry()
+  assert.match(page.retryError.value, /订单资金状态已变化/)
+  assert.equal(page.retryOpen.value, true)
+  assert.match(page.retryForm.reason, /已核对原交易和退款编号/)
+  await page.submitRetry()
+  assert.equal(page.retryOpen.value, false)
+  assert.equal(page.tasks.value.length, 0)
+  assert.deepEqual(calls, Array.from({ length: 2 }, () => [
+    '/payment-tasks/73/restore-alipay-fulfillment', '已核对原交易和退款编号',
+  ]))
+})
+
 test('legacy refund without a snapshot can be closed with verified evidence and cannot be requeued', async t => {
   const calls = []
   const page = load('pages/payment-tasks/index.vue', {

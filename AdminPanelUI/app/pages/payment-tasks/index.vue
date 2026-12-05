@@ -42,12 +42,14 @@ function parseRouteId(value: unknown): string {
 const sourceOrderId = computed(() => parseRouteId(route.query.order_id))
 const sourceTaskId = computed(() => parseRouteId(route.query.task_id))
 const resolvingInventory = computed(() => retryTask.value?.event_type === 'PAYMENT_INVENTORY_REVIEW')
+const restoringAlipay = computed(() => retryTask.value?.alipay_refund_rejection?.can_restore_fulfillment === true)
 const reviewingMail = computed(() => retryTask.value?.mail_review ?? null)
 const reasonLimit = computed(() => reviewingMail.value ? 160 : 200)
 const reasonConstraint = computed(() => reviewingMail.value
   ? '必填，去除首尾空白后为 1–160 个字符，不能仅填写空格。'
   : '必填，去除首尾空白后为 1–200 个字符，不能仅填写空格。')
 const actionLabel = computed(() => {
+  if (restoringAlipay.value) return '核查并恢复履约'
   if (reviewingMail.value && mailOutcome.value === 'REQUEUE_CONFIRMED_NOT_SENT') return '确认重排'
   if (resolvingInventory.value || reviewingMail.value) return '确认结案'
   return '确认重试'
@@ -108,6 +110,7 @@ function errorMessage(error: unknown): string {
 function canRetryTask(task: PaymentTask): boolean {
   return !task.replay_block_reason && task.last_error_code !== CARRIER_CUSTODY_ERROR
     && task.event_type !== 'PAYMENT_INVENTORY_REVIEW' && task.event_type !== 'PAYMENT_DISPUTE'
+    && task.event_type !== 'ALIPAY_REFUND_REJECTED'
     && (task.status === 'NEEDS_REPLAY' || task.status === 'DEAD')
 }
 
@@ -119,12 +122,18 @@ function paymentTaskLabel(eventType: string): string {
     case 'SHIPMENT_DISPATCHED': return '发货邮件'
     case 'PAYMENT_INVENTORY_REVIEW': return '库存核查'
     case 'PAYMENT_DISPUTE': return 'Stripe 支付争议'
+    case 'ALIPAY_REFUND_REJECTED': return '支付宝退款拒绝'
     default: return eventType
   }
 }
 
 function canResolveTask(task: PaymentTask): boolean {
   return task.can_resolve_inventory_review === true
+}
+
+function canActOnTask(task: PaymentTask): boolean {
+  return canRetryTask(task) || canResolveTask(task) || !!task.mail_review
+    || task.alipay_refund_rejection?.can_restore_fulfillment === true
 }
 
 function inventoryReviewGuidance(task: PaymentTask): string {
@@ -224,7 +233,7 @@ async function openMailReviewHistory(taskId: number) {
 }
 
 function openRetry(task: PaymentTask) {
-  if ((!canRetryTask(task) && !canResolveTask(task) && !task.mail_review) || retryLoading.value) return
+  if (!canActOnTask(task) || retryLoading.value) return
   retryTask.value = task
   retryForm.reason = ''
   mailOutcome.value = null
@@ -237,7 +246,7 @@ function openRetry(task: PaymentTask) {
 async function submitRetry() {
   if (retryLoading.value) return
   const task = retryTask.value
-  if (!task || (!canRetryTask(task) && !canResolveTask(task) && !task.mail_review)) {
+  if (!task || !canActOnTask(task)) {
     retryError.value = '任务状态已变更，请刷新列表后核查'
     return
   }
@@ -264,6 +273,9 @@ async function submitRetry() {
       }
       const result = await api.reviewMail(task.id, outcome, task.mail_review.version, mailVerified.value, reason)
       message.success(result.status === 'PENDING' ? `邮件任务 #${result.id} 已重新排队` : `邮件任务 #${result.id} 已结案`)
+    } else if (restoringAlipay.value) {
+      const result = await api.restoreAlipayFulfillment(task.id, reason)
+      message.success(`支付宝退款拒绝任务 #${result.id} 已核查，订单已恢复履约`)
     } else if (resolvingInventory.value) {
       const result = await api.resolve(task.id, reason)
       Object.assign(task, {
@@ -314,6 +326,14 @@ const columns: DataTableColumns<PaymentTask> = [
     width: 420,
     render: row => {
       const inventory = row.inventory_review
+      const alipay = row.alipay_refund_rejection
+      if (alipay) {
+        return h('div', [
+          h('div', `商户退款号 ${alipay.refund_attempt_key} · ${alipay.channel_code}`),
+          alipay.resolution_reason && h('div', alipay.resolution_reason),
+          row.resolved_at && h('div', `处理时间 ${row.resolved_at} · 管理员 ID ${row.resolved_by ?? '—'}`),
+        ])
+      }
       if (row.event_type === 'PAYMENT_INVENTORY_REVIEW') {
         return h('div', [
           inventory ? h('div', `${inventoryOperationLabels[inventory.operation] ?? inventory.operation} × ${inventory.quantity} · SKU ID ${inventory.variant_id}`) : null,
@@ -361,6 +381,8 @@ const columns: DataTableColumns<PaymentTask> = [
         if (canResolveTask(row)) return '待库存核查'
         if (row.event_type === 'PAYMENT_INVENTORY_REVIEW' && row.resolved_at && row.resolved_by != null) return '库存核查已结案'
         if (row.mail_review_closed) return '邮件核查已结案'
+        if (row.alipay_refund_rejection?.can_restore_fulfillment) return '待核查支付宝退款'
+        if (row.event_type === 'ALIPAY_REFUND_REJECTED' && row.resolved_at) return '已核查并恢复履约'
         if (row.replay_block_reason) return '邮件通知需人工核对'
         if (row.event_type === 'PAYMENT_DISPUTE') {
           if (row.status === 'NEEDS_REPLAY') return '争议处理中 · 履约暂停'
@@ -385,7 +407,7 @@ const columns: DataTableColumns<PaymentTask> = [
       if (row.event_type === 'PAYMENT_DISPUTE') {
         return row.status === 'NEEDS_REPLAY' ? '前往 Stripe Dashboard 提交证据' : '在 Stripe Dashboard 查看'
       }
-      if (!canRetryTask(row) && !canResolveTask(row) && !row.mail_review) return '—'
+      if (!canActOnTask(row)) return '—'
       return h(
         NButton,
         {
@@ -395,7 +417,8 @@ const columns: DataTableColumns<PaymentTask> = [
           disabled: loading.value || retryLoading.value,
           onClick: () => openRetry(row),
         },
-        { default: () => row.mail_review ? '处理邮件核查' : canResolveTask(row) ? '处理库存核查' : '重试任务' },
+        { default: () => row.alipay_refund_rejection?.can_restore_fulfillment ? '处理退款拒绝'
+          : row.mail_review ? '处理邮件核查' : canResolveTask(row) ? '处理库存核查' : '重试任务' },
       )
     },
   },
@@ -536,7 +559,7 @@ watch([sourceOrderId, sourceTaskId], ([, taskId], [, previousTaskId]) => {
     <NModal
       v-model:show="retryOpen"
       preset="card"
-      :title="reviewingMail ? '处理邮件核查' : resolvingInventory ? '处理库存核查' : '重试支付任务'"
+      :title="restoringAlipay ? '处理支付宝退款拒绝' : reviewingMail ? '处理邮件核查' : resolvingInventory ? '处理库存核查' : '重试支付任务'"
       :style="{ width: 'min(520px, calc(100vw - 32px))' }"
       :mask-closable="!retryLoading"
       :closable="!retryLoading"
@@ -548,6 +571,9 @@ watch([sourceOrderId, sourceTaskId], ([, taskId], [, previousTaskId]) => {
         </NAlert>
         <NAlert v-else-if="resolvingInventory" type="warning" :bordered="false">
           {{ inventoryReviewGuidance(retryTask) }}
+        </NAlert>
+        <NAlert v-else-if="restoringAlipay" type="warning" :bordered="false">
+          后端会查询原退款号及实收。仅原已付款、库存仍保留且没有退款流水或其他资金冻结的订单可以恢复履约。
         </NAlert>
         <NAlert v-else type="warning" :bordered="false">
           重新安排任务 #{{ retryTask.id }}（{{ paymentTaskLabel(retryTask.event_type) }}）。
@@ -577,7 +603,7 @@ watch([sourceOrderId, sourceTaskId], ([, taskId], [, previousTaskId]) => {
               <NText depth="3" class="field-hint">请对照邮件服务的发件记录。退款通知还需核对渠道退款记录。</NText>
             </div>
           </NFormItem>
-          <NFormItem :label="reviewingMail ? '外部记录及处理依据' : resolvingInventory ? '库存处理说明' : '重试原因'" path="reason">
+          <NFormItem :label="restoringAlipay ? '资金核查依据' : reviewingMail ? '外部记录及处理依据' : resolvingInventory ? '库存处理说明' : '重试原因'" path="reason">
             <div class="field-stack">
               <NInput
                 v-model:value="retryForm.reason"
@@ -586,7 +612,7 @@ watch([sourceOrderId, sourceTaskId], ([, taskId], [, previousTaskId]) => {
                 show-count
                 :disabled="retryLoading"
                 :autosize="{ minRows: 3, maxRows: 6 }"
-                :placeholder="reviewingMail ? '填写邮件或渠道记录编号及核查结论' : resolvingInventory ? '填写核查结果及已完成的调整' : '填写已核查的问题及本次重试原因'"
+                :placeholder="restoringAlipay ? '填写支付宝交易编号及核查结论' : reviewingMail ? '填写邮件或渠道记录编号及核查结论' : resolvingInventory ? '填写核查结果及已完成的调整' : '填写已核查的问题及本次重试原因'"
               />
               <NText depth="3" class="field-hint">{{ reasonConstraint }}</NText>
               <NText v-if="!reviewingMail && retryTask && mailTaskTypes.has(retryTask.event_type)" depth="3" class="field-hint">
@@ -606,7 +632,7 @@ watch([sourceOrderId, sourceTaskId], ([, taskId], [, previousTaskId]) => {
         <NSpace justify="end">
           <NButton :disabled="retryLoading" @click="retryOpen = false">取消</NButton>
           <NButton type="warning" :loading="retryLoading"
-            :disabled="!retryTask || (reviewingMail ? !mailOutcome || !mailVerified : !canRetryTask(retryTask) && !canResolveTask(retryTask))"
+            :disabled="!retryTask || !canActOnTask(retryTask) || (!!reviewingMail && (!mailOutcome || !mailVerified))"
             @click="submitRetry">
             {{ actionLabel }}
           </NButton>

@@ -34,6 +34,12 @@ export const usePaymentTaskApi = () => {
     return post<PaymentTaskResolveResponse, FormData>(`/payment-tasks/${taskId}/resolve`, form, { payloadMode: 'json' })
   }
 
+  function restoreAlipayFulfillment(taskId: number, reason: string): Promise<PaymentTaskResolveResponse> {
+    const form = new FormData()
+    form.append('reason', reason)
+    return post<PaymentTaskResolveResponse, FormData>(`/payment-tasks/${taskId}/restore-alipay-fulfillment`, form, { payloadMode: 'json' })
+  }
+
   function reviewMail(
     taskId: number,
     outcome: MailReviewOutcome,
@@ -53,5 +59,5 @@ export const usePaymentTaskApi = () => {
     return get<PaymentTaskMailReviewHistory>(`/payment-tasks/${taskId}/mail-review-history`, { page })
   }
 
-  return { list, summary, retry, resolve, reviewMail, mailReviewHistory }
+  return { list, summary, retry, resolve, restoreAlipayFulfillment, reviewMail, mailReviewHistory }
 }

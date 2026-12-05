@@ -782,8 +782,8 @@ class OrderServiceImpl(
             return view(order)
         }
         val alipayRetry = alipay && order.paymentStatus == OrderPaymentStatus.REFUND_FAILED && order.refundAttemptKey != null
-        if (alipayRetry && order.alipayRefundWindowClosed()) {
-            throw OrderStatusException("支付宝退款窗口已关闭，请查询原退款单并人工处理")
+        if (alipayRetry && order.alipayRefundWasRejected()) {
+            throw OrderStatusException("支付宝已明确拒绝退款，请在支付任务中核查原退款单")
         }
         if (alipay && !alipayRetry && (order.hasUnverifiedAlipayRefundEvidence() || order.alipayNoticePendingAt != null)) {
             throw OrderStatusException("订单存在待核验的支付宝通知或退款记录，请先完成资金核查")
@@ -799,7 +799,7 @@ class OrderServiceImpl(
         // 调用方持有订单行锁。markRefunding 会先 flush 再 clear，必须在批量更新前保存本次退款快照。
         order.refundPreviousStatus = order.status
         if (!alipayRetry) order.refundPreviousPaymentStatus = order.paymentStatus
-        if (!alipay || order.refundAttemptKey == null) {
+        if (!alipayRetry) {
             order.refundAttemptKey = UUID.randomUUID().toString()
         }
         if (alipay) {

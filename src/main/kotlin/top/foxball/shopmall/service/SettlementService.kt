@@ -65,15 +65,15 @@ class SettlementService(
             number++
             if (number > 5001) throw ParamErrorException("单个账期最多导入 5000 行")
             val cells = row.split(',').map(String::trim)
-            if (cells.size != 8 || cells[0] != day.toString() || cells[1] !in setOf("PAYMENT", "REFUND") ||
-                !REFERENCE.matches(cells[2]) || (cells[1] == "REFUND" && !REFERENCE.matches(cells[3])) ||
+            if (cells.size != 8 || cells[0] != day.toString() || cells[1] !in setOf("PAYMENT", "REFUND", "REVERSAL") ||
+                !REFERENCE.matches(cells[2]) || (cells[1] != "PAYMENT" && !REFERENCE.matches(cells[3])) ||
                 (cells[1] == "PAYMENT" && cells[3].isNotEmpty()) || !CURRENCY.matches(cells[4]) ||
                 cells.drop(5).any { !MONEY.matches(it) }
             ) throw ParamErrorException("第 ${number} 行须符合所选账日、交易类型、编号、三位大写币种和最多两位小数的金额格式")
             val key = Key(cells[1], cells[2], cells[3])
             val entry = Channel(cells[4], cells[5].toBigDecimal().setScale(2), cells[6].toBigDecimal().setScale(2), cells[7].toBigDecimal().setScale(2))
             if (entry.gross.signum() != (if (key.kind == "REFUND") -1 else 1)) {
-                throw ParamErrorException("第 ${number} 行收款总额须为正数，退款总额须为负数")
+                throw ParamErrorException("第 ${number} 行收款和退款冲正总额须为正数，退款总额须为负数")
             }
             val previous = channel.putIfAbsent(key, entry)
             if (previous != null && previous != entry) throw ParamErrorException("第 ${number} 行的交易编号重复且金额或币种不同")
@@ -87,13 +87,42 @@ class SettlementService(
                 val end = day.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC)
                 val local = mutableMapOf<Key, Local>()
                 val paid = em.createQuery(
-                    "from OrderEntity o where coalesce(o.paymentProvider,'stripe') = :provider and o.paidAt >= :start and o.paidAt < :end",
+                    "from OrderEntity o where coalesce(o.paymentProvider,'stripe') = :provider and o.paidAt >= :start and o.paidAt < :end " +
+                        "and not exists (select 1 from OutboxEvent e where e.aggregateType='ORDER' and e.aggregateId=o.id " +
+                        "and e.eventType in ('${PaymentSettlementEvidence.RECEIPT}', '${PaymentSettlementEvidence.UNDATED_RECEIPT}'))",
                     OrderEntity::class.java,
                 ).setParameter("provider", provider).setParameter("start", start).setParameter("end", end).resultList
                 for (order in paid) {
                     val ref = if (provider == "stripe") order.paymentIntentId else order.alipayTradeNo
                     local[Key("PAYMENT", ref ?: "@order-${order.id}", "")] =
                         Local(order.orderNo, order.currency, order.totalAmount, ref == null)
+                }
+                val evidence = em.createQuery(
+                    "select e,o from OutboxEvent e join OrderEntity o on e.aggregateId=o.id " +
+                        "where e.aggregateType='ORDER' and e.eventType in :types and " +
+                        "coalesce(o.paymentProvider,'stripe')=:provider and e.acknowledgedAt>=:start and e.acknowledgedAt<:end " +
+                        "and (e.eventType<>'${PaymentSettlementEvidence.UNDATED_RECEIPT}' or not exists " +
+                        "(select 1 from OutboxEvent dated where dated.aggregateType='ORDER' and dated.aggregateId=o.id " +
+                        "and dated.eventType='${PaymentSettlementEvidence.RECEIPT}'))",
+                    Array<Any>::class.java,
+                ).setParameter("types", listOf(
+                    PaymentSettlementEvidence.RECEIPT, PaymentSettlementEvidence.UNDATED_RECEIPT, PaymentSettlementEvidence.REFUND_REVERSAL,
+                ))
+                    .setParameter("provider", provider).setParameter("start", start).setParameter("end", end).resultList
+                for ((eventValue, orderValue) in evidence) {
+                    val event = eventValue as OutboxEvent
+                    val order = orderValue as OrderEntity
+                    val entry = PaymentSettlementEvidence.decode(event)
+                    val undated = event.eventType == PaymentSettlementEvidence.UNDATED_RECEIPT
+                    val kind = if (event.eventType == PaymentSettlementEvidence.REFUND_REVERSAL) "REVERSAL" else "PAYMENT"
+                    val paymentRef = entry?.paymentRef ?: "@event-${event.id}"
+                    val key = Key(kind, if (undated) "@observed-${order.id}" else paymentRef, entry?.refundRef.orEmpty())
+                    val record = Local(
+                        order.orderNo, entry?.amount?.currency ?: order.currency,
+                        entry?.amount?.value?.takeUnless { undated }, entry == null || undated,
+                    )
+                    val previous = local.putIfAbsent(key, record)
+                    if (previous != null && previous != record) local[key] = record.copy(gross = null, uncertain = true)
                 }
 
                 // 退款以本地确认流水入账时间归期，外盒的后续投递、重放时间不参与归期。
@@ -125,9 +154,15 @@ class SettlementService(
                     .setParameter("fallbackStart", start).setParameter("fallbackEnd", end).resultList
                 for (order in legacy) {
                     val id = requireNotNull(order.id)
+                    val reversed = if (provider == "stripe") {
+                        outbox.findAllByAggregateTypeAndAggregateIdAndEventType("ORDER", id, PaymentSettlementEvidence.REFUND_REVERSAL)
+                            .mapNotNull(PaymentSettlementEvidence::decode)
+                            .map { it.paymentRef to it.refundRef }.toSet()
+                    } else emptySet()
                     val known = outbox.findRefundConfirmationPayloads(id).mapNotNull {
                         runCatching { PaymentRefundNoticeCodec.decodeForDelivery(it, id, "REFUND_CONFIRMED").refund }.getOrNull()
-                    }.filter { it.amount.currency == order.currency }.distinctBy { it.providerRefundId }.sumOf { it.amount.value }
+                    }.filter { it.amount.currency == order.currency && (it.providerPaymentId to it.providerRefundId) !in reversed }
+                        .distinctBy { it.providerRefundId }.sumOf { it.amount.value }
                     if (known < order.refundedAmount) {
                         local[Key("REFUND", "@order-$id", "@balance")] =
                             Local(order.orderNo, order.currency, (known - order.refundedAmount).takeIf { order.refundedAt != null }, true)
@@ -144,13 +179,14 @@ class SettlementService(
                 batchId = id
                 if (em.find(SettlementBatch::class.java, id) != null) return@execute id
                 val totals = (local.values.map { it.currency } + channel.values.map { it.currency }).toSortedSet().map { currency ->
-                    val book = local.values.filter { it.currency == currency }.mapNotNull { it.gross }
-                    val bill = channel.values.filter { it.currency == currency }
-                    SettlementTotals(currency, book.filter { it.signum() > 0 }.sumOf { it },
-                        book.filter { it.signum() < 0 }.sumOf { -it },
-                        bill.filter { it.gross.signum() > 0 }.sumOf { it.gross },
-                        bill.filter { it.gross.signum() < 0 }.sumOf { -it.gross },
-                        bill.sumOf { it.fee }, bill.sumOf { it.net })
+                    val book = local.filterValues { it.currency == currency }
+                    val bill = channel.filterValues { it.currency == currency }
+                    SettlementTotals(currency,
+                        book.filterKeys { it.kind == "PAYMENT" }.values.mapNotNull { it.gross }.sumOf { it },
+                        book.filterKeys { it.kind != "PAYMENT" }.values.mapNotNull { it.gross }.sumOf { -it },
+                        bill.filterKeys { it.kind == "PAYMENT" }.values.sumOf { it.gross },
+                        bill.filterKeys { it.kind != "PAYMENT" }.values.sumOf { -it.gross },
+                        bill.values.sumOf { it.fee }, bill.values.sumOf { it.net })
                 }
                 val batch = SettlementBatch(id, provider, day, adminId, LocalDateTime.now(clock), keys.size,
                     differenceCount = 0, currencyTotals = mapper.writeValueAsString(totals))

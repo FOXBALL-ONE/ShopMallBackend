@@ -34,6 +34,14 @@ export interface PaymentDispute {
   respond_by: string | null
 }
 
+export interface AlipayRefundRejection {
+  refund_attempt_key: string
+  channel_code: string
+  error_code: string
+  can_restore_fulfillment: boolean
+  resolution_reason: string | null
+}
+
 export interface PaymentTask {
   id: number
   aggregate_type: string
@@ -55,6 +63,7 @@ export interface PaymentTask {
   replay_block_reason: string | null
   mail_review?: PaymentTaskMailReview | null
   mail_review_closed?: boolean
+  alipay_refund_rejection?: AlipayRefundRejection | null
 }
 
 export interface PaymentTaskQuery {

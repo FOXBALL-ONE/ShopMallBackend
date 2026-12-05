@@ -39,6 +39,9 @@ data class AlipayTrade(
     val paidAt: LocalDateTime?,
     val currency: String = "CNY",
     val fundsReported: Boolean = false,
+    val receiptAmount: BigDecimal? = null,
+    val additionalStatus: String? = null,
+    val refundAmountReported: BigDecimal? = null,
 ) {
     val hasPaymentEvidence: Boolean
         get() = paidAt != null || fundsReported
@@ -132,31 +135,33 @@ class AlipayGateway internal constructor(
         if (status !in TRADE_STATUSES) throw AlipayGatewayException("Unrecognized Alipay trade status")
         val paidAt = if (result.has("send_pay_date")) {
             try {
-                LocalDateTime.parse(result.requiredText("send_pay_date"), ALIPAY_DATETIME)
-                    .atZone(ALIPAY_ZONE).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()
+                parseAlipayPaymentTime(result.requiredText("send_pay_date"))
             } catch (_: java.time.DateTimeException) {
                 throw AlipayGatewayException("Invalid Alipay payment time")
             }
         } else {
             null
         }
-        val reportedAmounts = PAYMENT_AMOUNT_FIELDS.mapNotNull { field ->
+        val reportedAmounts = (PAYMENT_AMOUNT_FIELDS + "refund_fee").mapNotNull { field ->
             val value = result.get(field)?.takeUnless(JsonNode::isNull) ?: return@mapNotNull null
             if (!value.isString && !value.isNumber) throw AlipayGatewayException("Invalid Alipay $field")
             val amount = if (value.isString) value.asString() else value.toString()
             if (!AMOUNT.matches(amount)) throw AlipayGatewayException("Invalid Alipay $field")
-            amount.toBigDecimal()
-        }
+            field to amount.toBigDecimal()
+        }.toMap()
         val fundBills = result.get("fund_bill_list")?.takeUnless(JsonNode::isNull)
         if (fundBills != null && !fundBills.isArray) throw AlipayGatewayException("Invalid Alipay fund_bill_list")
-        val fundsReported = reportedAmounts.any { it.signum() > 0 } || (fundBills != null && !fundBills.isEmpty) ||
-            result.optionalText("additional_status") == "SELLER_NOT_RECEIVED"
+        val additionalStatus = result.optionalText("additional_status")
+        val fundsReported = reportedAmounts.values.any { it.signum() > 0 } || (fundBills != null && !fundBills.isEmpty) ||
+            additionalStatus == "SELLER_NOT_RECEIVED"
         if (status == "WAIT_BUYER_PAY" && (paidAt != null || fundsReported)) {
             throw AlipayGatewayException("Alipay returned payment evidence for a trade awaiting payment")
         }
         return AlipayTrade(
             orderNo, result.requiredText("trade_no"), status, result.positiveAmount("total_amount"), paidAt,
             fundsReported = fundsReported,
+            receiptAmount = reportedAmounts["receipt_amount"], additionalStatus = additionalStatus,
+            refundAmountReported = reportedAmounts["refund_fee"],
         )
     }
 
@@ -216,7 +221,9 @@ class AlipayGateway internal constructor(
         result.requireDomesticCurrencies("currency", "refund_currency")
     }
 
-    fun queryRefund(orderNo: String, refundNo: String, expectedTradeNo: String? = null): AlipayRefundQuery? {
+    fun queryRefund(
+        orderNo: String, refundNo: String, expectedTradeNo: String? = null, requireExistingTrade: Boolean = false,
+    ): AlipayRefundQuery? {
         require(ORDER_NO.matches(orderNo)) { "Invalid Alipay merchant order number" }
         require(REFUND_NO.matches(refundNo)) { "Invalid Alipay merchant refund number" }
         val result = execute(AlipayTradeFastpayRefundQueryRequest().apply {
@@ -231,6 +238,10 @@ class AlipayGateway internal constructor(
             result.requireMatchingRefund(refundNo, required = false)
             if (result.has("trade_no")) result.requireMatchingTrade(expectedTradeNo)
             result.requireDomesticCurrencies("currency", "refund_currency", "trans_currency")
+            if (requireExistingTrade && (result.isBusinessError("ACQ.TRADE_NOT_EXIST") ||
+                    result.has("refund_amount") || result.has("refund_status"))) {
+                throw AlipayGatewayException("Alipay returned conflicting refund information")
+            }
             return null
         }
         result.requireSuccess()
@@ -349,12 +360,17 @@ class AlipayGateway internal constructor(
         val MAX_AMOUNT = BigDecimal("100000000.00")
         val PAYMENT_AMOUNT_FIELDS = listOf("receipt_amount", "buyer_pay_amount", "point_amount")
         val TRADE_STATUSES = setOf("WAIT_BUYER_PAY", "TRADE_CLOSED", "TRADE_SUCCESS", "TRADE_FINISHED")
-        val ALIPAY_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
-        val ALIPAY_DATETIME: DateTimeFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
-            .withResolverStyle(ResolverStyle.STRICT)
         val RESPONSE_JSON: JsonMapper = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .build()
     }
 }
+
+private val ALIPAY_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val ALIPAY_DATETIME: DateTimeFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
+    .withResolverStyle(ResolverStyle.STRICT)
+
+internal fun parseAlipayPaymentTime(value: String): LocalDateTime =
+    LocalDateTime.parse(value, ALIPAY_DATETIME).atZone(ALIPAY_ZONE)
+        .withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()

@@ -213,11 +213,14 @@ class StripeService(
     fun retrieveCheckoutSession(sessionId: String): StripeCheckoutSession =
         stripeCall { stripeClient.v1().checkout().sessions().retrieve(sessionId) }.toCheckoutSession()
 
-    internal fun checkoutCompletedAt(session: StripeCheckoutSession, completedEventId: String?): Instant? = stripeCall {
+    internal fun checkoutCompletedAt(
+        session: StripeCheckoutSession, completedEventId: String?, paidOnly: Boolean = false,
+    ): Instant? = stripeCall {
         if (completedEventId != null) {
             val event = stripeClient.v1().events().retrieve(completedEventId)
             check(event.id == completedEventId) { "Checkout completion event id mismatch" }
-            return@stripeCall checkNotNull(event.checkoutCompletionTime(session.id)) { "Checkout completion event mismatch" }
+            val time = event.checkoutCompletionTime(session.id, paidOnly)
+            return@stripeCall if (paidOnly) time else checkNotNull(time) { "Checkout completion event mismatch" }
         }
         val created = session.createdAt ?: return@stripeCall null
         stripeClient.v1().events().list(
@@ -226,7 +229,7 @@ class StripeService(
                 .setCreated(EventListParams.Created.builder().setGte(created.epochSecond).build())
                 .setLimit(100L)
                 .build(),
-        ).autoPagingIterable().firstNotNullOfOrNull { it.checkoutCompletionTime(session.id) }
+        ).autoPagingIterable().firstNotNullOfOrNull { it.checkoutCompletionTime(session.id, paidOnly) }
     }
 
     /** 仅使仍处于 open 状态的 Checkout 会话失效，已完成或已过期的会话保持原状态。 */
@@ -265,12 +268,15 @@ class StripeService(
         createdAt = created?.let(Instant::ofEpochSecond),
     )
 
-    private fun Event.checkoutCompletionTime(sessionId: String): Instant? {
-        if (type != "checkout.session.completed" || data == null) return null
+    private fun Event.checkoutCompletionTime(sessionId: String, paidOnly: Boolean): Instant? {
+        if ((type != "checkout.session.completed" && !(paidOnly && type == "checkout.session.async_payment_succeeded")) ||
+            data == null
+        ) return null
         val session = mapper.readTree(dataObjectDeserializer.rawJson)
         if (session.path("object").asString(null) != "checkout.session" ||
             session.path("id").asString(null) != sessionId ||
-            session.path("status").asString(null) != "complete"
+            session.path("status").asString(null) != "complete" ||
+            (paidOnly && session.path("payment_status").asString(null) != "paid")
         ) return null
         return created?.let(Instant::ofEpochSecond)
     }

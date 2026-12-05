@@ -13,16 +13,20 @@ import top.foxball.shopmall.entity.jdbc.AlipayWebhookEvent
 import top.foxball.shopmall.entity.jdbc.OrderEntity
 import top.foxball.shopmall.entity.jdbc.OrderPaymentStatus
 import top.foxball.shopmall.entity.jdbc.OrderStatus
+import top.foxball.shopmall.entity.jdbc.OutboxEvent
+import top.foxball.shopmall.entity.jdbc.PaymentTaskReplayAudit
 import top.foxball.shopmall.entity.jdbc.effectivePaymentProvider
 import top.foxball.shopmall.handler.ForbiddenException
 import top.foxball.shopmall.handler.OrderNotFoundException
 import top.foxball.shopmall.handler.OrderStatusException
 import top.foxball.shopmall.handler.ParamErrorException
+import top.foxball.shopmall.handler.ResourceNotFoundException
 import top.foxball.shopmall.repository.AlipayRefundAssociationRepository
 import top.foxball.shopmall.repository.AlipayWebhookEventRepository
 import top.foxball.shopmall.repository.OrderItemRepository
 import top.foxball.shopmall.repository.OutboxEventRepository
 import top.foxball.shopmall.repository.OrderRepository
+import top.foxball.shopmall.repository.PaymentTaskReplayAuditRepository
 import top.foxball.shopmall.service.AdminAccessService
 import top.foxball.shopmall.service.AdminOrderPaymentQuerySource
 import top.foxball.shopmall.service.AdminOrderPaymentView
@@ -31,8 +35,11 @@ import top.foxball.shopmall.service.OrderCheckoutView
 import top.foxball.shopmall.service.OrderRefundDetailView
 import top.foxball.shopmall.service.OrderRefundStatusView
 import top.foxball.shopmall.service.PaymentInventoryOperation
+import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.PaymentRefundNotice
 import top.foxball.shopmall.service.PaymentRefundNoticeCodec
+import top.foxball.shopmall.service.PaymentSettlementEvidence
+import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.payMent.PaymentAmount
 import top.foxball.shopmall.service.payMent.PaymentProviderId
 import top.foxball.shopmall.service.payMent.PaymentRefund
@@ -44,6 +51,7 @@ import top.foxball.shopmall.service.payMent.alipay.AlipayProperties
 import top.foxball.shopmall.service.payMent.alipay.AlipayRefundQuery
 import top.foxball.shopmall.service.payMent.alipay.AlipayRefundRejectedException
 import top.foxball.shopmall.service.payMent.alipay.AlipayTrade
+import top.foxball.shopmall.service.payMent.alipay.parseAlipayPaymentTime
 import java.math.BigDecimal
 import java.security.MessageDigest
 import java.time.Clock
@@ -60,6 +68,7 @@ class AlipayOrderPaymentService(
     private val items: OrderItemRepository,
     private val notices: AlipayWebhookEventRepository,
     private val outbox: OutboxEventRepository,
+    private val taskAudit: PaymentTaskReplayAuditRepository,
     private val refundAssociations: AlipayRefundAssociationRepository,
     private val inventory: PaymentInventoryService,
     private val events: DomainEventPublisher,
@@ -207,7 +216,14 @@ class AlipayOrderPaymentService(
                 associateRefund(orderId, tradeNo, refundNo)
             }
             if (direct) {
-                applyCollected(order, tradeNo, tradeStatus)
+                val capturedAt = fields["gmt_payment"]?.let {
+                    try {
+                        parseAlipayPaymentTime(it)
+                    } catch (_: java.time.DateTimeException) {
+                        null
+                    }
+                }
+                applyCollected(order, tradeNo, tradeStatus, capturedAt)
             } else if (order.paymentStatus != OrderPaymentStatus.REFUNDED &&
                 (tradeStatus != WAIT_BUYER_PAY || refundNotice)
             ) {
@@ -472,6 +488,88 @@ class AlipayOrderPaymentService(
         })
     }
 
+    fun restoreFulfillmentAfterRefundRejection(adminId: Long, taskId: Long, reason: String): OutboxEvent {
+        adminAccess.requireAdmin(adminId)
+        val note = reason.trim()
+        if (note.length !in 1..200) throw ParamErrorException("核查说明须为 1 至 200 个字符且不能全为空白")
+        val task = outbox.findById(taskId).orElse(null) ?: throw ResourceNotFoundException("支付宝退款拒绝任务不存在")
+        val rejection = PaymentTaskScope.alipayRejection(task)
+            ?: throw ResourceNotFoundException("支付宝退款拒绝任务不存在")
+        if (task.lastErrorCode == PaymentTaskScope.ALIPAY_REFUND_RESTORED &&
+            task.lastReplayedBy == adminId && rejection.resolutionReason == note
+        ) return task
+        val candidate = orders.findById(task.aggregateId).orElseThrow { OrderNotFoundException() }
+        requireRestorableFulfillment(candidate, task, rejection)
+        val tradeNo = requireNotNull(candidate.alipayTradeNo)
+        val gateway = gateway()
+        if (gateway.queryRefund(candidate.orderNo, rejection.refundAttemptKey, tradeNo, requireExistingTrade = true) != null) {
+            throw OrderStatusException("原支付宝退款仍有渠道记录，请继续核查")
+        }
+        val trade = gateway.query(candidate.orderNo)
+        if (trade == null || !tradeMatches(candidate, trade) || trade.status !in PAID_STATES ||
+            trade.receiptAmount?.compareTo(candidate.totalAmount) != 0 || trade.additionalStatus != null ||
+            (trade.refundAmountReported?.signum() ?: 0) != 0
+        ) throw OrderStatusException("支付宝未确认原实收金额、币种及可用资金，请继续核查")
+
+        return requireNotNull(transactions.execute {
+            adminAccess.requireAdminForUpdate(adminId)
+            val order = orders.lockById(task.aggregateId) ?: throw OrderNotFoundException()
+            val current = outbox.lockById(taskId) ?: throw ResourceNotFoundException("支付宝退款拒绝任务不存在")
+            val currentRejection = PaymentTaskScope.alipayRejection(current)
+            if (current.lastErrorCode == PaymentTaskScope.ALIPAY_REFUND_RESTORED &&
+                current.lastReplayedBy == adminId && currentRejection?.resolutionReason == note
+            ) return@execute current
+            if (currentRejection != rejection || order.paymentRevision != candidate.paymentRevision ||
+                !tradeMatches(order, trade)
+            ) throw OrderStatusException("订单资金状态已变化，请刷新后重新核查")
+            requireRestorableFulfillment(order, current, rejection)
+
+            val actedAt = now()
+            taskAudit.save(PaymentTaskReplayAudit(
+                taskId = taskId, operatorId = adminId, reason = note,
+                previousStatus = current.status, previousAttempts = current.attempts, replayedAt = actedAt,
+            ))
+            current.payload = messageMapper.writeValueAsString(mapOf(
+                "refundAttemptKey" to rejection.refundAttemptKey, "channelCode" to rejection.channelCode,
+                "errorCode" to rejection.errorCode, "resolutionReason" to note,
+                "tradeNo" to trade.tradeNo, "receiptAmount" to trade.receiptAmount,
+                "currency" to trade.currency, "tradeStatus" to trade.status,
+            ))
+            current.lastReplayedBy = adminId
+            current.lastReplayedAt = actedAt
+            current.status = OutboxEvent.Status.ACKNOWLEDGED
+            current.acknowledgedAt = actedAt.toInstant(ZoneOffset.UTC)
+            current.nextAttemptAt = null
+            current.lastErrorCode = PaymentTaskScope.ALIPAY_REFUND_RESTORED
+            order.paymentStatus = OrderPaymentStatus.PAID
+            finish(order)
+            current
+        })
+    }
+
+    private fun requireRestorableFulfillment(
+        order: OrderEntity, task: OutboxEvent, rejection: PaymentTaskScope.AlipayRejection,
+    ) {
+        requireMerchant(order)
+        val id = requireNotNull(order.id)
+        if (!PaymentTaskScope.isOpenAlipayRejection(task) ||
+            order.paymentStatus != OrderPaymentStatus.REFUND_FAILED ||
+            order.paymentReconcileError !in REFUND_REJECTION_ERRORS || order.paymentReconcileError != rejection.errorCode ||
+            order.refundAttemptKey != rejection.refundAttemptKey ||
+            order.status !in setOf(OrderStatus.PAID, OrderStatus.SHIPPED) || order.refundPreviousStatus != order.status ||
+            order.refundPreviousPaymentStatus != OrderPaymentStatus.PAID || order.cancelledAt != null ||
+            order.paidAt == null || order.refundRequestedAt == null || order.alipayTradeNo == null ||
+            order.paymentCancellationPending || order.alipayCancellationRequestedAt != null ||
+            order.alipayNoticePendingAt != null || order.alipayClosedObservedAt != null ||
+            order.hasUnverifiedAlipayRefundEvidence() || order.refundedAmount.signum() != 0 ||
+            order.refundedAt != null || order.refundInventoryApplied ||
+            refundAssociations.findAllByOrderId(id).isNotEmpty() ||
+            outbox.findRefundConfirmationPayloads(id).isNotEmpty() ||
+            notices.existsByOrderNoAndDisposition(order.orderNo, "REFUND_UNKNOWN") ||
+            orders.findIdsWithOpenInventoryReviews(listOf(id), PaymentInventoryReview.EVENT_TYPE).isNotEmpty()
+        ) throw OrderStatusException("仅可恢复原已付款且库存仍保留、没有退款流水或其他冻结的履约订单")
+    }
+
     fun reconcileRefund(orderId: Long, expectedAttemptKey: String? = null, submit: Boolean = true) {
         val candidate = orders.findById(orderId).orElse(null) ?: return
         if ((candidate.paymentStatus != OrderPaymentStatus.REFUNDING &&
@@ -549,10 +647,17 @@ class AlipayOrderPaymentService(
             if (order.paymentStatus != OrderPaymentStatus.REFUND_FAILED) throw exception
         }
         val current = orders.findById(orderId).orElseThrow()
+        val restoredRejection = current.paymentStatus == OrderPaymentStatus.PAID &&
+            outbox.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+                "ORDER", orderId, PaymentTaskScope.ALIPAY_REFUND_REJECTED,
+            )?.let {
+                it.lastErrorCode == PaymentTaskScope.ALIPAY_REFUND_RESTORED &&
+                    PaymentTaskScope.alipayRejection(it)?.refundAttemptKey == current.refundAttemptKey
+            } == true
         val refundStatus = when (current.paymentStatus) {
             OrderPaymentStatus.REFUNDED, OrderPaymentStatus.PARTIALLY_REFUNDED -> "SUCCEEDED"
             OrderPaymentStatus.REFUND_FAILED -> "FAILED"
-            else -> "PENDING"
+            else -> if (restoredRejection) "FAILED" else "PENDING"
         }
         val amount = current.refundedAmount.takeIf { refundStatus == "SUCCEEDED" && it.signum() > 0 }
             ?.let { PaymentAmount(it, "CNY") }
@@ -588,9 +693,13 @@ class AlipayOrderPaymentService(
         order.paymentStatus = OrderPaymentStatus.REFUND_FAILED
         val error = if (channelCode in setOf(TRADE_FINISHED, "ACQ.TRADE_HAS_FINISHED")) REFUND_WINDOW_CLOSED else REFUND_NOT_ALLOWED
         finish(order, error)
-        events.publishInTx(
-            "ORDER", requireNotNull(order.id), "ALIPAY_REFUND_REJECTED", messageMapper.writeValueAsString(
-                mapOf("refundAttemptKey" to order.refundAttemptKey, "channelCode" to channelCode, "errorCode" to error),
+        outbox.save(
+            OutboxEvent(
+                aggregateType = "ORDER", aggregateId = requireNotNull(order.id),
+                eventType = PaymentTaskScope.ALIPAY_REFUND_REJECTED, status = OutboxEvent.Status.NEEDS_REPLAY,
+                lastErrorCode = error, payload = messageMapper.writeValueAsString(
+                    mapOf("refundAttemptKey" to order.refundAttemptKey, "channelCode" to channelCode, "errorCode" to error),
+                ),
             ),
         )
     }
@@ -611,9 +720,25 @@ class AlipayOrderPaymentService(
                 }
         }.distinctBy { it.refund.providerRefundId }
 
-    private fun applyConfirmedRefund(order: OrderEntity, attempt: String, tradeNo: String, amount: BigDecimal) {
+    private fun applyConfirmedRefund(
+        order: OrderEntity, attempt: String, tradeNo: String, amount: BigDecimal, capturedAt: LocalDateTime? = null,
+    ) {
         val orderId = requireNotNull(order.id)
         associateRefund(orderId, tradeNo, attempt)
+        if (order.paymentStatus == OrderPaymentStatus.REFUND_FAILED && order.refundAttemptKey == attempt) {
+            val task = outbox.findFirstByAggregateTypeAndAggregateIdAndEventTypeOrderByIdDesc(
+                "ORDER", orderId, PaymentTaskScope.ALIPAY_REFUND_REJECTED,
+            )
+            task?.id?.let(outbox::lockById)?.takeIf {
+                PaymentTaskScope.isOpenAlipayRejection(it) &&
+                    PaymentTaskScope.alipayRejection(it)?.refundAttemptKey == attempt
+            }?.apply {
+                status = OutboxEvent.Status.ACKNOWLEDGED
+                acknowledgedAt = clock.instant()
+                nextAttemptAt = null
+                lastErrorCode = PaymentTaskScope.ALIPAY_REFUND_LATER_CONFIRMED
+            }
+        }
         val cancelled = order.status in CLOSED_ORDERS
         val fulfilledBeforeDeletion = order.status == OrderStatus.DELETED && order.deletedPreviousStatus in setOf(
             OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.COMPLETED,
@@ -628,6 +753,11 @@ class AlipayOrderPaymentService(
         val cumulative = order.refundedAmount + amount
         check(amount.signum() > 0 && cumulative <= order.totalAmount)
         val full = cumulative.compareTo(order.totalAmount) == 0
+        if (full && order.status == OrderStatus.PENDING_PAYMENT && order.paidAt == null) {
+            PaymentSettlementEvidence.recordReceipt(
+                outbox, order, tradeNo, capturedAt?.toInstant(ZoneOffset.UTC), clock.instant(),
+            )
+        }
         if (!full && order.status == OrderStatus.PENDING_PAYMENT) {
             recordOrderCollection(order, clock.instant(), orders, items, inventory, events)
         }
@@ -725,6 +855,7 @@ class AlipayOrderPaymentService(
             if (trade != null && !tradeMatches(order, trade)) throw OrderStatusException("支付宝交易、金额或币种与订单不匹配")
             if (trade != null) order.alipayNotFoundObservedAt = null
             if (canQueryRefunds && refundNumbers.isNotEmpty()) {
+                val matchedTrade = requireNotNull(trade)
                 val knownAmount = recorded.values.sumOf { it.refund.amount.value }
                 val amount = verified.values.fold(BigDecimal.ZERO, BigDecimal::add)
                 val attributable = order.refundedAmount.compareTo(knownAmount) == 0
@@ -734,10 +865,10 @@ class AlipayOrderPaymentService(
                     return@execute true
                 }
                 val unresolved = pending.any { it !in verified } ||
-                    observations.any { it.tradeNo != trade?.tradeNo } ||
+                    observations.any { it.tradeNo != matchedTrade.tradeNo } ||
                     notices.existsByOrderNoAndDisposition(order.orderNo, "REFUND_UNKNOWN")
                 for ((number, value) in verified) {
-                    applyConfirmedRefund(order, number, requireNotNull(trade).tradeNo, value)
+                    applyConfirmedRefund(order, number, matchedTrade.tradeNo, value, matchedTrade.paidAt)
                 }
                 if (order.paymentStatus != OrderPaymentStatus.REFUNDED && unresolved) {
                     order.alipayNoticePendingAt = order.alipayNoticePendingAt ?: now()
@@ -756,7 +887,8 @@ class AlipayOrderPaymentService(
                         finish(order, REFUND_REVIEW)
                     } else {
                         order.alipayNoticePendingAt = null
-                        applyCollected(order, requireNotNull(trade).tradeNo, trade.status)
+                        val paidTrade = requireNotNull(trade)
+                        applyCollected(order, paidTrade.tradeNo, paidTrade.status, paidTrade.paidAt)
                     }
                 }
                 TRADE_CLOSED -> {
@@ -817,7 +949,11 @@ class AlipayOrderPaymentService(
         } == true
     }
 
-    private fun applyCollected(order: OrderEntity, tradeNo: String, tradeStatus: String) {
+    private fun applyCollected(order: OrderEntity, tradeNo: String, tradeStatus: String, capturedAt: LocalDateTime?) {
+        val paidAt = capturedAt?.toInstant(ZoneOffset.UTC)
+        if (paidAt != null && PaymentSettlementEvidence.hasUndatedReceipt(outbox, requireNotNull(order.id))) {
+            PaymentSettlementEvidence.recordReceipt(outbox, order, tradeNo, paidAt, clock.instant())
+        }
         if (order.alipayTradeNo == tradeNo && order.paymentStatus !in UNCOLLECTED &&
             order.paymentStatus != OrderPaymentStatus.CANCELLED
         ) return
@@ -830,6 +966,9 @@ class AlipayOrderPaymentService(
         val needsCompensation = order.status == OrderStatus.CANCELLED ||
             (order.status == OrderStatus.DELETED && order.deletedPreviousStatus == OrderStatus.CANCELLED)
         if (!needsCompensation || order.paymentStatus !in setOf(OrderPaymentStatus.CANCELLED, OrderPaymentStatus.PAID)) return
+        if (order.paidAt == null) {
+            PaymentSettlementEvidence.recordReceipt(outbox, order, tradeNo, paidAt, clock.instant())
+        }
         order.paidAt = order.paidAt ?: clock.instant()
         order.refundPreviousStatus = order.status
         order.refundPreviousPaymentStatus = order.paymentStatus
@@ -933,7 +1072,6 @@ class AlipayOrderPaymentService(
         const val QUERY_UNVERIFIED = "ALIPAY_QUERY_UNVERIFIED"
         const val REFUND_UNVERIFIED = "ALIPAY_REFUND_UNVERIFIED"
         const val REFUND_REVIEW = "ALIPAY_REFUND_REVIEW"
-        const val REFUND_NOT_ALLOWED = "ALIPAY_REFUND_NOT_ALLOWED"
         val REFUND_REJECTION_ERRORS = setOf(REFUND_WINDOW_CLOSED, REFUND_NOT_ALLOWED)
         const val CHANNEL_VERIFIED_UNPAID = "ALIPAY_CHANNEL_VERIFIED_UNPAID"
         const val LATE_PAYMENT_POLL_SECONDS = 300L
@@ -959,8 +1097,12 @@ class AlipayOrderPaymentService(
 }
 
 private const val REFUND_WINDOW_CLOSED = "ALIPAY_REFUND_WINDOW_CLOSED"
+private const val REFUND_NOT_ALLOWED = "ALIPAY_REFUND_NOT_ALLOWED"
 
 internal fun OrderEntity.alipayRefundWindowClosed(): Boolean = paymentReconcileError == REFUND_WINDOW_CLOSED
+
+internal fun OrderEntity.alipayRefundWasRejected(): Boolean =
+    alipayRefundWindowClosed() || paymentReconcileError == REFUND_NOT_ALLOWED
 
 internal fun OrderEntity.hasUnverifiedAlipayRefundEvidence(): Boolean =
     effectivePaymentProvider == "alipay" && paymentStatus != OrderPaymentStatus.REFUNDED &&

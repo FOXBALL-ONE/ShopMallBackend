@@ -25,6 +25,7 @@ import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
 import org.springframework.context.annotation.Primary
 import org.springframework.data.domain.PageRequest
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
@@ -74,6 +75,8 @@ import top.foxball.shopmall.service.PaymentDisputeCase
 import top.foxball.shopmall.service.PaymentInventoryOperation
 import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.PaymentRefundNoticeCodec
+import top.foxball.shopmall.service.PaymentSettlementEvidence
+import top.foxball.shopmall.service.SettlementService
 import top.foxball.shopmall.service.ShipmentService
 import top.foxball.shopmall.service.impl.OrderPaymentServiceImpl
 import top.foxball.shopmall.service.impl.ShipmentOutboxProcessor
@@ -125,6 +128,7 @@ import kotlin.test.assertTrue
     ShipmentNoGenerator::class,
     top.foxball.shopmall.service.impl.PaymentInventoryService::class,
     DomainEventPublisher::class,
+    SettlementService::class,
     OrderPaymentReconciliationIntegrationTest.FixedClockConfiguration::class,
 )
 class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
@@ -138,6 +142,8 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
     private val shipments: ShipmentService,
     private val shipmentItems: ShipmentItemRepository,
     private val clock: Clock,
+    private val settlement: SettlementService,
+    private val jdbc: JdbcTemplate,
     transactionManager: PlatformTransactionManager,
 ) {
     private val transactions = TransactionTemplate(transactionManager)
@@ -832,7 +838,8 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         val variants = createInventory(order)
         val orderId = requireNotNull(order.id)
 
-        processWebhook(webhook("evt_deleted_paid", "checkout.session.async_payment_succeeded", checkoutSession(order)))
+        val capturedAt = clock.instant().minus(Duration.ofDays(1))
+        processWebhook(webhook("evt_deleted_paid", "checkout.session.async_payment_succeeded", checkoutSession(order), capturedAt))
         val refunding = reload(orderId)
         val attemptKey = assertNotNull(refunding.refundAttemptKey)
 
@@ -840,7 +847,7 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         assertEquals(OrderPaymentStatus.REFUNDING, refunding.paymentStatus)
         assertEquals("pi_DELETED", refunding.paymentIntentId)
         assertTrue(refunding.paymentCancellationPending)
-        assertEquals(listOf("PAYMENT_CONFLICT_REFUND"), orderEvents(orderId).map { it.eventType })
+        assertEquals(setOf("PAYMENT_CONFLICT_REFUND", PaymentSettlementEvidence.RECEIPT), orderEvents(orderId).map { it.eventType }.toSet())
         assertInventory(variants, stock = 5, sales = 0)
 
         `when`(stripeService.listPaymentRefunds("pi_DELETED")).thenReturn(
@@ -857,11 +864,62 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         assertEquals(BigDecimal("20.00"), refunded.refundedAmount)
         assertFalse(refunded.paymentCancellationPending)
         assertEquals(OrderPaymentStatus.REFUNDED, reload(orderId).paymentStatus)
+        assertNull(refunded.paidAt)
         assertInventory(variants, stock = 5, sales = 0)
         verify(coordinator).refund("pi_DELETED", attemptKey)
-        assertEquals(setOf("PAYMENT_CONFLICT_REFUND", "REFUND_REQUESTED_NOTICE", "REFUND_CONFIRMED"),
+        assertEquals(setOf("PAYMENT_CONFLICT_REFUND", "REFUND_REQUESTED_NOTICE", "REFUND_CONFIRMED", PaymentSettlementEvidence.RECEIPT),
             orderEvents(orderId).map { it.eventType }.toSet())
-        assertEquals(3, orderEvents(orderId).size)
+        assertEquals(4, orderEvents(orderId).size)
+        val receiptDay = capturedAt.atOffset(ZoneOffset.UTC).toLocalDate()
+        val receiptCsv = SettlementService.HEADER + "\n$receiptDay,PAYMENT,pi_DELETED,,USD,20,0,20"
+        val receiptBatch = settlement.importStatement(99, "stripe", receiptDay, receiptCsv)
+        val receipt = settlement.lines(receiptBatch, 0, false).single { it.orderNo == order.orderNo && it.kind == "PAYMENT" }
+        assertEquals("", receipt.difference)
+        val observedDay = clock.instant().atOffset(ZoneOffset.UTC).toLocalDate()
+        val observed = settlement.importStatement(99, "stripe", observedDay, SettlementService.HEADER)
+        assertTrue(settlement.lines(observed, 0, false).none { it.orderNo == order.orderNo && it.kind == "PAYMENT" })
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [true, false])
+    fun `refund first records the Stripe receipt by verified UTC day and keeps undated receipts unposted`(hasCaptureTime: Boolean) {
+        val order = createOrder("FIRST-FULL-$hasCaptureTime")
+        val id = order.id!!
+        val intentId = order.paymentIntentId!!
+        val variants = createInventory(order)
+        checkoutSession(order)
+        val captureTime = clock.instant().minusSeconds(60)
+        if (hasCaptureTime) {
+            outboxRepository.saveAndFlush(OutboxEvent(
+                aggregateType = "PAYMENT", aggregateId = id, eventType = "STRIPE_WEBHOOK",
+                payload = """{"checkoutSessionId":"${order.stripeCheckoutSessionId}","checkoutPaidAt":${captureTime.epochSecond}}""",
+            ))
+        }
+        val refundId = "re_first_$hasCaptureTime"
+        `when`(stripeService.listPaymentRefunds(intentId)).thenReturn(listOf(refundDetails(order, refundId, PaymentRefundStatus.SUCCEEDED)))
+        processWebhook(webhook("evt_full_first", "refund.updated", stripeRefund(order, refundId, "succeeded")))
+        assertNull(reload(id).paidAt)
+        assertEquals(OrderStatus.REFUNDED, reload(id).status)
+        assertFalse(orderEvents(id).any { it.eventType == "PAID" })
+        assertInventory(variants, stock = 6, sales = 0)
+
+        val day = captureTime.atOffset(ZoneOffset.UTC).toLocalDate()
+        val confirmation = orderEvents(id).single { it.eventType == "REFUND_CONFIRMED" }
+        jdbc.update("update domain_outbox set created_at = ? where id = ?", captureTime.atOffset(ZoneOffset.UTC), confirmation.id)
+        val statement = SettlementService.HEADER +
+            "\n$day,PAYMENT,$intentId,,USD,20,0,20\n$day,REFUND,$intentId,$refundId,USD,-20,0,-20"
+        val batch = settlement.importStatement(99, "stripe", day, statement)
+        val rows = settlement.lines(batch, 0, false).filter { it.orderNo == order.orderNo }
+        assertEquals("", rows.single { it.kind == "REFUND" }.difference)
+        val payment = rows.single { it.kind == "PAYMENT" }
+        if (hasCaptureTime) {
+            assertEquals(order.totalAmount, payment.localGross)
+            assertEquals("", payment.difference)
+        } else {
+            assertNull(payment.localGross)
+            assertTrue("LOCAL_UNVERIFIED" in payment.difference)
+            assertTrue(settlement.lines(batch, 0, false).any { it.paymentRef == intentId && it.difference == "CHANNEL_ONLY" })
+        }
     }
 
     @ParameterizedTest
@@ -1192,6 +1250,34 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         assertInventory(variants, stock = 6, sales = 0)
         assertEquals(2, orderEvents(orderId).count { it.eventType == "REFUND_CONFIRMED" })
         assertEquals(1, orderEvents(orderId).count { it.eventType == "REFUNDED" })
+        val events = orderEvents(orderId)
+        val reversal = events.single { it.eventType == PaymentSettlementEvidence.REFUND_REVERSAL }
+        val day = requireNotNull(reversal.acknowledgedAt).atOffset(ZoneOffset.UTC).toLocalDate()
+        val originalDay = day.minusDays(if (archived) 1 else 0)
+        val originalId = original.refund.providerRefundId
+        for (event in events.filter { it.eventType == "REFUND_CONFIRMED" }) {
+            val reference = PaymentRefundNoticeCodec.decode(event.payload).refund.providerRefundId
+            val postedAt = (if (reference == originalId) originalDay else day).atTime(8, 0).atOffset(ZoneOffset.UTC)
+            jdbc.update("update domain_outbox set created_at = ? where id = ?", postedAt, event.id)
+        }
+        val originalLine = "$originalDay,REFUND,$intentId,$originalId,USD,-20,0,-20"
+        val csv = buildString {
+            appendLine(SettlementService.HEADER)
+            if (originalDay == day) appendLine(originalLine)
+            appendLine("$day,REVERSAL,$intentId,$originalId,USD,20,0,20")
+            appendLine("$day,REFUND,$intentId,$replacementId,USD,-20,0,-20")
+        }
+        val batch = settlement.importStatement(99, "stripe", day, csv)
+        val rows = settlement.lines(batch, 0, false).filter { it.orderNo == order.orderNo }
+        assertEquals(if (archived) 2 else 3, rows.size)
+        assertTrue(rows.all { it.difference.isEmpty() })
+        assertEquals(0, rows.sumOf { -it.localGross!! }.compareTo(if (archived) BigDecimal.ZERO else order.totalAmount))
+        if (archived) {
+            val oldBatch = settlement.importStatement(99, "stripe", originalDay, SettlementService.HEADER + "\n" + originalLine)
+            val old = settlement.lines(oldBatch, 0, false).single { it.orderNo == order.orderNo }
+            assertEquals("", old.difference)
+            assertEquals(0, old.localGross!!.compareTo(order.totalAmount.negate()))
+        }
         verifyNoInteractions(coordinator)
     }
 
@@ -1431,6 +1517,7 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         return Session().apply {
             id = sessionId
             paymentIntent = intentId
+            this.status = "complete"
             this.paymentStatus = paymentStatus
         }
     }
@@ -1459,7 +1546,7 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         attemptKey,
     )
 
-    private fun webhook(id: String, type: String, eventObject: StripeObject): Event {
+    private fun webhook(id: String, type: String, eventObject: StripeObject, occurredAt: Instant? = null): Event {
         val uniqueId = "$id-" + UUID.randomUUID()
         val deserializer = mock(EventDataObjectDeserializer::class.java)
         `when`(deserializer.getObject()).thenReturn(Optional.of(eventObject))
@@ -1470,6 +1557,7 @@ class OrderPaymentReconciliationIntegrationTest @Autowired constructor(
         return mock(Event::class.java).also {
             `when`(it.id).thenReturn(uniqueId)
             `when`(it.type).thenReturn(type)
+            `when`(it.created).thenReturn(occurredAt?.epochSecond)
             `when`(it.dataObjectDeserializer).thenReturn(deserializer)
         }
     }

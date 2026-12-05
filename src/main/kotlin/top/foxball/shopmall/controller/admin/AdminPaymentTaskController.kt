@@ -21,6 +21,7 @@ import top.foxball.shopmall.service.PaymentInventoryReview
 import top.foxball.shopmall.service.PaymentRefundNoticeCodec
 import top.foxball.shopmall.service.PaymentTaskScope
 import top.foxball.shopmall.service.PaymentTaskService
+import top.foxball.shopmall.service.impl.AlipayOrderPaymentService
 import top.foxball.shopmall.service.impl.OutboxDeliveryMarkers
 import top.foxball.shopmall.shared.Response
 import top.foxball.shopmall.shared.ResponseBuilder
@@ -35,6 +36,7 @@ class AdminPaymentTaskController(
     private val paymentTaskService: PaymentTaskService,
     private val builder: ResponseBuilder,
     private val clock: Clock,
+    private val alipayPayments: AlipayOrderPaymentService,
 ) {
     /** @api 获取支付恢复任务列表 */
     @GetMapping
@@ -74,6 +76,14 @@ class AdminPaymentTaskController(
             @param:JsonProperty("can_requeue") val canRequeue: Boolean,
         )
 
+        data class AlipayRefundRejectionData(
+            @param:JsonProperty("refund_attempt_key") val refundAttemptKey: String,
+            @param:JsonProperty("channel_code") val channelCode: String,
+            @param:JsonProperty("error_code") val errorCode: String,
+            @param:JsonProperty("can_restore_fulfillment") val canRestoreFulfillment: Boolean,
+            @param:JsonProperty("resolution_reason") val resolutionReason: String?,
+        )
+
         data class TaskData(
             val id: Long,
             @param:JsonProperty("aggregate_type") val aggregateType: String,
@@ -93,6 +103,7 @@ class AdminPaymentTaskController(
             @param:JsonProperty("replay_block_reason") val replayBlockReason: String?,
             @param:JsonProperty("mail_review") val mailReview: MailReviewData?,
             @param:JsonProperty("mail_review_closed") val mailReviewClosed: Boolean,
+            @param:JsonProperty("alipay_refund_rejection") val alipayRefundRejection: AlipayRefundRejectionData?,
             val dispute: DisputeData?,
         )
 
@@ -106,7 +117,9 @@ class AdminPaymentTaskController(
                 } else null
                 val mailReviewClosed = OutboxMailReview.isResolved(it)
                 val resolved = mailReviewClosed ||
-                    it.eventType == PaymentInventoryReview.EVENT_TYPE && PaymentInventoryReview.isResolved(it)
+                    it.eventType == PaymentInventoryReview.EVENT_TYPE && PaymentInventoryReview.isResolved(it) ||
+                    it.eventType == PaymentTaskScope.ALIPAY_REFUND_REJECTED &&
+                    it.lastErrorCode == PaymentTaskScope.ALIPAY_REFUND_RESTORED
                 val replayBlockReason = if (it.status in PaymentTaskScope.failedStatuses) {
                     OutboxMailReview.replayBlockReason(it)
                 } else null
@@ -158,6 +171,12 @@ class AdminPaymentTaskController(
                     replayBlockReason = replayBlockReason,
                     mailReview = mailReview,
                     mailReviewClosed = mailReviewClosed,
+                    alipayRefundRejection = PaymentTaskScope.alipayRejection(it)?.let { rejection ->
+                        AlipayRefundRejectionData(
+                            rejection.refundAttemptKey, rejection.channelCode, rejection.errorCode,
+                            PaymentTaskScope.isOpenAlipayRejection(it), rejection.resolutionReason,
+                        )
+                    },
                     dispute = dispute?.let { case ->
                         DisputeData(case.disputeId, case.providerStatus, case.amount, case.currency, case.reason, case.respondBy)
                     },
@@ -166,6 +185,32 @@ class AdminPaymentTaskController(
             total = tasks.totalElements,
             page = tasks.number,
             size = tasks.size,
+        )
+        return builder.ok().data(rs).build()
+    }
+
+    @PostMapping("/{task_id}/restore-alipay-fulfillment")
+    fun restoreAlipayFulfillment(
+        @AuthenticationPrincipal adminId: Long,
+        @PathVariable("task_id") @Min(1) taskId: Long,
+        @RequestParam("reason")
+        @NotBlank(message = "reason 不能全为空白")
+        @Size(min = 1, max = 200, message = "reason 必须为 1 到 200 个字符")
+        reason: String,
+    ): ResponseEntity<Response> {
+        data class Response(
+            val id: Long,
+            val status: String,
+            @param:JsonProperty("resolved_at") val resolvedAt: LocalDateTime,
+            @param:JsonProperty("resolved_by") val resolvedBy: Long,
+        )
+
+        val task = alipayPayments.restoreFulfillmentAfterRefundRejection(adminId, taskId, reason)
+        val rs = Response(
+            id = requireNotNull(task.id),
+            status = task.status.name,
+            resolvedAt = requireNotNull(task.lastReplayedAt),
+            resolvedBy = requireNotNull(task.lastReplayedBy),
         )
         return builder.ok().data(rs).build()
     }
